@@ -1,0 +1,396 @@
+//! Application settings, user profiles and XDG-backed persistence.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tracing::warn;
+
+use crate::error::ConfigError;
+use crate::paper::{builtin_paper_profiles, PaperProfile};
+use crate::profile::{builtin_device_profiles, DeviceProfile};
+use crate::xdg;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct EditorConfig {
+    pub theme: String,
+    pub units: String,
+    pub snapping: bool,
+    pub default_dither: String,
+    /// Minimum text line height in printer dots (≈1.5 mm at 203 dpi).
+    pub min_text_height_dots: f32,
+    pub autosave_secs: u64,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            units: "mm".to_string(),
+            snapping: true,
+            default_dither: "floyd_steinberg".to_string(),
+            min_text_height_dots: 12.0,
+            autosave_secs: 60,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct PrintConfig {
+    pub density: u8,
+    pub feed_lines: u32,
+    pub disconnect_after_job: bool,
+    /// Advanced: printer speed command value (0 = firmware default).
+    #[serde(default)]
+    pub speed: u8,
+}
+
+impl Default for PrintConfig {
+    fn default() -> Self {
+        Self {
+            density: 25,
+            feed_lines: 3,
+            disconnect_after_job: true,
+            speed: 0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AppConfig {
+    /// `None` means "no explicit choice"; the app falls back to the built-in
+    /// profile/paper. An omitted key also deserialises to `None`.
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub active_paper_profile_id: Option<String>,
+    pub editor: EditorConfig,
+    pub print: PrintConfig,
+    pub output_mode: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            active_profile_id: Some("yhk-e19a".to_string()),
+            active_paper_profile_id: Some("paper-57".to_string()),
+            editor: EditorConfig::default(),
+            print: PrintConfig::default(),
+            output_mode: "bw".to_string(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ConfigStore {
+    pub config: AppConfig,
+    pub user_profiles: Vec<DeviceProfile>,
+    pub user_papers: Vec<PaperProfile>,
+}
+
+/// TOML documents must have a table at the root, hence the wrappers.
+#[derive(Serialize, Deserialize, Default)]
+struct DeviceProfilesFile {
+    #[serde(default)]
+    profiles: Vec<DeviceProfile>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PaperProfilesFile {
+    #[serde(default)]
+    profiles: Vec<PaperProfile>,
+}
+
+fn read_toml<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    match fs::read_to_string(path) {
+        Ok(text) => match toml::from_str::<T>(&text) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                warn!(path = %path.display(), %err, "не удалось прочитать конфигурацию, используются значения по умолчанию");
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            warn!(path = %path.display(), %err, "не удалось прочитать конфигурацию, используются значения по умолчанию");
+            None
+        }
+    }
+}
+
+fn merge_by_id<T: Clone>(base: Vec<T>, user: &[T], id_of: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut result = base;
+    for item in user {
+        match result
+            .iter()
+            .position(|existing| id_of(existing).eq_ignore_ascii_case(id_of(item)))
+        {
+            Some(index) => result[index] = item.clone(),
+            None => result.push(item.clone()),
+        }
+    }
+    result
+}
+
+impl ConfigStore {
+    /// Loads from the XDG config directory; missing or damaged files yield defaults.
+    pub fn load() -> Self {
+        Self::load_from_dirs(&xdg::config_dir(), &xdg::state_dir())
+    }
+
+    pub fn load_from_dirs(config_dir: &Path, state_dir: &Path) -> Self {
+        let _ = state_dir; // State currently holds window data, not settings.
+        let config: AppConfig = read_toml(&config_dir.join(xdg::CONFIG_FILE)).unwrap_or_default();
+        let profiles: DeviceProfilesFile =
+            read_toml(&config_dir.join(xdg::DEVICE_PROFILES_FILE)).unwrap_or_default();
+        let papers: PaperProfilesFile =
+            read_toml(&config_dir.join(xdg::PAPER_PROFILES_FILE)).unwrap_or_default();
+        Self {
+            config,
+            user_profiles: profiles.profiles,
+            user_papers: papers.profiles,
+        }
+    }
+
+    pub fn save(&self) -> Result<(), ConfigError> {
+        self.save_to_dirs(&xdg::config_dir(), &xdg::state_dir())
+    }
+
+    pub fn save_to_dirs(&self, config_dir: &Path, state_dir: &Path) -> Result<(), ConfigError> {
+        fs::create_dir_all(config_dir)?;
+        fs::create_dir_all(state_dir)?;
+
+        let profiles = DeviceProfilesFile {
+            profiles: self.user_profiles.clone(),
+        };
+        let papers = PaperProfilesFile {
+            profiles: self.user_papers.clone(),
+        };
+        xdg::atomic_write(
+            &config_dir.join(xdg::CONFIG_FILE),
+            &toml::to_string_pretty(&self.config)?,
+        )?;
+        xdg::atomic_write(
+            &config_dir.join(xdg::DEVICE_PROFILES_FILE),
+            &toml::to_string_pretty(&profiles)?,
+        )?;
+        xdg::atomic_write(
+            &config_dir.join(xdg::PAPER_PROFILES_FILE),
+            &toml::to_string_pretty(&papers)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        xdg::config_path()
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        xdg::state_dir()
+    }
+
+    /// Built-ins plus user profiles; a user profile with the same id overrides
+    /// the built-in entry in place.
+    pub fn all_profiles(&self) -> Vec<DeviceProfile> {
+        merge_by_id(builtin_device_profiles(), &self.user_profiles, |p| &p.id)
+    }
+
+    pub fn all_papers(&self) -> Vec<PaperProfile> {
+        merge_by_id(builtin_paper_profiles(), &self.user_papers, |p| &p.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paper::papers_for_device;
+    use crate::profile::{DeviceIdentity, MatchRule, PrinterCaps, TransportConfig};
+    use crate::xdg::ENV_LOCK;
+
+    #[test]
+    fn defaults_are_consistent_with_the_device_profile() {
+        let store = ConfigStore::default();
+        assert_eq!(store.config.active_profile_id.as_deref(), Some("yhk-e19a"));
+        assert_eq!(
+            store.config.active_paper_profile_id.as_deref(),
+            Some("paper-57")
+        );
+        assert_eq!(store.config.editor.theme, "dark");
+        assert_eq!(store.config.editor.min_text_height_dots, 12.0);
+        assert_eq!(store.config.editor.autosave_secs, 60);
+        assert_eq!(store.config.print.density, 25);
+        assert_eq!(store.config.print.feed_lines, 3);
+        assert!(store.config.print.disconnect_after_job);
+        assert_eq!(store.config.output_mode, "bw");
+    }
+
+    #[test]
+    fn all_profiles_merge_builtins_and_user_overrides() {
+        let mut store = ConfigStore::default();
+        let mut edited = store.all_profiles()[0].clone();
+        edited.name = "YHK-E19A (мой)".to_string();
+        let extra = DeviceProfile {
+            id: "my-printer".to_string(),
+            name: "Мой принтер".to_string(),
+            match_rules: vec![MatchRule::Mac {
+                mac: "11:22:33:44:55:66".to_string(),
+            }],
+            ..DeviceProfile::default()
+        };
+        store.user_profiles = vec![edited, extra];
+
+        let profiles = store.all_profiles();
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles[0].id, "yhk-e19a");
+        assert_eq!(profiles[0].name, "YHK-E19A (мой)");
+        assert_eq!(profiles[2].id, "my-printer");
+        let id = DeviceIdentity::new(Some("11:22:33:44:55:66".to_string()), None, None, None);
+        assert_eq!(
+            crate::profile::match_device(&profiles, &id)
+                .unwrap()
+                .profile_id,
+            "my-printer"
+        );
+    }
+
+    #[test]
+    fn all_papers_merge_builtins_and_user_overrides() {
+        let mut store = ConfigStore::default();
+        store.user_profiles.push(DeviceProfile {
+            id: "my-printer".to_string(),
+            name: "Мой принтер".to_string(),
+            ..DeviceProfile::default()
+        });
+        store
+            .user_papers
+            .push(PaperProfile::new("paper-30", "Моя 30 мм", 30.0, 200, 203.0));
+        store.user_papers.push(
+            PaperProfile::new("paper-custom", "Своя", 76.0, 608, 203.0).for_device("my-printer"),
+        );
+        let papers = store.all_papers();
+        assert_eq!(papers.len(), 4);
+        assert_eq!(papers[2].name, "Моя 30 мм");
+        let visible = papers_for_device(&store.all_profiles(), &papers, "my-printer");
+        assert!(visible.iter().any(|p| p.id == "paper-custom"));
+        let other = papers_for_device(&store.all_profiles(), &papers, "yhk-e19a");
+        assert!(other.iter().all(|p| p.id != "paper-custom"));
+    }
+
+    #[test]
+    fn toml_roundtrip_preserves_profiles_papers_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let state_dir = dir.path().join("state");
+        let mut store = ConfigStore::default();
+        store.config.active_profile_id = Some("my-printer".to_string());
+        store.config.editor.theme = "light".to_string();
+        store.config.editor.snapping = false;
+        store.config.print.density = 30;
+        store.user_profiles.push(DeviceProfile {
+            id: "my-printer".to_string(),
+            name: "Мой принтер".to_string(),
+            match_rules: vec![
+                MatchRule::Mac {
+                    mac: "aa:bb:cc:dd:ee:ff".to_string(),
+                },
+                MatchRule::BtNamePattern {
+                    pattern: "MyPrinter*".to_string(),
+                },
+                MatchRule::PublicId {
+                    id: "1234".to_string(),
+                },
+                MatchRule::SvPrefix {
+                    prefix: "V2".to_string(),
+                },
+            ],
+            transport: TransportConfig {
+                rfcomm_channel: 4,
+                chunk_bytes: 256,
+                chunk_pause_ms: 50,
+                ..TransportConfig::default()
+            },
+            caps: PrinterCaps {
+                overridden: true,
+                ..PrinterCaps::default()
+            },
+            ..DeviceProfile::default()
+        });
+        store.user_papers.push(
+            PaperProfile::new("my-paper", "Моя бумага", 76.0, 608, 203.0)
+                .with_offset_dots(2)
+                .with_max_length_mm(500.0)
+                .for_device("my-printer"),
+        );
+
+        store.save_to_dirs(&config_dir, &state_dir).unwrap();
+        assert!(config_dir.join(xdg::CONFIG_FILE).exists());
+        assert!(config_dir.join(xdg::DEVICE_PROFILES_FILE).exists());
+        assert!(config_dir.join(xdg::PAPER_PROFILES_FILE).exists());
+        assert!(state_dir.is_dir());
+
+        let loaded = ConfigStore::load_from_dirs(&config_dir, &state_dir);
+        assert_eq!(loaded, store);
+    }
+
+    #[test]
+    fn missing_files_load_as_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ConfigStore::load_from_dirs(&dir.path().join("config"), &dir.path().join("state"));
+        assert_eq!(store, ConfigStore::default());
+        assert_eq!(store.all_profiles().len(), 2);
+        assert_eq!(store.all_papers().len(), 3);
+    }
+
+    #[test]
+    fn optional_ids_survive_toml_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ConfigStore::default();
+        store.config.active_profile_id = None;
+        store.config.active_paper_profile_id = None;
+        store
+            .save_to_dirs(&dir.path().join("config"), &dir.path().join("state"))
+            .unwrap();
+        let loaded =
+            ConfigStore::load_from_dirs(&dir.path().join("config"), &dir.path().join("state"));
+        assert_eq!(loaded.config.active_profile_id, None);
+        assert_eq!(loaded.config.active_paper_profile_id, None);
+    }
+
+    #[test]
+    fn damaged_config_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(config_dir.join(xdg::CONFIG_FILE), "this is not = = toml").unwrap();
+        let store = ConfigStore::load_from_dirs(&config_dir, &dir.path().join("state"));
+        assert_eq!(store.config, AppConfig::default());
+    }
+
+    #[test]
+    fn load_and_save_use_xdg_paths() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let conf = root.path().join("xdg-config");
+        let state = root.path().join("xdg-state");
+        std::env::set_var("XDG_CONFIG_HOME", &conf);
+        std::env::set_var("XDG_STATE_HOME", &state);
+
+        let mut store = ConfigStore::load();
+        store.config.print.feed_lines = 7;
+        store.save().unwrap();
+        assert_eq!(
+            store.config_path(),
+            conf.join("catprint-studio").join(xdg::CONFIG_FILE)
+        );
+        assert_eq!(store.state_dir(), state.join("catprint-studio"));
+        assert_eq!(ConfigStore::load().config.print.feed_lines, 7);
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::remove_var("XDG_STATE_HOME");
+    }
+}

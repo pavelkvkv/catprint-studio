@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-cprint">
+    <comment>CatPrint Studio project</comment>
+    <comment xml:lang="ru">Проект CatPrint Studio</comment>
+    <glob pattern="*.cprint"/>
+    <icon name="catprint-studio"/>
+  </mime-type>
+</mime-info>

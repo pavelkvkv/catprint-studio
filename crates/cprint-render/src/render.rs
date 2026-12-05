@@ -1,0 +1,677 @@
+//! Single render pipeline shared by preview and print.
+
+use std::collections::HashMap;
+
+use cprint_doc::{AssetId, Document, ObjectKind, OutputMode, PackedRaster, SceneObject, Transform};
+
+use crate::dither::{bit_at, bytes_per_row, quantize_at};
+use crate::effects::apply_effects;
+use crate::error::RenderError;
+use crate::gray::GrayImage;
+use crate::pack::{mask_bits, pack_raster};
+use crate::resize::{resize_gray, transform_gray, ResizeMode};
+use crate::shape;
+use crate::text::FontBook;
+
+/// Geometry and quality settings of the output page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderParams {
+    /// Physical print head width in dots (384 for E19A).
+    pub head_width_dots: u32,
+    /// Left inset of the printable paper strip inside the head.
+    pub paper_offset_dots: u32,
+    /// Width of the printable strip in dots.
+    pub paper_width_dots: u32,
+    /// Length of the page in dots.
+    pub height_dots: u32,
+    /// DPI of the active printer profile.
+    pub dpi: f32,
+    /// Readability threshold used by the editor for text warnings.
+    pub min_text_height_dots: f32,
+}
+
+impl Default for RenderParams {
+    fn default() -> Self {
+        Self {
+            head_width_dots: 384,
+            paper_offset_dots: 0,
+            paper_width_dots: 384,
+            height_dots: 960,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RenderWarning {
+    ObjectClipped { id: u64, name: String },
+    FontMissing { family: String, fallback: String },
+    StrongUpscale { asset_id: u64, factor: f32 },
+    DenseInk { fraction: f32 },
+    EmptyCanvas,
+    OutputModeUnsupported { mode: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderOutput {
+    /// Grayscale preview of the printable paper area, before quantisation.
+    pub original: GrayImage,
+    /// Packed 1-bit raster sent to the printer.
+    pub packed: PackedRaster,
+    pub warnings: Vec<RenderWarning>,
+    pub ink_fraction: f32,
+    pub rows: u32,
+}
+
+/// Reusable renderer: owns the font registry and a cache of decoded assets.
+pub struct Renderer {
+    fonts: FontBook,
+    assets: HashMap<AssetId, GrayImage>,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self {
+            fonts: FontBook::new(),
+            assets: HashMap::new(),
+        }
+    }
+
+    pub fn families(&self) -> Vec<String> {
+        self.fonts.families()
+    }
+
+    pub fn font_book_mut(&mut self) -> &mut FontBook {
+        &mut self.fonts
+    }
+
+    /// Drops the decoded version of an asset after its bytes have changed.
+    pub fn invalidate_asset(&mut self, id: AssetId) {
+        self.assets.remove(&id);
+    }
+
+    fn decode_asset(&mut self, id: AssetId, doc: &Document) -> Result<GrayImage, RenderError> {
+        if let Some(image) = self.assets.get(&id) {
+            return Ok(image.clone());
+        }
+        let asset = doc
+            .asset(id)
+            .ok_or_else(|| RenderError::Decode(format!("ассет {id} отсутствует в документе")))?;
+        let decoded = image::load_from_memory(&asset.data)?;
+        let image = GrayImage::from_luma(&decoded.to_luma8());
+        self.assets.insert(id, image.clone());
+        Ok(image)
+    }
+
+    pub fn render(
+        &mut self,
+        doc: &Document,
+        params: &RenderParams,
+    ) -> Result<RenderOutput, RenderError> {
+        let head = params.head_width_dots;
+        let height = params.height_dots;
+        let offset = params.paper_offset_dots;
+        if head == 0 || height == 0 {
+            return Err(RenderError::BadParams(
+                "ширина головки и высота должны быть больше нуля".into(),
+            ));
+        }
+        if height > u16::MAX as u32 {
+            return Err(RenderError::BadParams(format!(
+                "высота {height} строк превышает формат растра (65535)"
+            )));
+        }
+        if params.paper_width_dots == 0 || offset >= head {
+            return Err(RenderError::BadParams(
+                "бумага не пересекает печатаемую область головки".into(),
+            ));
+        }
+        let paper_width = params.paper_width_dots.min(head - offset);
+        let stride = bytes_per_row(head);
+
+        // Logical print buffer spans the head; original only spans the paper.
+        let mut ink = vec![0u8; stride * height as usize];
+        let mut original = GrayImage::new_white(paper_width, height);
+        let mut warnings = Vec::new();
+
+        if doc.output_mode != OutputMode::Bw {
+            warnings.push(RenderWarning::OutputModeUnsupported {
+                mode: match doc.output_mode {
+                    OutputMode::Bw => "bw".into(),
+                    OutputMode::Gray => "gray".into(),
+                },
+            });
+        }
+
+        for object in doc.objects.iter().filter(|obj| obj.visible) {
+            let (bx0, by0, bx1, by1) = object.transform.rotated_bounds();
+            if bx0 < 0.0 || by0 < 0.0 || bx1 > paper_width as f32 || by1 > height as f32 {
+                warnings.push(RenderWarning::ObjectClipped {
+                    id: object.id,
+                    name: doc.display_name(object),
+                });
+            }
+            match &object.kind {
+                ObjectKind::Image {
+                    asset_id,
+                    crop,
+                    effects,
+                    quant,
+                } => {
+                    let source = self.decode_asset(*asset_id, doc)?;
+                    let cropped = crop_image(&source, crop.as_ref());
+                    self.composite_image(
+                        object,
+                        &cropped,
+                        effects,
+                        quant,
+                        false,
+                        &mut original,
+                        &mut ink,
+                        stride,
+                        head,
+                        height,
+                        paper_width,
+                        offset,
+                        &mut warnings,
+                    )?;
+                }
+                ObjectKind::PixToPix { asset_id, scale } => {
+                    let source = self.decode_asset(*asset_id, doc)?;
+                    let scale = (*scale).clamp(1, 16);
+                    if scale > 2 {
+                        warnings.push(RenderWarning::StrongUpscale {
+                            asset_id: *asset_id,
+                            factor: scale as f32,
+                        });
+                    }
+                    let scaled = resize_gray(
+                        &source,
+                        source.width.saturating_mul(scale),
+                        source.height.saturating_mul(scale),
+                        ResizeMode::Nearest,
+                    );
+                    let quant = cprint_doc::QuantSettings::Threshold { threshold: 128 };
+                    let effects = cprint_doc::EffectStack::default();
+                    self.composite_image(
+                        object,
+                        &scaled,
+                        &effects,
+                        &quant,
+                        true,
+                        &mut original,
+                        &mut ink,
+                        stride,
+                        head,
+                        height,
+                        paper_width,
+                        offset,
+                        &mut warnings,
+                    )?;
+                }
+                ObjectKind::Text(text) => {
+                    if !self.fonts.has_family(&text.family) {
+                        warnings.push(RenderWarning::FontMissing {
+                            family: text.family.clone(),
+                            fallback: "DejaVu Sans".into(),
+                        });
+                    }
+                    if text.height_dots < params.min_text_height_dots {
+                        tracing::warn!(
+                            height = text.height_dots,
+                            minimum = params.min_text_height_dots,
+                            "текст может быть нечитаем"
+                        );
+                    }
+                    let raster = self.fonts.rasterize(text, params.dpi)?;
+                    let transformed = transform_gray(
+                        &raster.image,
+                        raster.image.width,
+                        raster.image.height,
+                        &object.transform,
+                        false,
+                    );
+                    composite_text_like(
+                        &transformed,
+                        &object.transform,
+                        &mut original,
+                        &mut ink,
+                        stride,
+                        head,
+                        height,
+                        paper_width,
+                        offset,
+                        true,
+                    );
+                }
+                ObjectKind::Shape(shape_object) => {
+                    let w = object.transform.w.round().max(1.0) as u32;
+                    let h = object.transform.h.round().max(1.0) as u32;
+                    let local = shape::rasterize(shape_object, w, h);
+                    let transformed = transform_gray(&local, w, h, &object.transform, false);
+                    composite_text_like(
+                        &transformed,
+                        &object.transform,
+                        &mut original,
+                        &mut ink,
+                        stride,
+                        head,
+                        height,
+                        paper_width,
+                        offset,
+                        true,
+                    );
+                }
+            }
+        }
+
+        // Hard invariant: no dot outside the printable strip may be sent.
+        mask_bits(&mut ink, stride, height, head, offset, paper_width);
+        let paper_bits = paper_bits(&ink, stride, head, offset, paper_width, height);
+        let packed = pack_raster(&paper_bits, paper_width, height, head, offset, paper_width);
+        let ink_dots: u32 = paper_bits.iter().map(|b| b.count_ones()).sum();
+        let ink_fraction = ink_dots as f32 / (paper_width as f32 * height as f32);
+        if ink_fraction > 0.8 {
+            warnings.push(RenderWarning::DenseInk {
+                fraction: ink_fraction,
+            });
+        }
+        if ink_fraction == 0.0 {
+            warnings.push(RenderWarning::EmptyCanvas);
+        }
+
+        Ok(RenderOutput {
+            original,
+            packed,
+            warnings,
+            ink_fraction,
+            rows: height,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_image(
+        &self,
+        object: &SceneObject,
+        source: &GrayImage,
+        effects: &cprint_doc::EffectStack,
+        quant: &cprint_doc::QuantSettings,
+        pix_to_pix: bool,
+        original: &mut GrayImage,
+        ink: &mut [u8],
+        stride: usize,
+        head: u32,
+        height: u32,
+        paper_width: u32,
+        offset: u32,
+        warnings: &mut Vec<RenderWarning>,
+    ) -> Result<(), RenderError> {
+        let local = source.clone();
+        let (target_w, target_h) = if pix_to_pix {
+            (local.width, local.height)
+        } else {
+            (
+                object.transform.w.round().max(1.0) as u32,
+                object.transform.h.round().max(1.0) as u32,
+            )
+        };
+        if !pix_to_pix && source.width > 0 && source.height > 0 {
+            let factor =
+                (target_w as f32 / source.width as f32).max(target_h as f32 / source.height as f32);
+            if factor > 2.0 {
+                if let ObjectKind::Image { asset_id, .. } = &object.kind {
+                    warnings.push(RenderWarning::StrongUpscale {
+                        asset_id: *asset_id,
+                        factor,
+                    });
+                }
+            }
+        }
+        let resized = if pix_to_pix {
+            resize_gray(&local, target_w, target_h, ResizeMode::Nearest)
+        } else if target_w < local.width || target_h < local.height {
+            resize_gray(&local, target_w, target_h, ResizeMode::Area)
+        } else {
+            resize_gray(&local, target_w, target_h, ResizeMode::Bilinear)
+        };
+        let mut transformed =
+            transform_gray(&resized, target_w, target_h, &object.transform, pix_to_pix);
+        // Tonal effects are applied after geometry (spec §5 order).
+        apply_effects(&mut transformed, effects);
+        let bit_stride = bytes_per_row(target_w);
+        let x0 = object.transform.x.round() as i32;
+        let y0 = object.transform.y.round() as i32;
+        let bits = quantize_at(&transformed, quant, x0, y0);
+        for y in 0..target_h as i32 {
+            let py = y0 + y;
+            if py < 0 || py as u32 >= height {
+                continue;
+            }
+            for x in 0..target_w as i32 {
+                let px = x0 + x;
+                if px < 0 || px as u32 >= paper_width {
+                    continue;
+                }
+                original.set(px, py, transformed.get(x, y));
+                let on = bit_at(&bits, bit_stride, x as usize, y as usize);
+                set_ink_bit(ink, stride, head, offset + px as u32, py as u32, on);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn crop_image(source: &GrayImage, crop: Option<&cprint_doc::Crop>) -> GrayImage {
+    let Some(crop) = crop else {
+        return source.clone();
+    };
+    let x = crop.x.max(0.0).round() as i32;
+    let y = crop.y.max(0.0).round() as i32;
+    let w = crop.w.max(1.0).round().max(1.0) as u32;
+    let h = crop.h.max(1.0).round().max(1.0) as u32;
+    source.sub_image(x, y, w, h)
+}
+
+fn set_ink_bit(ink: &mut [u8], stride: usize, head: u32, x: u32, y: u32, on: bool) {
+    if x >= head.min(stride as u32 * 8) || ink.len() <= y as usize * stride + x as usize / 8 {
+        return;
+    }
+    let index = y as usize * stride + x as usize / 8;
+    let mask = 0x80 >> (x % 8);
+    if on {
+        ink[index] |= mask;
+    } else {
+        ink[index] &= !mask;
+    }
+}
+
+/// Composites text and shapes: text darkens the original buffer and only sets
+/// ink; shapes are opaque ink marks that never erase background dots.
+#[allow(clippy::too_many_arguments)]
+fn composite_text_like(
+    raster: &GrayImage,
+    transform: &Transform,
+    original: &mut GrayImage,
+    ink: &mut [u8],
+    stride: usize,
+    head: u32,
+    height: u32,
+    paper_width: u32,
+    offset: u32,
+    darken_original: bool,
+) {
+    let x0 = transform.x.round() as i32;
+    let y0 = transform.y.round() as i32;
+    for y in 0..raster.height as i32 {
+        let py = y0 + y;
+        if py < 0 || py as u32 >= height {
+            continue;
+        }
+        for x in 0..raster.width as i32 {
+            let px = x0 + x;
+            if px < 0 || px as u32 >= paper_width {
+                continue;
+            }
+            let gray = raster.get(x, y);
+            if darken_original {
+                let alpha = 255u8.saturating_sub(gray) as f32 / 255.0;
+                let value = original.get(px, py) as f32 * (1.0 - alpha);
+                original.set(px, py, value.round().clamp(0.0, 255.0) as u8);
+            }
+            if gray < 128 {
+                set_ink_bit(ink, stride, head, offset + px as u32, py as u32, true);
+            }
+        }
+    }
+}
+
+fn paper_bits(
+    ink: &[u8],
+    stride: usize,
+    head: u32,
+    offset: u32,
+    paper_width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let width = paper_width.min(head.saturating_sub(offset));
+    let out_stride = bytes_per_row(width);
+    let mut out = vec![0u8; out_stride * height as usize];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let src_x = offset as usize + x;
+            if bit_at(ink, stride, src_x, y) {
+                out[y * out_stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    out
+}
+
+/// Helper used by tests and the UI to validate the raster contract.
+pub fn raster_is_valid(raster: &PackedRaster, head_width_dots: u32, height_dots: u32) -> bool {
+    raster.width_dots() == head_width_dots
+        && raster.height_rows == height_dots.min(u16::MAX as u32) as u16
+        && raster.data.len() == raster.width_bytes as usize * raster.height_rows as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cprint_doc::{
+        EffectStack, QuantSettings, SceneObject, ShapeKind, ShapeObject, TextObject, Transform,
+    };
+
+    fn params() -> RenderParams {
+        RenderParams {
+            head_width_dots: 32,
+            paper_offset_dots: 4,
+            paper_width_dots: 16,
+            height_dots: 16,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+        }
+    }
+
+    fn frame_object() -> SceneObject {
+        SceneObject::new(
+            1,
+            "Рамка",
+            Transform::new(1.0, 2.0, 12.0, 8.0),
+            ObjectKind::Shape(ShapeObject {
+                shape: ShapeKind::Frame,
+                stroke_dots: 1.0,
+                filled: false,
+            }),
+        )
+    }
+
+    #[test]
+    fn shape_frame_and_text_give_a_valid_raster() {
+        let mut doc = Document::new();
+        doc.add_object(frame_object());
+        let text = TextObject {
+            content: "Aa".into(),
+            height_dots: 12.0,
+            line_spacing: 1.0,
+            ..TextObject::default()
+        };
+        doc.add_object(SceneObject::new(
+            2,
+            "Надпись",
+            Transform::new(2.0, 10.0, 24.0, 12.0),
+            ObjectKind::Text(text),
+        ));
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(raster_is_valid(&out.packed, 32, 16));
+        assert_eq!(out.packed.width_bytes, 4);
+        assert_eq!(out.packed.height_rows, 16);
+        assert_eq!(out.original.width, 16);
+        assert_eq!(out.rows, 16);
+        assert!(out.ink_fraction > 0.0);
+        assert!(!out.warnings.contains(&RenderWarning::EmptyCanvas));
+        assert!(!out.packed.is_empty());
+    }
+
+    #[test]
+    fn object_outside_paper_is_reported() {
+        let mut doc = Document::new();
+        let mut object = frame_object();
+        object.transform.x = -1.0;
+        doc.add_object(object);
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(out.warnings.contains(&RenderWarning::ObjectClipped {
+            id: 1,
+            name: "Рамка".into()
+        }));
+    }
+
+    #[test]
+    fn empty_document_is_reported() {
+        let doc = Document::new();
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(out.warnings.contains(&RenderWarning::EmptyCanvas));
+        assert!(out.packed.is_empty());
+        assert_eq!(out.ink_fraction, 0.0);
+    }
+
+    #[test]
+    fn paper_mask_is_enforced_for_oversized_objects() {
+        let mut doc = Document::new();
+        let mut object = frame_object();
+        object.transform.w = 40.0; // far beyond the 16-dot paper strip
+        object.transform.x = 8.0;
+        doc.add_object(object);
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        let head = params().head_width_dots;
+        let lo = head - (params().paper_offset_dots + params().paper_width_dots);
+        let hi = head - params().paper_offset_dots;
+        for y in 0..params().height_dots as usize {
+            let row = out.packed.row(y);
+            for x in 0..head {
+                let on = row[x as usize / 8] & (0x80 >> (x % 8)) != 0;
+                assert!(!on || (lo..hi).contains(&x), "leak at x={x} y={y}");
+            }
+        }
+        assert!(out.warnings.contains(&RenderWarning::ObjectClipped {
+            id: 1,
+            name: "Рамка".into()
+        }));
+    }
+
+    #[test]
+    fn dense_ink_and_unsupported_mode_are_reported() {
+        let mut doc = Document::new();
+        doc.output_mode = cprint_doc::OutputMode::Gray;
+        doc.add_object(SceneObject::new(
+            1,
+            "Заливка",
+            Transform::new(0.0, 0.0, 16.0, 16.0),
+            ObjectKind::Shape(ShapeObject {
+                shape: ShapeKind::Rect,
+                stroke_dots: 1.0,
+                filled: true,
+            }),
+        ));
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(
+            out.original.data.iter().any(|v| *v < 128),
+            "фигуры должны быть видны и в режиме «Оригинал»"
+        );
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| matches!(w, RenderWarning::DenseInk { .. })));
+        assert!(out
+            .warnings
+            .contains(&RenderWarning::OutputModeUnsupported {
+                mode: "gray".into()
+            }));
+    }
+
+    #[test]
+    fn bad_params_are_rejected() {
+        let mut bad = params();
+        bad.head_width_dots = 0;
+        assert!(Renderer::new().render(&Document::new(), &bad).is_err());
+        let mut bad = params();
+        bad.paper_width_dots = 0;
+        assert!(Renderer::new().render(&Document::new(), &bad).is_err());
+    }
+
+    #[test]
+    fn renderer_exposes_the_font_registry() {
+        let mut renderer = Renderer::new();
+        assert!(renderer.families().contains(&"DejaVu Sans".to_string()));
+        assert!(renderer.font_book_mut().has_family("DejaVu Sans Mono"));
+    }
+
+    #[test]
+    fn pix_to_pix_repeats_each_source_pixel_scale_times() {
+        let source = image::GrayImage::from_raw(2, 2, vec![0, 255, 255, 0]).unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(source)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut doc = Document::new();
+        let asset = doc.add_asset("пиксели", "pixels.png", 2, 2, bytes);
+        doc.add_object(SceneObject::new(
+            1,
+            "Пиксели",
+            // w/h are deliberately wrong: pix-to-pix must use source × scale.
+            Transform::new(0.0, 0.0, 1.0, 1.0),
+            ObjectKind::PixToPix {
+                asset_id: asset,
+                scale: 2,
+            },
+        ));
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert_eq!(out.original.get(0, 0), 0);
+        assert_eq!(out.original.get(1, 1), 0);
+        assert_eq!(out.original.get(2, 0), 255);
+        assert_eq!(out.original.get(0, 2), 255);
+    }
+
+    #[test]
+    fn image_asset_is_decoded_cached_and_invalidatable() {
+        let img = image::GrayImage::from_raw(2, 2, vec![0, 255, 128, 64]).unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut doc = Document::new();
+        let asset = doc.add_asset("тест", "test.png", 2, 2, bytes);
+        let object = SceneObject::new(
+            1,
+            "Картинка",
+            Transform::new(0.0, 0.0, 4.0, 4.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: EffectStack::default(),
+                quant: QuantSettings::Threshold { threshold: 128 },
+            },
+        );
+        let id = doc.add_object(object);
+        let mut renderer = Renderer::new();
+        let first = renderer.render(&doc, &params()).unwrap();
+        let second = renderer.render(&doc, &params()).unwrap();
+        assert_eq!(first.packed, second.packed);
+        assert_eq!(doc.object(id).unwrap().name, "Картинка");
+        renderer.invalidate_asset(asset);
+        let third = renderer.render(&doc, &params()).unwrap();
+        assert_eq!(first.packed, third.packed);
+    }
+}

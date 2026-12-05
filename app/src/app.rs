@@ -1,0 +1,861 @@
+//! eframe application: frame loop, shortcuts, file/clipboard actions,
+//! background render scheduling and printer event plumbing.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use cprint_doc::{
+    CoalesceKey, Document, ObjectKind, QuantSettings, SceneObject, ShapeObject, TextObject,
+    Transform,
+};
+use eframe::egui;
+use egui::{Key, Modifiers};
+
+use crate::canvas;
+use crate::dialogs;
+use crate::panels;
+use crate::render_worker::RenderRequest;
+use crate::state::{App, Dialog, PendingAction, ViewMode, RENDER_DEBOUNCE};
+use crate::util;
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_printer_events(ctx);
+        self.poll_render(ctx);
+        self.handle_shortcuts(ctx);
+        self.handle_dnd(ctx);
+        self.check_upcoming_state(ctx);
+
+        panels::status_bar(self, ctx);
+        panels::menu_bar(self, ctx);
+        panels::view_toolbar(self, ctx);
+        panels::left_panel(self, ctx);
+        panels::right_panel(self, ctx);
+        panels::bottom_bar(self, ctx);
+        dialogs::recovery_banner(self, ctx);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(egui::Margin::same(0)))
+            .show(ctx, |ui| {
+                canvas::show(self, ui);
+            });
+
+        dialogs::show(self, ctx);
+        panels::toasts(self, ctx);
+
+        self.schedule_render(ctx);
+        self.autosave_tick();
+        self.handle_close(ctx);
+    }
+}
+
+impl App {
+    // ==================================================================
+    // Shortcuts
+    // ==================================================================
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let text_focus = ctx.memory(|m| m.focused().is_some());
+        let ctrl = Modifiers::CTRL;
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let shift = Modifiers::SHIFT;
+
+        // Always available.
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::S))) {
+            self.save();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl_shift, Key::S))) {
+            self.save_as();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::O))) {
+            self.request_open();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::N))) {
+            self.request_new();
+        }
+        if text_focus {
+            return;
+        }
+
+        // Edit.
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::Z))) {
+            self.undo();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl_shift, Key::Z)))
+            || ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::Y)))
+        {
+            self.redo();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::C))) {
+            self.copy_selected();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::V))) {
+            self.paste();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::D))) {
+            self.duplicate_selected();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::A))) {
+            self.select_all();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace))
+        {
+            self.delete_selected();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.clear_selection();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+            if let Some(id) = self.primary_selection() {
+                self.renaming = Some(id);
+                self.rename_buf = self
+                    .doc
+                    .object(id)
+                    .map(|o| o.name.clone())
+                    .unwrap_or_default();
+                self.show_left = true;
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::P))
+        {
+            self.mode = match self.mode {
+                ViewMode::Original => ViewMode::Print,
+                ViewMode::Print => ViewMode::Original,
+            };
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::L))) {
+            self.show_left = !self.show_left;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::P))) {
+            self.open_print_dialog();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::Num0))) {
+            self.zoom_fit();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::Num1))) {
+            self.zoom_set(1.0);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Plus))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Equals))
+        {
+            self.zoom_step(1.25);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Minus)) {
+            self.zoom_step(0.8);
+        }
+
+        // Arrow movement (1 dot / 8 dots with Shift).
+        let mut delta = egui::Vec2::ZERO;
+        let fine = 1.0;
+        let coarse = self.dots_per_mm().round().max(1.0);
+        for (key, dx, dy) in [
+            (Key::ArrowLeft, -1.0, 0.0),
+            (Key::ArrowRight, 1.0, 0.0),
+            (Key::ArrowUp, 0.0, -1.0),
+            (Key::ArrowDown, 0.0, 1.0),
+        ] {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                delta += egui::vec2(dx, dy) * fine;
+            }
+            if ctx.input_mut(|i| i.consume_key(shift, key)) {
+                delta += egui::vec2(dx, dy) * coarse;
+            }
+        }
+        if delta != egui::Vec2::ZERO && !self.selection.is_empty() {
+            let ids = self.selection.clone();
+            self.doc.translate(&ids, delta.x, delta.y);
+            self.record_edit(Some(CoalesceKey::document("arrow-move")));
+        }
+    }
+
+    // ==================================================================
+    // Render scheduling
+    // ==================================================================
+    fn poll_render(&mut self, ctx: &egui::Context) {
+        while let Some(resp) = self.renderer.try_recv() {
+            self.render_busy = false;
+            if resp.generation < self.rendered_generation {
+                continue;
+            }
+            match resp.result {
+                Ok(out) => {
+                    let max_side = ctx.input(|i| i.max_texture_side);
+                    let (orig_tex, orig_step) = util::upload_gray(
+                        ctx,
+                        format!("original-{}", resp.generation),
+                        &out.original,
+                        max_side,
+                    );
+                    let (print_tex, print_step) = util::upload_packed(
+                        ctx,
+                        format!("print-{}", resp.generation),
+                        &out.packed,
+                        max_side,
+                    );
+                    self.original_tex = Some(orig_tex);
+                    self.print_tex = Some(print_tex);
+                    self.original_tex_step = orig_step;
+                    self.print_tex_step = print_step;
+                    self.rendered_packed = Some(out.packed.clone());
+                    self.rendered = Some(out);
+                    self.rendered_generation = resp.generation;
+                    self.render_error = None;
+                }
+                Err(err) => {
+                    tracing::warn!("render failed: {err}");
+                    self.render_error = Some(err.clone());
+                    self.toast(format!("Ошибка рендера: {err}"), true);
+                }
+            }
+        }
+    }
+
+    fn schedule_render(&mut self, ctx: &egui::Context) {
+        let params = self.render_params();
+        let sig = (
+            params.head_width_dots,
+            params.paper_offset_dots,
+            params.paper_width_dots,
+            params.height_dots,
+            params.dpi.to_bits(),
+        );
+        if self.last_render_sig != Some(sig) {
+            self.render_dirty = true;
+            self.last_change = Instant::now();
+        }
+        if self.render_dirty && !self.render_busy && self.last_change.elapsed() >= RENDER_DEBOUNCE {
+            self.render_generation += 1;
+            self.last_render_sig = Some(sig);
+            self.renderer.request(RenderRequest {
+                generation: self.render_generation,
+                doc: self.doc.clone(),
+                params,
+            });
+            self.render_busy = true;
+            self.render_dirty = false;
+        }
+        if self.render_busy {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    // ==================================================================
+    // Autosave / close
+    // ==================================================================
+    fn autosave_tick(&mut self) {
+        let interval = Duration::from_secs(self.config.config.editor.autosave_secs.max(5));
+        if self.dirty && self.last_autosave.elapsed() >= interval {
+            self.autosave();
+            self.last_autosave = Instant::now();
+        }
+    }
+
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.exit_after_save {
+                self.save_state_file();
+                return;
+            }
+            if self.dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending_action = Some(PendingAction::Quit);
+                self.dialog = Dialog::ConfirmQuit;
+            } else {
+                self.save_state_file();
+            }
+        }
+    }
+
+    // ==================================================================
+    // Document actions
+    // ==================================================================
+    pub fn request_new(&mut self) {
+        if self.dirty {
+            self.pending_action = Some(PendingAction::New);
+            self.dialog = Dialog::ConfirmDiscard;
+        } else {
+            self.new_project();
+        }
+    }
+
+    pub fn request_open(&mut self) {
+        if self.dirty {
+            self.pending_action = Some(PendingAction::Open);
+            self.dialog = Dialog::ConfirmDiscard;
+        } else {
+            self.open_dialog_now();
+        }
+    }
+
+    pub fn request_quit(&mut self) {
+        if self.dirty {
+            self.pending_action = Some(PendingAction::Quit);
+            self.dialog = Dialog::ConfirmQuit;
+        } else {
+            self.exit_after_save = true;
+        }
+    }
+
+    pub fn complete_pending(&mut self) {
+        let Some(action) = self.pending_action.take() else {
+            self.dialog = Dialog::None;
+            return;
+        };
+        self.dialog = Dialog::None;
+        match action {
+            PendingAction::New => self.new_project(),
+            PendingAction::Open => self.open_dialog_now(),
+            PendingAction::Quit => self.exit_after_save = true,
+        }
+    }
+
+    pub fn complete_pending_without_save(&mut self) {
+        let Some(action) = self.pending_action.take() else {
+            self.dialog = Dialog::None;
+            return;
+        };
+        self.dialog = Dialog::None;
+        match action {
+            PendingAction::New => self.new_project(),
+            PendingAction::Open => self.open_dialog_now(),
+            PendingAction::Quit => self.exit_after_save = true,
+        }
+    }
+
+    pub fn new_project(&mut self) {
+        let mut doc = Document::new();
+        doc.set_printer_snapshot(
+            Some(self.profile.id.clone()),
+            self.dpi(),
+            self.head_width_dots(),
+        );
+        self.set_project(doc, None);
+        let _ = std::fs::remove_file(&self.autosave_path);
+        self.startup_recovery = None;
+        self.toast("Новый проект", false);
+    }
+
+    pub fn save(&mut self) -> bool {
+        if let Some(path) = self.file_path.clone() {
+            self.save_to(&path)
+        } else {
+            self.save_as()
+        }
+    }
+
+    pub fn save_as(&mut self) -> bool {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("CatPrint project", &["cprint"])
+            .set_file_name("project.cprint");
+        if let Some(dir) = self.file_path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        match dialog.save_file() {
+            Some(mut path) => {
+                if path.extension().is_none() {
+                    path.set_extension("cprint");
+                }
+                self.save_to(&path)
+            }
+            None => false,
+        }
+    }
+
+    fn save_to(&mut self, path: &Path) -> bool {
+        self.doc.set_printer_snapshot(
+            Some(self.profile.id.clone()),
+            self.dpi(),
+            self.head_width_dots(),
+        );
+        match cprint_doc::save_project_atomic(&self.doc, path) {
+            Ok(()) => {
+                self.file_path = Some(path.to_path_buf());
+                self.dirty = false;
+                let s = path.to_string_lossy().to_string();
+                self.persisted.recent_files.retain(|r| r != &s);
+                self.persisted.recent_files.insert(0, s);
+                self.persisted.recent_files.truncate(8);
+                self.save_state_file();
+                let _ = std::fs::remove_file(&self.autosave_path);
+                self.toast(format!("Сохранено: {}", path.display()), false);
+                true
+            }
+            Err(err) => {
+                self.toast(format!("Не удалось сохранить: {err}"), true);
+                false
+            }
+        }
+    }
+
+    pub fn open_dialog_now(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CatPrint project", &["cprint"])
+            .pick_file()
+        else {
+            return;
+        };
+        match cprint_doc::load_project(&path) {
+            Ok(doc) => {
+                if let Some(saved_dpi) = doc.printer_dpi {
+                    if (saved_dpi - self.dpi()).abs() > 0.5 {
+                        self.toast(
+                            format!(
+                                "Проект сохранён для DPI {:.0}, активный профиль {:.0} — возможен масштаб",
+                                saved_dpi,
+                                self.dpi()
+                            ),
+                            false,
+                        );
+                    }
+                }
+                self.set_project(doc, Some(path));
+                self.toast("Проект открыт", false);
+            }
+            Err(err) => self.toast(format!("Не удалось открыть проект: {err}"), true),
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection = self
+            .doc
+            .objects
+            .iter()
+            .filter(|o| o.visible)
+            .map(|o| o.id)
+            .collect();
+    }
+
+    pub fn delete_selected(&mut self) {
+        let ids = self.selection.clone();
+        self.delete_objects(&ids);
+    }
+
+    pub fn delete_objects(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut removed_assets = Vec::new();
+        for id in ids {
+            if let Some((_, obj)) = self.doc.remove_object(*id) {
+                match &obj.kind {
+                    ObjectKind::Image { asset_id, .. } | ObjectKind::PixToPix { asset_id, .. } => {
+                        removed_assets.push(*asset_id)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for asset in removed_assets {
+            self.doc.gc_asset(asset);
+        }
+        self.selection.retain(|id| !ids.contains(id));
+        self.record_edit(None);
+    }
+
+    pub fn copy_selected(&mut self) {
+        self.clipboard = self
+            .selection
+            .iter()
+            .filter_map(|id| self.doc.object(*id).cloned())
+            .collect();
+        if !self.clipboard.is_empty() {
+            self.toast(
+                format!("Скопировано объектов: {}", self.clipboard.len()),
+                false,
+            );
+        }
+    }
+
+    pub fn paste(&mut self) {
+        // External image clipboard has priority (when no text field is focused).
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(image) = clipboard.get_image() {
+                let w = image.width as u32;
+                let h = image.height as u32;
+                let mut rgba = Vec::with_capacity(image.bytes.len());
+                for chunk in image.bytes.chunks_exact(4) {
+                    rgba.push(chunk[0]);
+                    rgba.push(chunk[1]);
+                    rgba.push(chunk[2]);
+                    rgba.push(chunk[3]);
+                }
+                let img = image::RgbaImage::from_raw(w, h, rgba);
+                if let Some(img) = img {
+                    let mut png = Vec::new();
+                    if image::DynamicImage::ImageRgba8(img)
+                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                        .is_ok()
+                    {
+                        self.add_image_bytes(png, "clipboard.png".into(), false);
+                        return;
+                    }
+                }
+            }
+        }
+        if self.clipboard.is_empty() {
+            self.toast("Буфер обмена пуст", false);
+            return;
+        }
+        let clip = self.clipboard.clone();
+        for mut obj in clip {
+            obj.transform.x += 10.0;
+            obj.transform.y += 10.0;
+            let id = self.doc.add_object(obj);
+            if !self.selection.contains(&id) {
+                self.selection.push(id);
+            }
+        }
+        self.record_edit(None);
+    }
+
+    pub fn duplicate_selected(&mut self) {
+        let ids = self.selection.clone();
+        let mut new_ids = Vec::new();
+        for id in ids {
+            if let Some(new_id) = self.doc.duplicate_object(id) {
+                new_ids.push(new_id);
+            }
+        }
+        if !new_ids.is_empty() {
+            self.selection = new_ids;
+            self.record_edit(None);
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if self.history.undo(&mut self.doc) {
+            self.selection.retain(|id| self.doc.object(*id).is_some());
+            self.dirty = true;
+            self.render_dirty = true;
+            self.last_change = Instant::now();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.history.redo(&mut self.doc) {
+            self.selection.retain(|id| self.doc.object(*id).is_some());
+            self.dirty = true;
+            self.render_dirty = true;
+            self.last_change = Instant::now();
+        }
+    }
+
+    pub fn zoom_fit(&mut self) {
+        self.fit_pending = true;
+    }
+
+    pub fn zoom_set(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(crate::state::ZOOM_MIN, crate::state::ZOOM_MAX);
+        self.pan = egui::Vec2::ZERO;
+    }
+
+    pub fn zoom_step(&mut self, factor: f32) {
+        let new = (self.zoom * factor).clamp(crate::state::ZOOM_MIN, crate::state::ZOOM_MAX);
+        self.pan *= new / self.zoom;
+        self.zoom = new;
+    }
+
+    // ==================================================================
+    // Objects
+    // ==================================================================
+    pub fn add_image_dialog(&mut self, pix_to_pix: bool) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Изображения",
+                &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+            )
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "image".into());
+                    self.add_image_bytes(bytes, name, pix_to_pix);
+                }
+                Err(err) => self.toast(format!("Не удалось прочитать файл: {err}"), true),
+            }
+        }
+    }
+
+    pub fn add_image_bytes(&mut self, bytes: Vec<u8>, file_name: String, pix_to_pix: bool) {
+        let Some((w, h)) = util::image_dimensions(&bytes) else {
+            self.toast("Не удалось распознать изображение", true);
+            return;
+        };
+        let asset_id = self.doc.add_asset(&file_name, &file_name, w, h, bytes);
+        let paper_w = self.paper_width_dots() as f32;
+        let display_name = file_name
+            .rsplit('.')
+            .nth(1)
+            .map(|_| file_name.clone())
+            .unwrap_or_else(|| file_name.clone());
+
+        let (tw, th, kind) = if pix_to_pix {
+            let kind = ObjectKind::PixToPix { asset_id, scale: 1 };
+            (w as f32, h as f32, kind)
+        } else {
+            let scale = (paper_w * 0.9 / w as f32).min(1.0);
+            let tw = (w as f32 * scale).max(1.0);
+            let th = (h as f32 * scale).max(1.0);
+            let kind = ObjectKind::Image {
+                asset_id,
+                crop: None,
+                effects: Default::default(),
+                quant: quant_from_preset(&self.config.config.editor.default_dither),
+            };
+            (tw, th, kind)
+        };
+        let x = ((paper_w - tw) * 0.5).max(0.0);
+        let transform = Transform::new(x, 40.0, tw, th);
+        let obj = SceneObject::new(0, display_name, transform, kind);
+        let id = self.doc.add_object(obj);
+        self.select_only(id);
+        self.record_edit(None);
+        if pix_to_pix && tw > paper_w {
+            self.toast(
+                "Pix-to-pix шире области бумаги — часть изображения будет обрезана",
+                false,
+            );
+        }
+        if !pix_to_pix && (w as f32) < paper_w * 0.25 {
+            self.toast(
+                "Изображение небольшое — для пиксель-арта используйте Pix-to-pix",
+                false,
+            );
+        }
+    }
+
+    pub fn replace_image_dialog(&mut self, object_id: u64) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Изображения",
+                &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.toast("Не удалось прочитать файл", true);
+            return;
+        };
+        let Some((w, h)) = util::image_dimensions(&bytes) else {
+            self.toast("Не удалось распознать изображение", true);
+            return;
+        };
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "image".into());
+        let new_asset = self.doc.add_asset(&file_name, &file_name, w, h, bytes);
+        let mut old_asset = None;
+        if let Some(obj) = self.doc.object_mut(object_id) {
+            match &mut obj.kind {
+                ObjectKind::Image { asset_id, .. } => {
+                    old_asset = Some(*asset_id);
+                    *asset_id = new_asset;
+                }
+                ObjectKind::PixToPix { asset_id, scale } => {
+                    old_asset = Some(*asset_id);
+                    *asset_id = new_asset;
+                    obj.transform.w = (w * *scale) as f32;
+                    obj.transform.h = (h * *scale) as f32;
+                }
+                _ => {}
+            }
+        }
+        if let Some(old) = old_asset {
+            self.doc.gc_asset(old);
+        }
+        self.record_edit(None);
+    }
+
+    pub fn add_text(&mut self) {
+        let dpm = self.dots_per_mm();
+        let text = TextObject {
+            content: "Текст".into(),
+            ..Default::default()
+        };
+        let transform = Transform::new(
+            self.paper_width_dots() as f32 * 0.1,
+            dpm * 10.0,
+            self.paper_width_dots() as f32 * 0.8,
+            24.0,
+        );
+        let id = self.doc.add_object(SceneObject::new(
+            0,
+            "Текст",
+            transform,
+            ObjectKind::Text(text),
+        ));
+        self.select_only(id);
+        self.sync_text_bounds(id);
+        self.record_edit(None);
+        self.focus_text_request = true;
+    }
+
+    pub fn add_shape(&mut self) {
+        let w = self.paper_width_dots() as f32;
+        let shape = ShapeObject {
+            shape: cprint_doc::ShapeKind::Rect,
+            stroke_dots: 2.0,
+            filled: false,
+        };
+        let transform = Transform::new(w * 0.15, 80.0, w * 0.7, 160.0);
+        let id = self.doc.add_object(SceneObject::new(
+            0,
+            "Фигура",
+            transform,
+            ObjectKind::Shape(shape),
+        ));
+        self.select_only(id);
+        self.record_edit(None);
+    }
+
+    // ==================================================================
+    // Export
+    // ==================================================================
+    pub fn open_print_dialog(&mut self) {
+        if self.rendered_packed.is_none() {
+            self.render_dirty = true;
+            self.last_change = Instant::now() - RENDER_DEBOUNCE;
+        }
+        self.dialog = Dialog::Print;
+    }
+
+    pub fn export_png(&mut self) {
+        let Some(raster) = self.rendered_packed.clone() else {
+            self.toast("Предпросмотр ещё не готов", true);
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .set_file_name("print.png")
+            .save_file()
+        else {
+            return;
+        };
+        let img = logical_gray_from_packed(&raster);
+        match img.save(&path) {
+            Ok(()) => self.toast(format!("Экспорт PNG: {}", path.display()), false),
+            Err(err) => self.toast(format!("Ошибка экспорта: {err}"), true),
+        }
+    }
+
+    pub fn export_bin(&mut self) {
+        let Some(raster) = self.rendered_packed.clone() else {
+            self.toast("Предпросмотр ещё не готов", true);
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("ESC/POS binary", &["bin"])
+            .set_file_name("print.bin")
+            .save_file()
+        else {
+            return;
+        };
+        let opts = cprint_printer::JobOptions {
+            density: self.config.config.print.density,
+            feed_lines: self.config.config.print.feed_lines,
+            chunk_bytes: self.profile.transport.chunk_bytes,
+            chunk_pause: Duration::from_millis(self.profile.transport.chunk_pause_ms),
+            width_dots: self.head_width_dots(),
+        };
+        match cprint_printer::build_job(&raster, &opts) {
+            Ok(bytes) => match std::fs::write(&path, bytes) {
+                Ok(()) => self.toast(format!("Экспорт .bin: {}", path.display()), false),
+                Err(err) => self.toast(format!("Ошибка экспорта: {err}"), true),
+            },
+            Err(err) => self.toast(format!("Валидатор растра: {err}"), true),
+        }
+    }
+
+    // ==================================================================
+    // Drag-n-drop
+    // ==================================================================
+    fn handle_dnd(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "image".into());
+                        self.add_image_bytes(bytes, name, false);
+                    }
+                    Err(err) => self.toast(format!("DnD: {err}"), true),
+                }
+            } else if let Some(bytes) = file.bytes {
+                self.add_image_bytes(bytes.to_vec(), file.name, false);
+            }
+        }
+    }
+
+    // ==================================================================
+    // Misc
+    // ==================================================================
+    fn check_upcoming_state(&mut self, ctx: &egui::Context) {
+        if self.exit_after_save {
+            self.save_state_file();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Apply persisted window size once.
+        if !self.window_size_applied {
+            if let Some(size) = self.persisted.window_size {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                    size[0], size[1],
+                )));
+            }
+            self.window_size_applied = true;
+        }
+        // Record window size for the next run.
+        let size = ctx.input(|i| i.screen_rect().size());
+        if size.x > 100.0 && size.y > 100.0 {
+            self.persisted.window_size = Some([size.x, size.y]);
+        }
+    }
+}
+
+fn quant_from_preset(name: &str) -> QuantSettings {
+    match name {
+        "floyd" | "floyd_steinberg" => QuantSettings::FloydSteinberg { strength: 1.0 },
+        "atkinson" => QuantSettings::Atkinson { strength: 1.0 },
+        "bayer4" => QuantSettings::Bayer {
+            size: cprint_doc::BayerSize::N4,
+            strength: 1.0,
+        },
+        "bayer8" => QuantSettings::Bayer {
+            size: cprint_doc::BayerSize::N8,
+            strength: 1.0,
+        },
+        _ => QuantSettings::Threshold { threshold: 128 },
+    }
+}
+
+/// Converts the packed printer raster back into a logical (unrotated) image.
+pub fn logical_gray_from_packed(raster: &cprint_doc::PackedRaster) -> image::GrayImage {
+    let w = raster.width_dots();
+    let h = raster.height_rows as u32;
+    let mut img = image::GrayImage::from_pixel(w, h, image::Luma([255]));
+    for y in 0..h {
+        let py = (h - 1 - y) as usize;
+        let row = raster.row(py);
+        for x in 0..w {
+            let px = w - 1 - x;
+            let bit = (row[(px / 8) as usize] >> (7 - (px % 8))) & 1;
+            if bit == 1 {
+                img.put_pixel(x, y, image::Luma([0]));
+            }
+        }
+    }
+    img
+}

@@ -1,0 +1,218 @@
+//! Grayscale resampling and inverse rotation/flip transforms.
+
+use cprint_doc::Transform;
+
+use crate::gray::GrayImage;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeMode {
+    Nearest,
+    Area,
+    Bilinear,
+}
+
+fn clamp_u8(value: f32) -> u8 {
+    value.round().clamp(0.0, 255.0) as u8
+}
+
+/// Bilinear sample at a source coordinate expressed in pixel centres.
+/// Coordinates outside the source fade to paper white.
+pub fn sample_bilinear(src: &GrayImage, x: f32, y: f32) -> u8 {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let p00 = src.get(x0 as i32, y0 as i32) as f32;
+    let p10 = src.get(x0 as i32 + 1, y0 as i32) as f32;
+    let p01 = src.get(x0 as i32, y0 as i32 + 1) as f32;
+    let p11 = src.get(x0 as i32 + 1, y0 as i32 + 1) as f32;
+    clamp_u8((p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy)
+}
+
+/// Resizes a grayscale image to `dw × dh` using the chosen sampler.
+/// Zero-sized destinations collapse to a single white pixel.
+pub fn resize_gray(src: &GrayImage, dw: u32, dh: u32, mode: ResizeMode) -> GrayImage {
+    let dw = dw.max(1);
+    let dh = dh.max(1);
+    let mut out = GrayImage::new_white(dw, dh);
+    if src.width == 0 || src.height == 0 {
+        return out;
+    }
+    if dw == src.width && dh == src.height {
+        return src.clone();
+    }
+    match mode {
+        ResizeMode::Nearest => {
+            for y in 0..dh {
+                let sy = (((y as f32 + 0.5) * src.height as f32 / dh as f32).floor()) as i32;
+                for x in 0..dw {
+                    let sx = (((x as f32 + 0.5) * src.width as f32 / dw as f32).floor()) as i32;
+                    out.set(x as i32, y as i32, src.get(sx, sy));
+                }
+            }
+        }
+        ResizeMode::Bilinear => {
+            for y in 0..dh {
+                let sy = ((y as f32 + 0.5) * src.height as f32 / dh as f32 - 0.5)
+                    .clamp(0.0, (src.height - 1) as f32);
+                for x in 0..dw {
+                    let sx = ((x as f32 + 0.5) * src.width as f32 / dw as f32 - 0.5)
+                        .clamp(0.0, (src.width - 1) as f32);
+                    out.set(x as i32, y as i32, sample_bilinear(src, sx, sy));
+                }
+            }
+        }
+        ResizeMode::Area => {
+            for y in 0..dh {
+                let sy0 = y as f32 * src.height as f32 / dh as f32;
+                let sy1 = (y + 1) as f32 * src.height as f32 / dh as f32;
+                for x in 0..dw {
+                    let sx0 = x as f32 * src.width as f32 / dw as f32;
+                    let sx1 = (x + 1) as f32 * src.width as f32 / dw as f32;
+                    let mut sum = 0.0f32;
+                    let mut weight = 0.0f32;
+                    for sy in sy0.floor() as i32..sy1.ceil() as i32 {
+                        let wy = (sy1 - sy0)
+                            .min((sy + 1) as f32 - sy0.max(sy as f32))
+                            .max(0.0);
+                        for sx in sx0.floor() as i32..sx1.ceil() as i32 {
+                            let wx = (sx1 - sx0)
+                                .min((sx + 1) as f32 - sx0.max(sx as f32))
+                                .max(0.0);
+                            let w = wx * wy;
+                            if w > 0.0 {
+                                sum += src.get(sx, sy) as f32 * w;
+                                weight += w;
+                            }
+                        }
+                    }
+                    out.set(
+                        x as i32,
+                        y as i32,
+                        if weight > 0.0 {
+                            clamp_u8(sum / weight)
+                        } else {
+                            255
+                        },
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Applies an object's flips and rotation with an inverse mapping around the
+/// centre of the destination. `pix_to_pix` selects nearest sampling and integer
+/// centres, which keeps 1 source pixel exactly aligned to `scale` dots.
+pub fn transform_gray(
+    src: &GrayImage,
+    dw: u32,
+    dh: u32,
+    transform: &Transform,
+    pix_to_pix: bool,
+) -> GrayImage {
+    let dw = dw.max(1);
+    let dh = dh.max(1);
+    let mut out = GrayImage::new_white(dw, dh);
+    if src.width == 0 || src.height == 0 {
+        return out;
+    }
+    let rad = -transform.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    if pix_to_pix {
+        let dcx = (dw - 1) as f32 * 0.5;
+        let dcy = (dh - 1) as f32 * 0.5;
+        let scx = (src.width - 1) as f32 * 0.5;
+        let scy = (src.height - 1) as f32 * 0.5;
+        let sx_scale = src.width as f32 / dw as f32;
+        let sy_scale = src.height as f32 / dh as f32;
+        for y in 0..dh {
+            for x in 0..dw {
+                let dx = x as f32 - dcx;
+                let dy = y as f32 - dcy;
+                let mut ux = dx * c - dy * s;
+                let mut uy = dx * s + dy * c;
+                if transform.flip_h {
+                    ux = -ux;
+                }
+                if transform.flip_v {
+                    uy = -uy;
+                }
+                let sx = (scx + ux * sx_scale).round() as i32;
+                let sy = (scy + uy * sy_scale).round() as i32;
+                out.set(x as i32, y as i32, src.get(sx, sy));
+            }
+        }
+    } else {
+        let dcx = dw as f32 * 0.5;
+        let dcy = dh as f32 * 0.5;
+        let scx = src.width as f32 * 0.5;
+        let scy = src.height as f32 * 0.5;
+        let sx_scale = src.width as f32 / dw as f32;
+        let sy_scale = src.height as f32 / dh as f32;
+        for y in 0..dh {
+            for x in 0..dw {
+                let dx = x as f32 + 0.5 - dcx;
+                let dy = y as f32 + 0.5 - dcy;
+                let mut ux = dx * c - dy * s;
+                let mut uy = dx * s + dy * c;
+                if transform.flip_h {
+                    ux = -ux;
+                }
+                if transform.flip_v {
+                    uy = -uy;
+                }
+                let sx = (scx + ux * sx_scale) - 0.5;
+                let sy = (scy + uy * sy_scale) - 0.5;
+                out.set(x as i32, y as i32, sample_bilinear(src, sx, sy));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source_2x2() -> GrayImage {
+        GrayImage::from_raw(2, 2, vec![0, 255, 255, 0]).unwrap()
+    }
+
+    #[test]
+    fn area_downscales_by_averaging() {
+        let out = resize_gray(&source_2x2(), 1, 1, ResizeMode::Area);
+        assert_eq!((out.width, out.height, out.data), (1, 1, vec![128]));
+    }
+
+    #[test]
+    fn bilinear_and_nearest_downscale_2x2_to_1x1() {
+        let bilinear = resize_gray(&source_2x2(), 1, 1, ResizeMode::Bilinear);
+        assert_eq!(bilinear.get(0, 0), 128);
+        let nearest = resize_gray(&source_2x2(), 1, 1, ResizeMode::Nearest);
+        assert_eq!(nearest.get(0, 0), 0);
+    }
+
+    #[test]
+    fn upscale_1x1_to_2x2_repeats_the_pixel() {
+        let src = GrayImage::from_raw(1, 1, vec![64]).unwrap();
+        for mode in [ResizeMode::Nearest, ResizeMode::Area, ResizeMode::Bilinear] {
+            let out = resize_gray(&src, 2, 2, mode);
+            assert_eq!(out.data, vec![64; 4], "failed for {mode:?}");
+        }
+    }
+
+    #[test]
+    fn flip_rotation_and_pix_mode() {
+        let src = GrayImage::from_raw(2, 1, vec![0, 255]).unwrap();
+        let mut t = Transform::new(0.0, 0.0, 2.0, 1.0);
+        t.flip_h = true;
+        let flipped = transform_gray(&src, 2, 1, &t, true);
+        assert_eq!(flipped.data, vec![255, 0]);
+        t.flip_h = false;
+        t.rotation_deg = 180.0;
+        let rotated = transform_gray(&src, 2, 1, &t, true);
+        assert_eq!(rotated.data, vec![255, 0]);
+    }
+}

@@ -1,0 +1,1079 @@
+//! Interactive canvas: rulers, pan/zoom, selection, move/resize/rotate,
+//! snapping, dot grid and canvas-height handle.
+
+use cprint_doc::{CoalesceKey, ObjectId, ObjectKind, Transform};
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
+
+use crate::state::{App, ViewMode};
+use crate::util;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+    Rotate,
+}
+
+pub enum CanvasDrag {
+    Move {
+        start: Pos2,
+        originals: Vec<(ObjectId, Transform)>,
+        primary_bbox: (f32, f32, f32, f32),
+        moved: bool,
+    },
+    Resize {
+        id: ObjectId,
+        handle: Handle,
+        original: Transform,
+        start: Pos2,
+        is_text: bool,
+        original_text_height: Option<f32>,
+    },
+    Rotate {
+        id: ObjectId,
+        original: Transform,
+        start_angle: f32,
+        changed: bool,
+    },
+    Pan {
+        start: Pos2,
+        start_pan: Vec2,
+    },
+    CanvasHeight {
+        start_y: f32,
+        start_h: u32,
+        changed: bool,
+    },
+    Marquee {
+        start: Pos2,
+        current: Pos2,
+    },
+}
+
+fn min_text_height(app: &App) -> f32 {
+    app.config.config.editor.min_text_height_dots.max(1.0)
+}
+
+/// Screen-space positions of the eight resize handles plus the rotate handle.
+pub fn handle_points(
+    t: &Transform,
+    canvas_to_screen: impl Fn(Pos2) -> Pos2,
+    zoom: f32,
+) -> Vec<(Handle, Pos2)> {
+    let (cx, cy) = t.center();
+    let rad = t.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let rh = 20.0 / zoom;
+    let local = [
+        (Handle::NW, 0.0, 0.0),
+        (Handle::N, t.w * 0.5, 0.0),
+        (Handle::NE, t.w, 0.0),
+        (Handle::E, t.w, t.h * 0.5),
+        (Handle::SE, t.w, t.h),
+        (Handle::S, t.w * 0.5, t.h),
+        (Handle::SW, 0.0, t.h),
+        (Handle::W, 0.0, t.h * 0.5),
+        (Handle::Rotate, t.w * 0.5, -rh),
+    ];
+    local
+        .iter()
+        .map(|(handle, lx, ly)| {
+            let dx = lx - t.w * 0.5;
+            let dy = ly - t.h * 0.5;
+            let wx = cx + dx * c - dy * s;
+            let wy = cy + dx * s + dy * c;
+            (*handle, canvas_to_screen(Pos2::new(wx, wy)))
+        })
+        .collect()
+}
+
+fn hit_handle(app: &App, screen: Pos2, origin: Pos2, zoom: f32) -> Option<Handle> {
+    let id = app.primary_selection()?;
+    let obj = app.doc.object(id)?;
+    if obj.locked {
+        return None;
+    }
+    let to_screen = |p: Pos2| Pos2::new(origin.x + p.x * zoom, origin.y + p.y * zoom);
+    let mut best: Option<(Handle, f32)> = None;
+    for (handle, pos) in handle_points(&obj.transform, to_screen, zoom) {
+        let d = pos.distance(screen);
+        if d <= 8.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+            best = Some((handle, d));
+        }
+    }
+    best.map(|(h, _)| h)
+}
+
+fn hit_object(app: &App, canvas: Pos2) -> Option<ObjectId> {
+    app.doc
+        .objects
+        .iter()
+        .rev()
+        .find(|o| o.visible && o.transform.contains_point(canvas.x, canvas.y))
+        .map(|o| o.id)
+}
+
+fn rotated_rect(t: &Transform) -> Vec<Pos2> {
+    let (cx, cy) = t.center();
+    let rad = t.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let hw = t.w * 0.5;
+    let hh = t.h * 0.5;
+    [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+        .iter()
+        .map(|(dx, dy)| Pos2::new(cx + dx * c - dy * s, cy + dx * s + dy * c))
+        .collect()
+}
+
+fn snap_targets(app: &App, exclude: &[ObjectId]) -> (Vec<f32>, Vec<f32>) {
+    let w = app.paper_width_dots() as f32;
+    let h = app.doc.canvas_height_dots as f32;
+    let mut xs = vec![0.0, w * 0.5, w];
+    let mut ys = vec![0.0, h * 0.5, h];
+    for obj in &app.doc.objects {
+        if exclude.contains(&obj.id) || !obj.visible {
+            continue;
+        }
+        let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
+        xs.extend([x0, (x0 + x1) * 0.5, x1]);
+        ys.extend([y0, (y0 + y1) * 0.5, y1]);
+    }
+    (xs, ys)
+}
+
+fn best_snap(value: f32, targets: &[f32], threshold: f32) -> Option<f32> {
+    targets
+        .iter()
+        .map(|t| t - value)
+        .filter(|d| d.abs() <= threshold)
+        .min_by(|a, b| {
+            a.abs()
+                .partial_cmp(&b.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let full = ui.available_rect_before_wrap();
+    if full.width() < 40.0 || full.height() < 40.0 {
+        return;
+    }
+    let resp = ui.allocate_rect(full, Sense::click_and_drag());
+    let painter = ui.painter().clone();
+
+    let ruler_top = 22.0;
+    let ruler_left = 28.0;
+    let view = Rect::from_min_max(
+        Pos2::new(full.left() + ruler_left, full.top() + ruler_top),
+        full.max,
+    );
+
+    let cw = app.paper_width_dots() as f32;
+    let ch = app.doc.canvas_height_dots as f32;
+
+    if app.fit_pending {
+        let zx = (view.width() - 24.0) / cw;
+        let zy = (view.height() - 24.0) / ch;
+        app.zoom = zx.min(zy).clamp(crate::state::ZOOM_MIN, 8.0);
+        app.pan = Vec2::ZERO;
+        app.fit_pending = false;
+    }
+
+    let size = Vec2::new(cw * app.zoom, ch * app.zoom);
+    let origin = view.center() + app.pan - size * 0.5;
+
+    // ---------------- zoom ----------------
+    if resp.hovered() {
+        let (scroll, zoom_delta, pointer) =
+            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+        if zoom_delta != 1.0 {
+            let p = pointer.unwrap_or(view.center());
+            zoom_around(app, &view, &origin, p, zoom_delta, cw, ch);
+        } else if scroll.y.abs() > 0.0 {
+            let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            if ctrl {
+                let p = pointer.unwrap_or(view.center());
+                let factor = (scroll.y * 0.0015).exp();
+                zoom_around(app, &view, &origin, p, factor, cw, ch);
+            }
+        }
+    }
+    // Recompute after zoom.
+    let zoom = app.zoom;
+    let size = Vec2::new(cw * zoom, ch * zoom);
+    let origin = view.center() + app.pan - size * 0.5;
+    let paper_rect = Rect::from_min_size(origin, size);
+    let to_screen = move |p: Pos2| Pos2::new(origin.x + p.x * zoom, origin.y + p.y * zoom);
+    let to_canvas = move |p: Pos2| Pos2::new((p.x - origin.x) / zoom, (p.y - origin.y) / zoom);
+
+    let pointer = resp.interact_pointer_pos();
+    let alt = ui.input(|i| i.modifiers.alt);
+    let shift = ui.input(|i| i.modifiers.shift);
+    let space = ui.input(|i| i.key_down(egui::Key::Space));
+    let middle = ui.input(|i| i.pointer.middle_down());
+
+    // ---------------- drag start ----------------
+    if resp.drag_started() {
+        app.selection.retain(|id| app.doc.object(*id).is_some());
+        if middle || space {
+            app.canvas_drag = Some(CanvasDrag::Pan {
+                start: pointer.unwrap_or(view.center()),
+                start_pan: app.pan,
+            });
+        } else if let Some(handle) = pointer
+            .filter(|p| view.contains(*p))
+            .and_then(|p| hit_handle(app, p, origin, app.zoom))
+        {
+            if let Some(id) = app.primary_selection() {
+                if let Some(obj) = app.doc.object(id) {
+                    let original = obj.transform;
+                    if handle == Handle::Rotate {
+                        let (cx, cy) = original.center();
+                        let center = to_screen(Pos2::new(cx, cy));
+                        let p = pointer.unwrap_or(center);
+                        app.canvas_drag = Some(CanvasDrag::Rotate {
+                            id,
+                            original,
+                            start_angle: (p.y - center.y).atan2(p.x - center.x),
+                            changed: false,
+                        });
+                    } else {
+                        let is_text = matches!(&obj.kind, ObjectKind::Text(_));
+                        let original_text_height = match &obj.kind {
+                            ObjectKind::Text(t) => Some(t.height_dots),
+                            _ => None,
+                        };
+                        app.canvas_drag = Some(CanvasDrag::Resize {
+                            id,
+                            handle,
+                            original,
+                            start: to_canvas(pointer.unwrap_or(view.center())),
+                            is_text,
+                            original_text_height,
+                        });
+                    }
+                }
+            }
+        } else if let Some(p) = pointer {
+            // Bottom edge of the canvas = height handle.
+            if (p.y - paper_rect.bottom()).abs() <= 10.0
+                && p.x >= paper_rect.left() - 10.0
+                && p.x <= paper_rect.right() + 10.0
+            {
+                app.canvas_drag = Some(CanvasDrag::CanvasHeight {
+                    start_y: p.y,
+                    start_h: app.doc.canvas_height_dots,
+                    changed: false,
+                });
+            } else {
+                let canvas_p = to_canvas(p);
+                match hit_object(app, canvas_p) {
+                    Some(id) => {
+                        let already = app.is_selected(id);
+                        if shift {
+                            app.toggle_selection(id);
+                        } else if !already {
+                            app.select_only(id);
+                        }
+                        let originals: Vec<(ObjectId, Transform)> = app
+                            .doc
+                            .objects
+                            .iter()
+                            .filter(|o| app.selection.contains(&o.id) && !o.locked && o.visible)
+                            .map(|o| (o.id, o.transform))
+                            .collect();
+                        let primary_bbox = app
+                            .primary_selection()
+                            .and_then(|pid| app.doc.object(pid))
+                            .map(|o| o.transform.rotated_bounds())
+                            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                        app.canvas_drag = Some(CanvasDrag::Move {
+                            start: canvas_p,
+                            originals,
+                            primary_bbox,
+                            moved: false,
+                        });
+                    }
+                    None => {
+                        if !shift {
+                            app.clear_selection();
+                        }
+                        app.canvas_drag = Some(CanvasDrag::Marquee {
+                            start: canvas_p,
+                            current: canvas_p,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------- drag update ----------------
+    let mut snap_guides: Vec<(Pos2, Pos2)> = Vec::new();
+    if let Some(p) = pointer {
+        if let Some(mut drag) = app.canvas_drag.take() {
+            match &mut drag {
+                CanvasDrag::Pan { start, start_pan } => {
+                    app.pan = *start_pan + (p - *start);
+                }
+                CanvasDrag::Move {
+                    start,
+                    originals,
+                    primary_bbox,
+                    moved,
+                } => {
+                    let cur = to_canvas(p);
+                    let mut dx = cur.x - start.x;
+                    let mut dy = cur.y - start.y;
+                    if app.snap_enabled && !alt {
+                        let threshold = 6.0 / app.zoom;
+                        let ids: Vec<ObjectId> = originals.iter().map(|(id, _)| *id).collect();
+                        let (xs, ys) = snap_targets(app, &ids);
+                        let (x0, y0, x1, y1) = *primary_bbox;
+                        let mut best: Option<(f32, f32)> = None;
+                        for edge in [x0, x1] {
+                            if let Some(d) = best_snap(edge + dx, &xs, threshold) {
+                                if best.map(|(bd, _)| d.abs() < bd.abs()).unwrap_or(true) {
+                                    best = Some((d, edge));
+                                }
+                            }
+                        }
+                        if let Some((d, edge)) = best {
+                            dx += d;
+                            let gx = to_screen(Pos2::new(edge + dx, 0.0)).x;
+                            snap_guides
+                                .push((Pos2::new(gx, view.top()), Pos2::new(gx, view.bottom())));
+                        }
+                        // Also snap centres.
+                        let centre_x = (x0 + x1) * 0.5;
+                        if let Some(d) = best_snap(centre_x + dx, &xs, threshold) {
+                            if best.map(|(bd, _)| d.abs() < bd.abs()).unwrap_or(true) {
+                                dx += d;
+                                let gx = to_screen(Pos2::new(centre_x + dx, 0.0)).x;
+                                snap_guides.push((
+                                    Pos2::new(gx, view.top()),
+                                    Pos2::new(gx, view.bottom()),
+                                ));
+                            }
+                        }
+                        let mut best_y: Option<f32> = None;
+                        for edge in [y0, y1] {
+                            if let Some(d) = best_snap(edge + dy, &ys, threshold) {
+                                if best_y.map(|bd| d.abs() < bd.abs()).unwrap_or(true) {
+                                    best_y = Some(d);
+                                }
+                            }
+                        }
+                        if let Some(d) = best_y {
+                            dy += d;
+                            let gy = to_screen(Pos2::new(0.0, y0 + dy)).y;
+                            snap_guides
+                                .push((Pos2::new(view.left(), gy), Pos2::new(view.right(), gy)));
+                        } else {
+                            let centre_y = (y0 + y1) * 0.5;
+                            if let Some(d) = best_snap(centre_y + dy, &ys, threshold) {
+                                dy += d;
+                                let gy = to_screen(Pos2::new(0.0, centre_y + dy)).y;
+                                snap_guides.push((
+                                    Pos2::new(view.left(), gy),
+                                    Pos2::new(view.right(), gy),
+                                ));
+                            }
+                        }
+                    }
+                    for (id, original) in originals.iter() {
+                        if let Some(obj) = app.doc.object_mut(*id) {
+                            obj.transform.x = original.x + dx;
+                            obj.transform.y = original.y + dy;
+                        }
+                    }
+                    *moved = dx.abs() > 0.01 || dy.abs() > 0.01;
+                    app.render_dirty = true;
+                    app.last_change = std::time::Instant::now();
+                }
+                CanvasDrag::Resize {
+                    id,
+                    handle,
+                    original,
+                    start,
+                    is_text,
+                    original_text_height,
+                } => {
+                    let cur = to_canvas(p);
+                    let res = resize_transform(
+                        original,
+                        *handle,
+                        cur - *start,
+                        *is_text,
+                        min_text_height(app),
+                    );
+                    if let Some(obj) = app.doc.object_mut(*id) {
+                        let t = res.transform;
+                        if *is_text && res.clamped_min {
+                            app.min_text_warn_until = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(450),
+                            );
+                        }
+                        if *is_text {
+                            if let ObjectKind::Text(text) = &mut obj.kind {
+                                let scale = if original.h > 0.0 {
+                                    t.h / original.h
+                                } else {
+                                    1.0
+                                };
+                                match handle {
+                                    Handle::E | Handle::W => {
+                                        text.block_width_dots = Some(t.w.max(1.0));
+                                    }
+                                    Handle::N | Handle::S => {
+                                        if let Some(h0) = original_text_height {
+                                            text.height_dots = (*h0 * scale).max(1.0);
+                                        }
+                                    }
+                                    _ => {
+                                        if let Some(h0) = original_text_height {
+                                            text.height_dots = (*h0 * scale).max(1.0);
+                                        }
+                                        if let Some(bw) = text.block_width_dots {
+                                            text.block_width_dots = Some((bw * scale).max(1.0));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        obj.transform = t;
+                        if matches!(obj.kind, ObjectKind::PixToPix { .. }) {
+                            // Integer position for pix-to-pix.
+                            obj.transform.x = obj.transform.x.round();
+                            obj.transform.y = obj.transform.y.round();
+                        }
+                    }
+                    if *is_text {
+                        app.sync_text_bounds(*id);
+                    }
+                    app.render_dirty = true;
+                    app.last_change = std::time::Instant::now();
+                }
+                CanvasDrag::Rotate {
+                    id,
+                    original,
+                    start_angle,
+                    changed,
+                } => {
+                    let (cx, cy) = original.center();
+                    let center = to_screen(Pos2::new(cx, cy));
+                    let angle = (p.y - center.y).atan2(p.x - center.x);
+                    let mut deg = original.rotation_deg + (angle - *start_angle).to_degrees();
+                    if shift {
+                        deg = (deg / 15.0).round() * 15.0;
+                    }
+                    deg = deg.rem_euclid(360.0);
+                    if let Some(obj) = app.doc.object_mut(*id) {
+                        obj.transform.rotation_deg = deg;
+                    }
+                    *changed = true;
+                    app.render_dirty = true;
+                    app.last_change = std::time::Instant::now();
+                }
+                CanvasDrag::CanvasHeight {
+                    start_y,
+                    start_h,
+                    changed,
+                } => {
+                    let delta_dots = (p.y - *start_y) / app.zoom;
+                    let mut h = (*start_h as f32 + delta_dots).round() as i64;
+                    h = h.clamp(
+                        cprint_doc::MIN_CANVAS_HEIGHT_DOTS as i64,
+                        cprint_doc::MAX_CANVAS_HEIGHT_DOTS as i64,
+                    );
+                    if let Some(max_mm) = app.paper.max_length_mm {
+                        let max_dots = (max_mm * app.dots_per_mm()).round() as i64;
+                        h = h.min(max_dots.max(cprint_doc::MIN_CANVAS_HEIGHT_DOTS as i64));
+                    }
+                    app.doc.canvas_height_dots = h as u32;
+                    *changed = true;
+                    app.render_dirty = true;
+                    app.last_change = std::time::Instant::now();
+                }
+                CanvasDrag::Marquee { current, .. } => {
+                    *current = to_canvas(p);
+                }
+            }
+            app.canvas_drag = Some(drag);
+        }
+    }
+
+    // ---------------- drag stop ----------------
+    if resp.drag_stopped() {
+        if let Some(drag) = app.canvas_drag.take() {
+            match drag {
+                CanvasDrag::Move { moved, .. } => {
+                    if moved {
+                        app.record_edit(Some(CoalesceKey::document("move")));
+                    }
+                }
+                CanvasDrag::Resize { id, .. } => {
+                    app.record_edit(Some(CoalesceKey::new(Some(id), "resize")));
+                }
+                CanvasDrag::Rotate { id, changed, .. } => {
+                    if changed {
+                        app.record_edit(Some(CoalesceKey::new(Some(id), "rotate")));
+                    }
+                }
+                CanvasDrag::CanvasHeight { changed, .. } => {
+                    if changed {
+                        app.record_edit(Some(CoalesceKey::document("canvas-height")));
+                    }
+                }
+                CanvasDrag::Marquee { start, current } => {
+                    if (start.x - current.x).abs() > 1.0 || (start.y - current.y).abs() > 1.0 {
+                        let r = Rect::from_two_pos(
+                            Pos2::new(start.x.min(current.x), start.y.min(current.y)),
+                            Pos2::new(start.x.max(current.x), start.y.max(current.y)),
+                        );
+                        for obj in &app.doc.objects {
+                            if !obj.visible {
+                                continue;
+                            }
+                            let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
+                            if r.intersects(Rect::from_min_max(
+                                Pos2::new(x0, y0),
+                                Pos2::new(x1, y1),
+                            )) {
+                                if !app.selection.contains(&obj.id) {
+                                    app.selection.push(obj.id);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            app.history.break_coalescing();
+        }
+    }
+
+    // ---------------- click (no drag) ----------------
+    if resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let canvas_p = to_canvas(p);
+            match hit_object(app, canvas_p) {
+                Some(id) => {
+                    if shift {
+                        app.toggle_selection(id);
+                    } else {
+                        app.select_only(id);
+                    }
+                }
+                None => {
+                    if !shift {
+                        app.clear_selection();
+                    }
+                }
+            }
+        }
+    }
+    if resp.double_clicked() {
+        if let Some(id) = app.primary_selection() {
+            if let Some(obj) = app.doc.object(id) {
+                if matches!(obj.kind, ObjectKind::Text(_)) {
+                    app.focus_text_request = true;
+                    app.show_right = true;
+                }
+            }
+        }
+    }
+
+    // ---------------- painting ----------------
+    painter.rect_filled(full, 0.0, Color32::from_rgb(18, 19, 22));
+    draw_rulers(&painter, full, view, origin, app.zoom, app.dpi());
+
+    // Physical paper strip (wider than the printable area).
+    let paper_mm = app.paper.paper_width_mm.max(0.0);
+    let strip_w = (paper_mm * app.dots_per_mm() * app.zoom).max(paper_rect.width());
+    let strip = Rect::from_center_size(
+        Pos2::new(paper_rect.center().x, paper_rect.center().y),
+        Vec2::new(strip_w, paper_rect.height()),
+    );
+    painter.rect_filled(
+        strip.translate(Vec2::new(3.0, 3.0)),
+        2.0,
+        Color32::from_black_alpha(90),
+    );
+    painter.rect_filled(strip, 2.0, Color32::from_rgb(232, 230, 224));
+    painter.rect_filled(paper_rect, 0.0, Color32::WHITE);
+
+    // Content texture.
+    let tex = match app.mode {
+        ViewMode::Original => app.original_tex.as_ref(),
+        ViewMode::Print => app.print_tex.as_ref(),
+    };
+    if let Some(tex) = tex {
+        let uv = match app.mode {
+            ViewMode::Original => Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            ViewMode::Print => {
+                let head = app.head_width_dots() as f32;
+                let off = app.paper_offset_dots() as f32;
+                let w = app.paper_width_dots() as f32;
+                Rect::from_min_max(Pos2::new(off / head, 0.0), Pos2::new((off + w) / head, 1.0))
+            }
+        };
+        painter.image(tex.id(), paper_rect, uv, Color32::WHITE);
+    }
+
+    // Dot grid (auto in print mode at >=400%).
+    let grid_on = app.show_grid || (app.mode == ViewMode::Print && app.zoom >= 4.0);
+    if grid_on && app.zoom >= 0.5 {
+        draw_dot_grid(&painter, paper_rect, app.zoom, app.mode == ViewMode::Print);
+    }
+
+    // Canvas border and "no paper" margins.
+    painter.rect_stroke(
+        paper_rect,
+        0.0,
+        Stroke::new(1.0_f32, Color32::from_rgb(120, 120, 126)),
+        egui::StrokeKind::Outside,
+    );
+    if strip_w > paper_rect.width() + 20.0 {
+        let label = "нет печати";
+        painter.text(
+            Pos2::new(strip.left() + 6.0, strip.top() + 6.0),
+            egui::Align2::LEFT_TOP,
+            label,
+            egui::FontId::proportional(10.0),
+            Color32::from_gray(120),
+        );
+        painter.text(
+            Pos2::new(strip.right() - 6.0, strip.top() + 6.0),
+            egui::Align2::RIGHT_TOP,
+            label,
+            egui::FontId::proportional(10.0),
+            Color32::from_gray(120),
+        );
+    }
+
+    // Selection outlines.
+    for id in &app.selection {
+        if let Some(obj) = app.doc.object(*id) {
+            let pts: Vec<Pos2> = rotated_rect(&obj.transform)
+                .iter()
+                .map(|p| to_screen(*p))
+                .collect();
+            painter.add(egui::Shape::closed_line(
+                pts,
+                Stroke::new(1.2_f32, Color32::from_rgb(90, 170, 255)),
+            ));
+        }
+    }
+
+    // Handles for the primary selection.
+    if let Some(id) = app.primary_selection() {
+        if let Some(obj) = app.doc.object(id) {
+            if !obj.locked {
+                let (cx, cy) = obj.transform.center();
+                let center = to_screen(Pos2::new(cx, cy));
+                let handles = handle_points(&obj.transform, to_screen, app.zoom);
+                if let Some((_, rot)) = handles.iter().find(|(h, _)| *h == Handle::Rotate) {
+                    painter.line_segment(
+                        [center, *rot],
+                        Stroke::new(1.0_f32, Color32::from_rgb(90, 170, 255)),
+                    );
+                }
+                let warn = app
+                    .min_text_warn_until
+                    .map(|t| std::time::Instant::now() < t)
+                    .unwrap_or(false);
+                for (h, pos) in handles {
+                    let color = if warn
+                        && matches!(
+                            h,
+                            Handle::N
+                                | Handle::S
+                                | Handle::NW
+                                | Handle::NE
+                                | Handle::SW
+                                | Handle::SE
+                        ) {
+                        Color32::from_rgb(255, 196, 70)
+                    } else {
+                        Color32::WHITE
+                    };
+                    let r = if h == Handle::Rotate { 4.5 } else { 4.0 };
+                    painter.rect_filled(
+                        Rect::from_center_size(pos, Vec2::splat(r * 2.0)),
+                        1.0,
+                        color,
+                    );
+                    painter.rect_stroke(
+                        Rect::from_center_size(pos, Vec2::splat(r * 2.0)),
+                        1.0,
+                        Stroke::new(1.0_f32, Color32::from_rgb(30, 90, 160)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+            }
+        }
+    }
+
+    // Marquee rectangle.
+    if let Some(CanvasDrag::Marquee { start, current }) = &app.canvas_drag {
+        let rect = Rect::from_two_pos(to_screen(*start), to_screen(*current));
+        painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(90, 170, 255, 28));
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0_f32, Color32::from_rgb(90, 170, 255)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // Snap guides.
+    for (a, b) in snap_guides {
+        painter.line_segment(
+            [a, b],
+            Stroke::new(1.0_f32, Color32::from_rgb(255, 120, 200)),
+        );
+    }
+
+    // Canvas height handle indicator on hover.
+    if let Some(p) = resp.hover_pos() {
+        if (p.y - paper_rect.bottom()).abs() <= 8.0
+            && p.x >= paper_rect.left()
+            && p.x <= paper_rect.right()
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            painter.line_segment(
+                [
+                    Pos2::new(paper_rect.left(), paper_rect.bottom()),
+                    Pos2::new(paper_rect.right(), paper_rect.bottom()),
+                ],
+                Stroke::new(2.0_f32, Color32::from_rgb(255, 196, 70)),
+            );
+        }
+    }
+
+    // Onboarding hint.
+    if app.doc.objects.is_empty() {
+        painter.text(
+            paper_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Перетащите картинку сюда или Ctrl+V",
+            egui::FontId::proportional(15.0),
+            Color32::from_gray(150),
+        );
+    }
+
+    // Zoom badge.
+    painter.text(
+        Pos2::new(view.right() - 8.0, view.top() + 6.0),
+        egui::Align2::RIGHT_TOP,
+        format!("{:.0}%", app.zoom * 100.0),
+        egui::FontId::monospace(11.0),
+        Color32::from_gray(140),
+    );
+}
+
+fn zoom_around(
+    app: &mut App,
+    view: &Rect,
+    origin: &Pos2,
+    pointer: Pos2,
+    factor: f32,
+    cw: f32,
+    ch: f32,
+) {
+    let old_zoom = app.zoom;
+    let new_zoom = (old_zoom * factor).clamp(crate::state::ZOOM_MIN, crate::state::ZOOM_MAX);
+    if (new_zoom - old_zoom).abs() < f32::EPSILON {
+        return;
+    }
+    let canvas_point = Pos2::new(
+        (pointer.x - origin.x) / old_zoom,
+        (pointer.y - origin.y) / old_zoom,
+    );
+    let new_size = Vec2::new(cw * new_zoom, ch * new_zoom);
+    let new_origin = Pos2::new(
+        pointer.x - canvas_point.x * new_zoom,
+        pointer.y - canvas_point.y * new_zoom,
+    );
+    app.pan = new_origin - (view.center() - new_size * 0.5);
+    app.zoom = new_zoom;
+}
+
+fn draw_rulers(painter: &egui::Painter, full: Rect, view: Rect, origin: Pos2, zoom: f32, dpi: f32) {
+    let bg = Color32::from_rgb(28, 29, 33);
+    painter.rect_filled(
+        Rect::from_min_max(full.min, Pos2::new(full.right(), view.top())),
+        0.0,
+        bg,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(full.left(), view.top()),
+            Pos2::new(view.left(), full.bottom()),
+        ),
+        0.0,
+        bg,
+    );
+    let dpm = util::dots_per_mm(dpi) * zoom;
+    let mut step_mm = 1.0f32;
+    while step_mm * dpm < 44.0 {
+        step_mm *= if step_mm < 5.0 { 5.0 } else { 2.0 };
+    }
+    let stroke = Stroke::new(1.0_f32, Color32::from_gray(90));
+    let text_color = Color32::from_gray(150);
+
+    // Top ruler ticks (x axis in canvas dots -> mm).
+    let mut mm = 0.0f32;
+    let max_mm = (full.right() - origin.x) / dpm;
+    while mm <= max_mm {
+        let x = origin.x + mm * dpm;
+        if x >= view.left() && x <= view.right() {
+            painter.line_segment(
+                [Pos2::new(x, view.top() - 5.0), Pos2::new(x, view.top())],
+                stroke,
+            );
+            painter.text(
+                Pos2::new(x + 2.0, full.top() + 2.0),
+                egui::Align2::LEFT_TOP,
+                format!("{mm:.0}"),
+                egui::FontId::monospace(9.0),
+                text_color,
+            );
+        }
+        mm += step_mm;
+    }
+    // Left ruler ticks (y axis).
+    let mut mm = 0.0f32;
+    let max_mm = (full.bottom() - origin.y) / dpm;
+    while mm <= max_mm {
+        let y = origin.y + mm * dpm;
+        if y >= view.top() && y <= view.bottom() {
+            painter.line_segment(
+                [Pos2::new(view.left() - 5.0, y), Pos2::new(view.left(), y)],
+                stroke,
+            );
+            painter.text(
+                Pos2::new(full.left() + 2.0, y + 1.0),
+                egui::Align2::LEFT_TOP,
+                format!("{mm:.0}"),
+                egui::FontId::monospace(9.0),
+                text_color,
+            );
+        }
+        mm += step_mm;
+    }
+    painter.line_segment(
+        [Pos2::new(view.left(), view.top()), view.right_top()],
+        Stroke::new(1.0_f32, Color32::from_gray(70)),
+    );
+    painter.line_segment(
+        [Pos2::new(view.left(), view.top()), view.left_bottom()],
+        Stroke::new(1.0_f32, Color32::from_gray(70)),
+    );
+}
+
+fn draw_dot_grid(painter: &egui::Painter, rect: Rect, zoom: f32, dots: bool) {
+    if !dots || zoom < 0.5 {
+        return;
+    }
+    let color = Color32::from_rgba_unmultiplied(0, 0, 0, 26);
+    let step = zoom;
+    let mut x = rect.left() + step;
+    while x < rect.right() {
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(0.5_f32, color),
+        );
+        x += step;
+    }
+    let mut y = rect.top() + step;
+    while y < rect.bottom() {
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(0.5_f32, color),
+        );
+        y += step;
+    }
+}
+
+struct ResizeResult {
+    transform: Transform,
+    clamped_min: bool,
+}
+
+fn resize_transform(
+    original: &Transform,
+    handle: Handle,
+    delta_local: Vec2,
+    is_text: bool,
+    min_h: f32,
+) -> ResizeResult {
+    // Convert the pointer delta into the object's local axes.
+    let rad = original.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let dx = delta_local.x * c + delta_local.y * s;
+    let dy = -delta_local.x * s + delta_local.y * c;
+
+    let mut left = 0.0f32;
+    let mut top = 0.0f32;
+    let mut right = original.w;
+    let mut bottom = original.h;
+    let mut touched_h = false;
+
+    match handle {
+        Handle::W | Handle::NW | Handle::SW => left += dx,
+        Handle::E | Handle::NE | Handle::SE => right += dx,
+        _ => {}
+    }
+    match handle {
+        Handle::N | Handle::NW | Handle::NE => {
+            top += dy;
+            touched_h = true;
+        }
+        Handle::S | Handle::SW | Handle::SE => {
+            bottom += dy;
+            touched_h = true;
+        }
+        _ => {}
+    }
+
+    // Text width-only handles: width changes block width, height is fixed.
+    if is_text && matches!(handle, Handle::E | Handle::W) {
+        top = 0.0;
+        bottom = original.h;
+        touched_h = false;
+    }
+
+    let mut w = (right - left).max(1.0);
+    let mut h = (bottom - top).max(1.0);
+
+    let mut clamped_min = false;
+    if is_text && touched_h && h < min_h {
+        let scale = min_h / h;
+        h = min_h;
+        if matches!(handle, Handle::NE | Handle::NW | Handle::SE | Handle::SW) {
+            w = (w * scale).max(1.0);
+        }
+        clamped_min = true;
+    }
+
+    // Anchor point (fixed opposite corner/edge) in local coordinates.
+    let anchor_local = match handle {
+        Handle::NW => Pos2::new(right, bottom),
+        Handle::NE => Pos2::new(left, bottom),
+        Handle::SE => Pos2::new(left, top),
+        Handle::SW => Pos2::new(right, top),
+        Handle::N => Pos2::new(left + (right - left) * 0.5, bottom),
+        Handle::S => Pos2::new(left + (right - left) * 0.5, top),
+        Handle::W => Pos2::new(right, top + (bottom - top) * 0.5),
+        Handle::E => Pos2::new(left, top + (bottom - top) * 0.5),
+        Handle::Rotate => Pos2::new(original.w * 0.5, original.h * 0.5),
+    };
+
+    // World position of the anchor before the resize.
+    let (cx, cy) = original.center();
+    let adx = anchor_local.x - original.w * 0.5;
+    let ady = anchor_local.y - original.h * 0.5;
+    let anchor_world = Pos2::new(cx + adx * c - ady * s, cy + adx * s + ady * c);
+
+    // Anchor position inside the new local rect.
+    let anchor_new_local = match handle {
+        Handle::NW => Pos2::new(w, h),
+        Handle::NE => Pos2::new(0.0, h),
+        Handle::SE => Pos2::new(0.0, 0.0),
+        Handle::SW => Pos2::new(w, 0.0),
+        Handle::N => Pos2::new(w * 0.5, h),
+        Handle::S => Pos2::new(w * 0.5, 0.0),
+        Handle::W => Pos2::new(w, h * 0.5),
+        Handle::E => Pos2::new(0.0, h * 0.5),
+        Handle::Rotate => Pos2::new(w * 0.5, h * 0.5),
+    };
+    let ndx = anchor_new_local.x - w * 0.5;
+    let ndy = anchor_new_local.y - h * 0.5;
+    // New centre = anchor_world - R * (anchor_new_local - centre).
+    let new_center = Pos2::new(
+        anchor_world.x - (ndx * c - ndy * s),
+        anchor_world.y - (ndx * s + ndy * c),
+    );
+
+    let transform = Transform {
+        x: new_center.x - w * 0.5,
+        y: new_center.y - h * 0.5,
+        w,
+        h,
+        rotation_deg: original.rotation_deg,
+        flip_h: original.flip_h,
+        flip_v: original.flip_v,
+    };
+    ResizeResult {
+        transform,
+        clamped_min,
+    }
+}
+
+/// Exposed for unit tests and panel-side numeric edits.
+pub fn resize_preview(
+    original: &Transform,
+    handle: Handle,
+    delta_local: Vec2,
+    is_text: bool,
+    min_h: f32,
+) -> Transform {
+    resize_transform(original, handle, delta_local, is_text, min_h).transform
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(x: f32, y: f32, w: f32, h: f32) -> Transform {
+        Transform::new(x, y, w, h)
+    }
+
+    #[test]
+    fn resize_nw_keeps_opposite_corner() {
+        let orig = t(100.0, 100.0, 100.0, 100.0);
+        let res = resize_transform(&orig, Handle::NW, Vec2::new(-20.0, -20.0), false, 12.0);
+        assert!((res.transform.x - 80.0).abs() < 0.01);
+        assert!((res.transform.y - 80.0).abs() < 0.01);
+        assert!((res.transform.w - 120.0).abs() < 0.01);
+        assert!((res.transform.h - 120.0).abs() < 0.01);
+        // The SE corner stays put.
+        assert!((res.transform.x + res.transform.w - 200.0).abs() < 0.01);
+        assert!((res.transform.y + res.transform.h - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn text_resize_clamps_min_height() {
+        let orig = t(0.0, 0.0, 100.0, 20.0);
+        let res = resize_transform(&orig, Handle::S, Vec2::new(0.0, -15.0), true, 12.0);
+        assert!(res.clamped_min);
+        assert!((res.transform.h - 12.0).abs() < 0.01);
+        assert!((res.transform.w - 100.0).abs() < 0.01);
+        assert!((res.transform.y - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn text_width_handle_does_not_stretch_glyphs() {
+        let orig = t(0.0, 0.0, 100.0, 20.0);
+        let res = resize_transform(&orig, Handle::E, Vec2::new(30.0, 0.0), true, 12.0);
+        assert!((res.transform.w - 130.0).abs() < 0.01);
+        assert!((res.transform.h - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rotation_hit_test() {
+        let mut t = t(0.0, 0.0, 100.0, 20.0);
+        t.rotation_deg = 90.0;
+        // Rotated 90° around (50,10): point (50, 50) is inside the long axis.
+        assert!(t.contains_point(50.0, 50.0));
+        assert!(!t.contains_point(10.0, 10.0));
+    }
+}

@@ -1,0 +1,743 @@
+//! Modal dialogs: print, settings, unsaved changes, crash recovery, about.
+
+use cprint_config::BatteryLevel;
+use cprint_render::RenderWarning;
+use egui::{Color32, RichText};
+
+use crate::state::{App, Dialog, SettingsTab};
+use crate::util;
+
+pub fn show(app: &mut App, ctx: &egui::Context) {
+    match app.dialog {
+        Dialog::Print => print_dialog(app, ctx),
+        Dialog::Settings => settings_dialog(app, ctx),
+        Dialog::ConfirmDiscard => confirm_dialog(app, ctx, false),
+        Dialog::ConfirmQuit => confirm_dialog(app, ctx, true),
+        Dialog::About => about_dialog(app, ctx),
+        Dialog::None => {}
+    }
+}
+
+// ======================================================================
+// Print dialog
+// ======================================================================
+fn print_dialog(app: &mut App, ctx: &egui::Context) {
+    let mut close = false;
+    egui::Window::new("Печать")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(360.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            if let Some(tex) = &app.print_tex {
+                let size = tex.size_vec2();
+                let width = 320.0_f32.min(size.x);
+                let scale = width / size.x.max(1.0);
+                let display = egui::vec2(width, (size.y * scale).max(20.0));
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    tex.id(),
+                    display,
+                )));
+            } else {
+                ui.label("Предпросмотр ещё не готов…");
+            }
+            ui.add_space(4.0);
+            ui.label(format!(
+                "{} × {} px · печать {:.1} мм шириной · лента ≈ {:.1} см",
+                app.head_width_dots(),
+                app.doc.canvas_height_dots,
+                app.paper_width_mm(),
+                util::tape_length_mm(
+                    app.doc.canvas_height_dots + app.config.config.print.feed_lines,
+                    app.dpi()
+                ) / 10.0
+            ));
+
+            ui.separator();
+            let mut warnings: Vec<String> = Vec::new();
+            if let Some(rendered) = &app.rendered {
+                for w in &rendered.warnings {
+                    warnings.push(format_warning(w));
+                }
+            }
+            if matches!(app.battery_level(), BatteryLevel::Critical) {
+                warnings.push("Критически низкий заряд батареи — печать может прерваться".into());
+            }
+            if app.temperature.map(|t| t > 60.0).unwrap_or(false) {
+                warnings.push("Головка горячая (>60 °C), подождите".into());
+            }
+            let outside = app.doc.objects_outside(
+                app.paper_width_dots() as f32,
+                app.doc.canvas_height_dots as f32,
+            );
+            if !outside.is_empty() {
+                let names: Vec<String> = outside
+                    .iter()
+                    .filter_map(|id| app.doc.object(*id))
+                    .map(|o| app.doc.display_name(o))
+                    .collect();
+                warnings.push(format!("Будет обрезано: {}", names.join(", ")));
+            }
+            if warnings.is_empty() {
+                ui.colored_label(Color32::from_rgb(110, 210, 120), "Предупреждений нет");
+            } else {
+                for w in &warnings {
+                    ui.colored_label(Color32::from_rgb(255, 196, 70), format!("⚠ {w}"));
+                }
+            }
+
+            ui.separator();
+            if let Some((sent, total)) = app.print_progress {
+                let frac = if total > 0 {
+                    sent as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(frac).show_percentage());
+                ui.label(format!(
+                    "{sent} / {total} строк · {:.1} см",
+                    util::tape_length_mm(sent, app.dpi()) / 10.0
+                ));
+                if app.print_cancellable && ui.button("Отменить печать").clicked() {
+                    app.cancel_print();
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button("Вернуться к макету").clicked() {
+                        close = true;
+                    }
+                    let can_print =
+                        matches!(app.printer_state, cprint_printer::PrinterState::Ready)
+                            && app.rendered_packed.is_some();
+                    if ui
+                        .add_enabled(
+                            can_print,
+                            egui::Button::new(RichText::new("Печатать").strong()),
+                        )
+                        .clicked()
+                    {
+                        if app.request_print() {
+                            close = true;
+                        }
+                    }
+                    if !matches!(app.printer_state, cprint_printer::PrinterState::Ready) {
+                        ui.label(RichText::new("принтер не подключён").small().weak());
+                    }
+                });
+            }
+            if let Some(summary) = &app.last_job_summary {
+                ui.separator();
+                ui.colored_label(Color32::from_rgb(110, 210, 120), summary);
+                if ui.button("Печатать ещё раз").clicked() {
+                    app.request_print();
+                }
+            }
+        });
+    if close {
+        app.dialog = Dialog::None;
+    }
+}
+
+fn format_warning(w: &RenderWarning) -> String {
+    match w {
+        RenderWarning::ObjectClipped { name, .. } => {
+            format!("Объект «{name}» выходит за область бумаги и будет обрезан")
+        }
+        RenderWarning::FontMissing { family, fallback } => {
+            format!("Шрифт «{family}» не найден — используется «{fallback}»")
+        }
+        RenderWarning::StrongUpscale { factor, .. } => {
+            format!("Сильный апскейл изображения (×{factor:.1}) — возможна потеря деталей")
+        }
+        RenderWarning::DenseInk { fraction } => format!(
+            "Очень тёмная область ({:.0}% заполнения) — риск перегрева головки",
+            fraction * 100.0
+        ),
+        RenderWarning::EmptyCanvas => "Холст пуст — печатать нечего".into(),
+        RenderWarning::OutputModeUnsupported { mode } => {
+            format!("Режим вывода «{mode}» не поддерживается прошивкой — будет BW")
+        }
+    }
+}
+
+// ======================================================================
+// Settings
+// ======================================================================
+fn settings_dialog(app: &mut App, ctx: &egui::Context) {
+    let mut open = true;
+    egui::Window::new("Настройки")
+        .open(&mut open)
+        .default_width(620.0)
+        .default_height(480.0)
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut app.settings_tab, SettingsTab::Printers, "Принтеры");
+                ui.selectable_value(&mut app.settings_tab, SettingsTab::Paper, "Бумага");
+                ui.selectable_value(&mut app.settings_tab, SettingsTab::Printing, "Печать");
+                ui.selectable_value(&mut app.settings_tab, SettingsTab::Editor, "Редактор");
+                ui.selectable_value(&mut app.settings_tab, SettingsTab::Output, "Режим вывода");
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| match app.settings_tab {
+                SettingsTab::Printers => printers_tab(app, ui),
+                SettingsTab::Paper => paper_tab(app, ui),
+                SettingsTab::Printing => printing_tab(app, ui),
+                SettingsTab::Editor => editor_tab(app, ui),
+                SettingsTab::Output => output_tab(app, ui),
+            });
+        });
+    if !open {
+        app.dialog = Dialog::None;
+    }
+}
+
+fn printers_tab(app: &mut App, ui: &mut egui::Ui) {
+    let profiles = app.config.all_profiles();
+    let mut switch_to = None;
+    ui.horizontal(|ui| {
+        ui.label("Активный профиль:");
+        egui::ComboBox::from_id_salt("settings_profile")
+            .selected_text(&app.profile.name)
+            .show_ui(ui, |ui| {
+                for p in &profiles {
+                    if ui
+                        .selectable_label(p.id == app.profile.id, &p.name)
+                        .clicked()
+                    {
+                        switch_to = Some(p.id.clone());
+                    }
+                }
+            });
+    });
+    if let Some(id) = switch_to {
+        app.switch_profile(&id);
+        app.profile_auto = None;
+    }
+    ui.separator();
+
+    let mut profile = app.profile.clone();
+    egui::Grid::new("dev_profile_grid")
+        .num_columns(2)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("Имя:");
+            ui.text_edit_singleline(&mut profile.name);
+            ui.end_row();
+            ui.label("RFCOMM канал:");
+            ui.add(egui::DragValue::new(&mut profile.transport.rfcomm_channel).range(1..=30));
+            ui.end_row();
+            ui.label("DPI:");
+            ui.add(
+                egui::DragValue::new(&mut profile.head.dpi)
+                    .speed(1.0)
+                    .range(50.0..=600.0),
+            );
+            ui.end_row();
+            ui.label("Ширина головки, точек:");
+            ui.add(egui::DragValue::new(&mut profile.head.width_dots).range(8..=2048));
+            ui.end_row();
+            ui.label("Чанк, байт:");
+            ui.add(egui::DragValue::new(&mut profile.transport.chunk_bytes).range(64..=4096));
+            ui.end_row();
+            ui.label("Пауза между чанками, мс:");
+            ui.add(egui::DragValue::new(&mut profile.transport.chunk_pause_ms).range(0..=2000));
+            ui.end_row();
+            ui.label("Ячеек батареи:");
+            ui.add(egui::DragValue::new(&mut profile.battery.cells).range(1..=4));
+            ui.end_row();
+            ui.label("Множитель напряжения:");
+            ui.add(
+                egui::DragValue::new(&mut profile.battery.volt_scale)
+                    .speed(0.01)
+                    .range(0.1..=4.0),
+            );
+            ui.end_row();
+            ui.label("Предупреждение, В:");
+            ui.add(egui::DragValue::new(&mut profile.battery.warn_v).speed(0.01));
+            ui.end_row();
+            ui.label("Критический порог, В:");
+            ui.add(egui::DragValue::new(&mut profile.battery.crit_v).speed(0.01));
+            ui.end_row();
+        });
+    let raw = app.status.as_ref().and_then(|s| s.volt_mv).unwrap_or(0);
+    if raw > 0 {
+        let cell = cprint_config::cell_voltage_mv(raw, &profile.battery) / 1000.0;
+        let soc = cprint_config::soc_percent(&profile.battery, raw);
+        ui.label(format!(
+            "Живое превью: raw {raw} мВ → {cell:.2} В → ~{soc:.0}%"
+        ));
+    }
+
+    ui.separator();
+    ui.label(RichText::new("Возможности прошивки (caps)").strong());
+    ui.checkbox(&mut profile.caps.gray_1d78, "Grayscale (1D 78)");
+    ui.checkbox(&mut profile.caps.density_effective, "Плотность эффективна");
+    ui.checkbox(&mut profile.caps.retract, "Реткракт (backfeed)");
+    ui.checkbox(&mut profile.caps.speed_cmd, "Команда скорости");
+    ui.checkbox(
+        &mut profile.caps.overridden,
+        "Переопределено вручную (для будущих прошивок)",
+    );
+    ui.label(
+        RichText::new(format!(
+            "Проверено на железе: {}",
+            if profile.caps.verified {
+                "да"
+            } else {
+                "нет (шаблон)"
+            }
+        ))
+        .small()
+        .weak(),
+    );
+
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button("Сохранить профиль").clicked() {
+            profile.builtin = false;
+            app.config.user_profiles.retain(|p| p.id != profile.id);
+            app.config.user_profiles.push(profile.clone());
+            app.config.config.active_profile_id = Some(profile.id.clone());
+            app.profile = profile.clone();
+            match app.config.save() {
+                Ok(()) => app.toast("Профиль сохранён", false),
+                Err(e) => app.toast(format!("Не удалось сохранить: {e}"), true),
+            }
+        }
+        if ui.button("Дублировать как новый").clicked() {
+            let mut copy = profile.clone();
+            copy.id = format!("{}-copy-{}", copy.id, util::now_unix() % 100000);
+            copy.name = format!("{} (копия)", copy.name);
+            copy.builtin = false;
+            app.config.user_profiles.push(copy.clone());
+            let _ = app.config.save();
+            app.switch_profile(&copy.id);
+            app.toast(format!("Создан профиль «{}»", copy.name), false);
+        }
+    });
+
+    ui.separator();
+    ui.label(RichText::new("Обнаружение").strong());
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!app.scanning, egui::Button::new("Обнаружить принтеры"))
+            .clicked()
+        {
+            app.start_scan();
+        }
+        if app.scanning {
+            ui.spinner();
+            ui.label("сканирование…");
+        }
+    });
+    let discovered = app.discovered.clone();
+    for dev in &discovered {
+        ui.horizontal(|ui| {
+            let matched = app.device_matches(dev);
+            let mark = if matched { "●" } else { "○" };
+            ui.label(format!("{mark} {}  {}", dev.name, dev.mac));
+            if ui.small_button("Подключить").clicked() {
+                app.connect_to(&dev.mac, Some(dev.name.clone()));
+            }
+            if ui.small_button("Привязать профиль").clicked() {
+                let mut p = app.profile.clone();
+                p.builtin = false;
+                p.match_rules.retain(
+                    |r| !matches!(r, cprint_config::MatchRule::Mac { mac } if mac == &dev.mac),
+                );
+                p.match_rules.insert(
+                    0,
+                    cprint_config::MatchRule::Mac {
+                        mac: dev.mac.clone(),
+                    },
+                );
+                app.config.user_profiles.retain(|x| x.id != p.id);
+                app.config.user_profiles.push(p);
+                let _ = app.config.save();
+                app.toast(
+                    format!("{} привязан к профилю «{}»", dev.mac, app.profile.name),
+                    false,
+                );
+            }
+        });
+    }
+}
+
+fn paper_tab(app: &mut App, ui: &mut egui::Ui) {
+    let papers = app.config.all_papers();
+    let mut switch_to = None;
+    ui.horizontal(|ui| {
+        ui.label("Профиль бумаги:");
+        egui::ComboBox::from_id_salt("settings_paper")
+            .selected_text(&app.paper.name)
+            .show_ui(ui, |ui| {
+                for p in &papers {
+                    if ui.selectable_label(p.id == app.paper.id, &p.name).clicked() {
+                        switch_to = Some(p.id.clone());
+                    }
+                }
+            });
+    });
+    if let Some(id) = switch_to {
+        app.switch_paper(&id);
+    }
+    ui.separator();
+
+    let mut paper = app.paper.clone();
+    egui::Grid::new("paper_grid")
+        .num_columns(2)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("Имя:");
+            ui.text_edit_singleline(&mut paper.name);
+            ui.end_row();
+            ui.label("Ширина бумаги, мм:");
+            ui.add(egui::DragValue::new(&mut paper.paper_width_mm).range(10.0..=120.0));
+            ui.end_row();
+            ui.label("Печатаемая область, точек:");
+            ui.add(
+                egui::DragValue::new(&mut paper.print_area_dots).range(8..=app.head_width_dots()),
+            );
+            ui.end_row();
+            ui.label("Смещение, точек:");
+            let mut centered = paper.offset_dots.is_none();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut centered, "центр").changed() {
+                    paper.offset_dots = if centered { None } else { Some(0) };
+                }
+                if let Some(off) = &mut paper.offset_dots {
+                    ui.add(egui::DragValue::new(off).range(0..=app.head_width_dots() as i32));
+                }
+            });
+            ui.end_row();
+            ui.label("Макс. длина, мм:");
+            let mut max_len = paper.max_length_mm.unwrap_or(0.0);
+            ui.add(
+                egui::DragValue::new(&mut max_len)
+                    .speed(1.0)
+                    .range(0.0..=10_000.0),
+            );
+            paper.max_length_mm = if max_len > 0.0 { Some(max_len) } else { None };
+            ui.end_row();
+        });
+    ui.label(
+        RichText::new(format!(
+            "Область {:.1} мм печати на бумаге {:.1} мм",
+            cprint_config::print_area_mm(paper.print_area_dots, app.dpi()),
+            paper.paper_width_mm
+        ))
+        .small()
+        .weak(),
+    );
+    ui.horizontal(|ui| {
+        if ui.button("Сохранить бумагу").clicked() {
+            paper.builtin = false;
+            paper.print_area_mm = cprint_config::print_area_mm(paper.print_area_dots, app.dpi());
+            app.config.user_papers.retain(|p| p.id != paper.id);
+            app.config.user_papers.push(paper.clone());
+            app.paper = paper.clone();
+            app.config.config.active_paper_profile_id = Some(paper.id.clone());
+            match app.config.save() {
+                Ok(()) => app.toast("Пресет бумаги сохранён", false),
+                Err(e) => app.toast(format!("Не удалось сохранить: {e}"), true),
+            }
+        }
+        if ui.button("Добавить свой пресет").clicked() {
+            let mut custom = paper.clone();
+            custom.id = format!("paper-custom-{}", util::now_unix() % 100000);
+            custom.name = format!("Своя ({:.0} мм)", custom.paper_width_mm);
+            custom.builtin = false;
+            custom.device_profiles.clear();
+            app.config.user_papers.push(custom.clone());
+            let _ = app.config.save();
+            app.switch_paper(&custom.id);
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Любые значения точек вне области головки будут замаскированы при упаковке растра.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+fn printing_tab(app: &mut App, ui: &mut egui::Ui) {
+    ui.label(RichText::new("Плотность").strong());
+    ui.add(egui::Slider::new(&mut app.config.config.print.density, 10..=40).text("уровень"));
+    if !app.profile.caps.density_effective {
+        ui.colored_label(
+            Color32::from_rgb(255, 196, 70),
+            "Прошивка этого принтера не применяет плотность (проверено на E19A V1.01)",
+        );
+    }
+    ui.separator();
+    ui.add(
+        egui::DragValue::new(&mut app.config.config.print.feed_lines)
+            .range(0..=20)
+            .prefix("Подача после печати: ")
+            .suffix(" строк"),
+    );
+    ui.checkbox(
+        &mut app.config.config.print.disconnect_after_job,
+        "Отключаться после задания",
+    );
+    ui.add_enabled_ui(app.profile.caps.speed_cmd, |ui| {
+        ui.add(
+            egui::DragValue::new(&mut app.config.config.print.speed)
+                .range(0..=5)
+                .prefix("Скорость (advanced): "),
+        );
+    });
+    if !app.profile.caps.speed_cmd {
+        ui.label(
+            RichText::new("Команда скорости недоступна в caps этого профиля")
+                .small()
+                .weak(),
+        );
+    }
+    ui.separator();
+    ui.label(format!(
+        "Чанки: {} байт, пауза {} мс (из профиля принтера)",
+        app.profile.transport.chunk_bytes, app.profile.transport.chunk_pause_ms
+    ));
+}
+
+fn editor_tab(app: &mut App, ui: &mut egui::Ui) {
+    egui::Grid::new("editor_grid")
+        .num_columns(2)
+        .spacing([10.0, 5.0])
+        .show(ui, |ui| {
+            ui.label("Тема:");
+            egui::ComboBox::from_id_salt("theme")
+                .selected_text(&app.config.config.editor.theme)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut app.config.config.editor.theme,
+                        "dark".into(),
+                        "Тёмная",
+                    );
+                    ui.selectable_value(
+                        &mut app.config.config.editor.theme,
+                        "light".into(),
+                        "Светлая",
+                    );
+                });
+            ui.end_row();
+            ui.label("Единицы по умолчанию:");
+            egui::ComboBox::from_id_salt("units")
+                .selected_text(&app.config.config.editor.units)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut app.config.config.editor.units, "mm".into(), "мм");
+                    ui.selectable_value(
+                        &mut app.config.config.editor.units,
+                        "dots".into(),
+                        "точки",
+                    );
+                });
+            ui.end_row();
+            ui.label("Привязки:");
+            ui.checkbox(&mut app.config.config.editor.snapping, "включены");
+            ui.end_row();
+            ui.label("Дизеринг по умолчанию:");
+            egui::ComboBox::from_id_salt("default_dither")
+                .selected_text(&app.config.config.editor.default_dither)
+                .show_ui(ui, |ui| {
+                    for v in ["threshold", "floyd", "atkinson", "bayer4", "bayer8"] {
+                        ui.selectable_value(
+                            &mut app.config.config.editor.default_dither,
+                            v.to_string(),
+                            v,
+                        );
+                    }
+                });
+            ui.end_row();
+            ui.label("Мин. высота текста, мм:");
+            let mut mm = util::dots_to_mm(app.config.config.editor.min_text_height_dots, app.dpi());
+            if ui
+                .add(
+                    egui::DragValue::new(&mut mm)
+                        .speed(0.05)
+                        .suffix(" мм")
+                        .range(0.3..=20.0),
+                )
+                .changed()
+            {
+                app.config.config.editor.min_text_height_dots = util::mm_to_dots(mm, app.dpi());
+            }
+            ui.end_row();
+            ui.label("Автосохранение, с:");
+            ui.add(
+                egui::DragValue::new(&mut app.config.config.editor.autosave_secs).range(5..=600),
+            );
+            ui.end_row();
+        });
+    ui.separator();
+    if ui.button("Применить тему").clicked() {
+        let dark = app.config.config.editor.theme != "light";
+        let mut visuals = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.panel_fill = if dark {
+            Color32::from_rgb(24, 25, 28)
+        } else {
+            Color32::from_rgb(238, 238, 240)
+        };
+        ui.ctx().set_visuals(visuals);
+    }
+}
+
+fn output_tab(app: &mut App, ui: &mut egui::Ui) {
+    ui.label(RichText::new("Режим вывода").strong());
+    let gray_supported = app.profile.caps.gray_1d78;
+    let mut gray = app.config.config.output_mode == "gray";
+    ui.add_enabled_ui(gray_supported, |ui| {
+        ui.radio_value(&mut gray, false, "Чёрно-белый (1-битный растр)");
+        ui.radio_value(&mut gray, true, "Grayscale (1D 78)");
+    });
+    if !gray_supported {
+        ui.label(
+            RichText::new(
+                "Grayscale недоступен: прошивка активного профиля не поддерживает 1D 78 (E19A V1.01).",
+            )
+            .small()
+            .weak(),
+        );
+    }
+    app.config.config.output_mode = if gray { "gray".into() } else { "bw".into() };
+    ui.separator();
+    ui.label(RichText::new("Caps активного профиля").strong());
+    ui.label(format!(
+        "Grayscale: {}",
+        if app.profile.caps.gray_1d78 {
+            "да"
+        } else {
+            "нет"
+        }
+    ));
+    ui.label(format!(
+        "Плотность эффективна: {}",
+        if app.profile.caps.density_effective {
+            "да"
+        } else {
+            "нет"
+        }
+    ));
+    ui.label(format!(
+        "Реткракт: {}",
+        if app.profile.caps.retract {
+            "есть"
+        } else {
+            "нет"
+        }
+    ));
+    ui.label(
+        RichText::new(
+            "Grayscale-симуляция в режиме «Печать» — приближение; реальная прошивка может отличаться.",
+        )
+        .small()
+        .weak(),
+    );
+}
+
+// ======================================================================
+// Unsaved-changes confirmation
+// ======================================================================
+fn confirm_dialog(app: &mut App, ctx: &egui::Context, quitting: bool) {
+    let mut cancel = false;
+    egui::Window::new(if quitting {
+        "Выход из CatPrint Studio"
+    } else {
+        "Несохранённые изменения"
+    })
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+    .show(ctx, |ui| {
+        ui.label("В проекте есть несохранённые изменения. Сохранить перед продолжением?");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Сохранить").clicked() {
+                if app.save() {
+                    app.complete_pending();
+                }
+            }
+            if ui.button("Не сохранять").clicked() {
+                app.complete_pending_without_save();
+            }
+            if ui.button("Отмена").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if cancel {
+        app.pending_action = None;
+        app.dialog = Dialog::None;
+    }
+}
+
+fn about_dialog(app: &mut App, ctx: &egui::Context) {
+    let mut open = true;
+    egui::Window::new("О приложении")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.heading("CatPrint Studio");
+            ui.label("Редактор и драйвер термопечати для YHK/WalkPrint (YHK-E19A).");
+            ui.label("Classic Bluetooth RFCOMM, ESC/POS subset, 1-битный растр 384 точек.");
+            ui.label(
+                RichText::new("v0.1.0 · Rust + egui/eframe · Wayland")
+                    .small()
+                    .weak(),
+            );
+            ui.separator();
+            ui.label("Протокол: init 1B 40, status 1E 47 03, raster 1D 76 30 00, feed 0A×N");
+            ui.label("Транспорт: RFCOMM канал 2, чанки ≤500 байт, пауза ~100 мс.");
+        });
+    if !open {
+        app.dialog = Dialog::None;
+    }
+}
+
+// ======================================================================
+// Crash-recovery banner
+// ======================================================================
+pub fn recovery_banner(app: &mut App, ctx: &egui::Context) {
+    if app.startup_recovery.is_none() {
+        return;
+    }
+    let mut action: Option<bool> = None;
+    egui::TopBottomPanel::bottom("recovery_banner").show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                Color32::from_rgb(255, 196, 70),
+                "Найден автосохранённый проект после предыдущего запуска.",
+            );
+            if ui.button("Восстановить").clicked() {
+                action = Some(true);
+            }
+            if ui.button("Удалить").clicked() {
+                action = Some(false);
+            }
+        });
+    });
+    if let Some(restore) = action {
+        if let Some(path) = app.startup_recovery.take() {
+            if restore {
+                match cprint_doc::load_project(&path) {
+                    Ok(doc) => {
+                        app.set_project(doc, None);
+                        app.toast("Проект восстановлен из автосохранения", false);
+                    }
+                    Err(err) => app.toast(format!("Не удалось восстановить: {err}"), true),
+                }
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}

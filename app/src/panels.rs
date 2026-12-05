@@ -1,0 +1,1489 @@
+//! Side/top/bottom panels: status, menu, object list, properties, status bar.
+
+use cprint_config::BatteryLevel;
+use cprint_doc::{
+    Align, BayerSize, CoalesceKey, Crop, EffectStack, FontStyle, ObjectKind, QuantSettings,
+    SceneObject, ShapeKind, TextObject,
+};
+use cprint_printer::PrinterState;
+use cprint_render::RenderWarning;
+use egui::{Color32, RichText, Ui};
+
+use crate::state::{App, Dialog, Units, ViewMode};
+use crate::util;
+
+// ======================================================================
+// Printer status bar (top)
+// ======================================================================
+pub fn status_bar(app: &mut App, ctx: &egui::Context) {
+    egui::TopBottomPanel::top("printer_status")
+        .exact_height(36.0)
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(RichText::new(&app.profile.name).strong());
+                if app.profile_auto.is_some() {
+                    ui.label(RichText::new("(авто)").small().weak());
+                }
+                ui.separator();
+
+                let (state_text, state_color) = match app.printer_state {
+                    PrinterState::Disconnected => ("не подключён", Color32::from_gray(140)),
+                    PrinterState::Connecting => ("подключение…", Color32::from_rgb(255, 196, 70)),
+                    PrinterState::Ready => ("готов", Color32::from_rgb(110, 210, 120)),
+                    PrinterState::Printing => ("печать…", Color32::from_rgb(110, 170, 255)),
+                    PrinterState::Error => ("ошибка", Color32::from_rgb(235, 100, 100)),
+                };
+                ui.colored_label(state_color, "●");
+                ui.label(state_text);
+
+                let connect_label = match app.printer_state {
+                    PrinterState::Disconnected | PrinterState::Error => "Подключить",
+                    PrinterState::Connecting => "…",
+                    PrinterState::Ready | PrinterState::Printing => "Отключить",
+                };
+                if ui.small_button(connect_label).clicked() {
+                    match app.printer_state {
+                        PrinterState::Disconnected | PrinterState::Error => app.connect_last(),
+                        PrinterState::Ready | PrinterState::Printing => app.disconnect(),
+                        PrinterState::Connecting => {}
+                    }
+                }
+                if ui
+                    .small_button("⟳")
+                    .on_hover_text("Обновить статус")
+                    .clicked()
+                {
+                    app.query_status();
+                }
+
+                ui.separator();
+                // Profile picker.
+                let profiles = app.config.all_profiles();
+                egui::ComboBox::from_id_salt("status_profile")
+                    .width(170.0)
+                    .selected_text(format!("профиль: {}", app.profile.name))
+                    .show_ui(ui, |ui| {
+                        for p in &profiles {
+                            if ui.selectable_label(p.id == app.profile.id, &p.name).clicked() {
+                                app.switch_profile(&p.id);
+                                app.profile_auto = None;
+                            }
+                        }
+                    });
+
+                ui.separator();
+                // Battery.
+                if let Some(soc) = app.battery_soc() {
+                    let level = app.battery_level();
+                    let color = match level {
+                        BatteryLevel::Ok => Color32::from_rgb(110, 210, 120),
+                        BatteryLevel::Warn => Color32::from_rgb(255, 196, 70),
+                        BatteryLevel::Critical => Color32::from_rgb(235, 100, 100),
+                    };
+                    let raw = app.status.as_ref().and_then(|s| s.volt_mv).unwrap_or(0);
+                    let cell = app.cell_voltage_v().unwrap_or(0.0);
+                    let response = ui.colored_label(color, format!("🔋 ~{soc:.0}% (оценка)"));
+                    let icon = match level {
+                        BatteryLevel::Ok => "",
+                        BatteryLevel::Warn => " — низкий заряд",
+                        BatteryLevel::Critical => " — критический заряд!",
+                    };
+                    response.on_hover_text(format!(
+                        "VOLT raw: {raw} мВ\nЯчейка: {cell:.2} В (cells={}, ×{:.2})\n{}{icon}\nОценка по напряжению под нагрузкой, не точный остаток.",
+                        app.profile.battery.cells, app.profile.battery.volt_scale,
+                        if app.print_progress.is_some() { "Значение до печати. " } else { "" },
+                    ));
+                } else {
+                    ui.label(RichText::new("🔋 —").weak());
+                }
+                if let Some(t) = app.temperature {
+                    let color = if t > 60.0 {
+                        Color32::from_rgb(235, 100, 100)
+                    } else {
+                        Color32::from_gray(170)
+                    };
+                    ui.colored_label(color, format!("{t:.0}°C"));
+                }
+
+                ui.separator();
+                let papers = app.papers_for_active();
+                let mut new_paper = None;
+                egui::ComboBox::from_id_salt("status_paper")
+                    .width(140.0)
+                    .selected_text(format!("Бумага: {}", app.paper.name))
+                    .show_ui(ui, |ui| {
+                        for p in &papers {
+                            if ui
+                                .selectable_label(p.id == app.paper.id, &p.name)
+                                .clicked()
+                            {
+                                new_paper = Some(p.id.clone());
+                            }
+                        }
+                    });
+                if let Some(id) = new_paper {
+                    app.switch_paper(&id);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⚙").on_hover_text("Настройки").clicked() {
+                        app.dialog = Dialog::Settings;
+                    }
+                });
+            });
+        });
+}
+
+// ======================================================================
+// Menu bar
+// ======================================================================
+pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
+    egui::TopBottomPanel::top("menu_bar")
+        .exact_height(32.0)
+        .show(ctx, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("Файл", |ui| {
+                    if ui.button("Новый\tCtrl+N").clicked() {
+                        app.request_new();
+                        ui.close();
+                    }
+                    if ui.button("Открыть…\tCtrl+O").clicked() {
+                        app.request_open();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Сохранить\tCtrl+S").clicked() {
+                        app.save();
+                        ui.close();
+                    }
+                    if ui.button("Сохранить как…\tCtrl+Shift+S").clicked() {
+                        app.save_as();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Экспорт PNG (растр)…").clicked() {
+                        app.export_png();
+                        ui.close();
+                    }
+                    if ui.button("Экспорт ESC/POS .bin…").clicked() {
+                        app.export_bin();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Выход").clicked() {
+                        app.request_quit();
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Правка", |ui| {
+                    if ui
+                        .add_enabled(
+                            app.history.can_undo(),
+                            egui::Button::new("Отменить\tCtrl+Z"),
+                        )
+                        .clicked()
+                    {
+                        app.undo();
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            app.history.can_redo(),
+                            egui::Button::new("Повторить\tCtrl+Shift+Z"),
+                        )
+                        .clicked()
+                    {
+                        app.redo();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Копировать\tCtrl+C").clicked() {
+                        app.copy_selected();
+                        ui.close();
+                    }
+                    if ui.button("Вставить\tCtrl+V").clicked() {
+                        app.paste();
+                        ui.close();
+                    }
+                    if ui.button("Дублировать\tCtrl+D").clicked() {
+                        app.duplicate_selected();
+                        ui.close();
+                    }
+                    if ui.button("Удалить\tDelete").clicked() {
+                        app.delete_selected();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Выбрать всё\tCtrl+A").clicked() {
+                        app.select_all();
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Элемент", |ui| {
+                    if ui.button("Изображение…").clicked() {
+                        app.add_image_dialog(false);
+                        ui.close();
+                    }
+                    if ui.button("Текст").clicked() {
+                        app.add_text();
+                        ui.close();
+                    }
+                    if ui.button("Фигура").clicked() {
+                        app.add_shape();
+                        ui.close();
+                    }
+                    if ui.button("Pix-to-pix…").clicked() {
+                        app.add_image_dialog(true);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let has = app.primary_selection().is_some();
+                    if ui
+                        .add_enabled(has, egui::Button::new("На передний план"))
+                        .clicked()
+                    {
+                        if let Some(id) = app.primary_selection() {
+                            app.doc.raise_to_top(id);
+                            app.record_edit(None);
+                        }
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(has, egui::Button::new("На задний план"))
+                        .clicked()
+                    {
+                        if let Some(id) = app.primary_selection() {
+                            app.doc.lower_to_bottom(id);
+                            app.record_edit(None);
+                        }
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Вид", |ui| {
+                    ui.checkbox(&mut app.show_left, "Панель объектов\tCtrl+L");
+                    ui.checkbox(&mut app.show_right, "Панель свойств");
+                    ui.checkbox(&mut app.show_grid, "Сетка точек");
+                    ui.checkbox(&mut app.snap_enabled, "Привязки (Alt — отключить)");
+                    ui.separator();
+                    if ui.button("Вписать\tCtrl+0").clicked() {
+                        app.zoom_fit();
+                        ui.close();
+                    }
+                    if ui.button("100%\tCtrl+1").clicked() {
+                        app.zoom_set(1.0);
+                        ui.close();
+                    }
+                    if ui.button("400% (точки)").clicked() {
+                        app.zoom_set(4.0);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let mut mm = app.units == Units::Mm;
+                    if ui.checkbox(&mut mm, "Единицы: мм").changed() {
+                        app.units = if mm { Units::Mm } else { Units::Dots };
+                    }
+                });
+                ui.menu_button("Печать", |ui| {
+                    if ui.button("Диалог печати…\tCtrl+P").clicked() {
+                        app.open_print_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Настройки…").clicked() {
+                        app.dialog = Dialog::Settings;
+                        ui.close();
+                    }
+                    if ui.button("Подключить принтер").clicked() {
+                        app.connect_last();
+                        ui.close();
+                    }
+                    if ui.button("О приложении").clicked() {
+                        app.dialog = Dialog::About;
+                        ui.close();
+                    }
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            matches!(app.printer_state, PrinterState::Ready)
+                                && app.rendered_packed.is_some(),
+                            egui::Button::new(RichText::new("🖶 Печать").strong()),
+                        )
+                        .clicked()
+                    {
+                        app.open_print_dialog();
+                    }
+                    if ui
+                        .add_enabled(app.history.can_redo(), egui::Button::new("↷"))
+                        .clicked()
+                    {
+                        app.redo();
+                    }
+                    if ui
+                        .add_enabled(app.history.can_undo(), egui::Button::new("↶"))
+                        .clicked()
+                    {
+                        app.undo();
+                    }
+                });
+            });
+        });
+}
+
+// ======================================================================
+// View toolbar (above canvas)
+// ======================================================================
+pub fn view_toolbar(app: &mut App, ctx: &egui::Context) {
+    egui::TopBottomPanel::top("view_toolbar")
+        .exact_height(34.0)
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.selectable_value(&mut app.mode, ViewMode::Original, "Оригинал");
+                ui.selectable_value(&mut app.mode, ViewMode::Print, "Печать");
+                ui.separator();
+                let mut zoom_pct = app.zoom * 100.0;
+                let resp = ui.add(
+                    egui::DragValue::new(&mut zoom_pct)
+                        .speed(5.0)
+                        .suffix(" %")
+                        .range(5.0..=1600.0),
+                );
+                if resp.changed() {
+                    app.zoom_set((zoom_pct / 100.0).clamp(0.05, 16.0));
+                }
+                if ui.small_button("Вписать").clicked() {
+                    app.zoom_fit();
+                }
+                ui.checkbox(&mut app.show_grid, "сетка");
+                ui.checkbox(&mut app.snap_enabled, "привязки");
+                ui.separator();
+                if ui.button("+ Текст").clicked() {
+                    app.add_text();
+                }
+                if ui.button("+ Фигура").clicked() {
+                    app.add_shape();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} × {} px",
+                            app.paper_width_dots(),
+                            app.doc.canvas_height_dots
+                        ))
+                        .weak(),
+                    );
+                });
+            });
+        });
+}
+
+// ======================================================================
+// Left panel: objects
+// ======================================================================
+pub fn left_panel(app: &mut App, ctx: &egui::Context) {
+    if !app.show_left {
+        return;
+    }
+    egui::SidePanel::left("objects_panel")
+        .resizable(true)
+        .default_width(230.0)
+        .width_range(170.0..=360.0)
+        .show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("Объекты");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Скрыть панель")
+                        .clicked()
+                    {
+                        app.show_left = false;
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("+ Картинка").clicked() {
+                    app.add_image_dialog(false);
+                }
+                if ui.button("+ Текст").clicked() {
+                    app.add_text();
+                }
+                if ui.button("+ Фигура").clicked() {
+                    app.add_shape();
+                }
+                if ui.button("Pix-to-pix").clicked() {
+                    app.add_image_dialog(true);
+                }
+            });
+            ui.separator();
+
+            if app.doc.objects.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Список пуст.\nДобавьте объект или перетащите картинку в окно.")
+                        .weak(),
+                );
+                return;
+            }
+
+            // Row data collected first to avoid borrow conflicts.
+            let objects: Vec<(usize, u64, String, bool, bool)> = app
+                .doc
+                .objects
+                .iter()
+                .enumerate()
+                .map(|(i, o)| (i, o.id, app.doc.display_name(o), o.visible, o.locked))
+                .collect();
+
+            let mut select_action: Option<u64> = None;
+            let mut toggle_visible: Option<u64> = None;
+            let mut toggle_lock: Option<u64> = None;
+            let mut duplicate: Option<u64> = None;
+            let mut delete: Option<u64> = None;
+            let mut raise: Option<u64> = None;
+            let mut lower: Option<u64> = None;
+            let mut start_rename: Option<u64> = None;
+            let mut reorder: Option<(u64, usize)> = None;
+
+            let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            scroll = scroll.max_height(ui.available_height() - 8.0);
+            scroll.show(ui, |ui| {
+                // Topmost first.
+                for (index, id, name, visible, locked) in objects.iter().rev() {
+                    let selected = app.selection.contains(id);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(2, 1))
+                        .show(ui, |ui| {
+                            let (inner, dropped) = ui.dnd_drop_zone::<u64, _>(
+                                egui::Frame::new().inner_margin(egui::Margin::same(1)),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let eye = if *visible { "👁" } else { "–" };
+                                        if ui
+                                            .small_button(eye)
+                                            .on_hover_text("Показать/скрыть")
+                                            .clicked()
+                                        {
+                                            toggle_visible = Some(*id);
+                                        }
+                                        let lock = if *locked { "🔒" } else { "🔓" };
+                                        if ui
+                                            .small_button(lock)
+                                            .on_hover_text("Заблокировать")
+                                            .clicked()
+                                        {
+                                            toggle_lock = Some(*id);
+                                        }
+                                        if app.renaming == Some(*id) {
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(&mut app.rename_buf)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            if resp.lost_focus()
+                                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                let new_name = app.rename_buf.clone();
+                                                if let Some(obj) = app.doc.object_mut(*id) {
+                                                    obj.name = new_name;
+                                                }
+                                                app.renaming = None;
+                                                app.record_edit(None);
+                                            }
+                                            resp.request_focus();
+                                        } else {
+                                            let label = ui
+                                                .dnd_drag_source(
+                                                    egui::Id::new(("obj_drag", *id)),
+                                                    *id,
+                                                    |ui| {
+                                                        ui.selectable_label(
+                                                            selected,
+                                                            RichText::new(name).color(
+                                                                if *visible {
+                                                                    ui.visuals().text_color()
+                                                                } else {
+                                                                    Color32::from_gray(110)
+                                                                },
+                                                            ),
+                                                        )
+                                                    },
+                                                )
+                                                .inner;
+                                            if label.clicked() {
+                                                select_action = Some(*id);
+                                            }
+                                            label.context_menu(|ui| {
+                                                if ui.button("Переименовать (F2)").clicked()
+                                                {
+                                                    start_rename = Some(*id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("Дублировать").clicked() {
+                                                    duplicate = Some(*id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("На передний план").clicked()
+                                                {
+                                                    raise = Some(*id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("На задний план").clicked()
+                                                {
+                                                    lower = Some(*id);
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                                if ui.button("Удалить").clicked() {
+                                                    delete = Some(*id);
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
+                                    });
+                                },
+                            );
+                            let _ = inner;
+                            if let Some(payload) = dropped {
+                                reorder = Some((*payload, *index));
+                            }
+                        });
+                }
+            });
+
+            if let Some(id) = toggle_visible {
+                if let Some(obj) = app.doc.object_mut(id) {
+                    obj.visible = !obj.visible;
+                }
+                app.record_edit(None);
+            }
+            if let Some(id) = toggle_lock {
+                if let Some(obj) = app.doc.object_mut(id) {
+                    obj.locked = !obj.locked;
+                }
+                app.record_edit(None);
+            }
+            if let Some(id) = select_action {
+                if ui.input(|i| i.modifiers.shift) {
+                    app.toggle_selection(id);
+                } else {
+                    app.select_only(id);
+                }
+            }
+            if let Some(id) = start_rename {
+                app.renaming = Some(id);
+                app.rename_buf = app
+                    .doc
+                    .object(id)
+                    .map(|o| o.name.clone())
+                    .unwrap_or_default();
+            }
+            if let Some(id) = duplicate {
+                app.doc.duplicate_object(id);
+                app.record_edit(None);
+            }
+            if let Some(id) = raise {
+                app.doc.raise(id);
+                app.record_edit(None);
+            }
+            if let Some(id) = lower {
+                app.doc.lower(id);
+                app.record_edit(None);
+            }
+            if let Some(id) = delete {
+                app.delete_objects(&[id]);
+            }
+            if let Some((dragged, target_index)) = reorder {
+                if let Some(src) = app.doc.object_index(dragged) {
+                    if src != target_index {
+                        let obj = app.doc.objects.remove(src);
+                        let insert_at = target_index.min(app.doc.objects.len());
+                        app.doc.objects.insert(insert_at, obj);
+                        app.record_edit(None);
+                    }
+                }
+            }
+        });
+}
+
+// ======================================================================
+// Right panel: properties
+// ======================================================================
+pub fn right_panel(app: &mut App, ctx: &egui::Context) {
+    if !app.show_right {
+        return;
+    }
+    egui::SidePanel::right("properties_panel")
+        .resizable(true)
+        .default_width(310.0)
+        .width_range(250.0..=460.0)
+        .show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("Свойства");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Скрыть панель")
+                        .clicked()
+                    {
+                        app.show_right = false;
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let Some(id) = app.primary_selection() else {
+                        paper_properties(app, ui);
+                        return;
+                    };
+                    let Some(obj) = app.doc.object(id).cloned() else {
+                        return;
+                    };
+                    object_properties(app, ui, obj);
+                });
+        });
+}
+
+fn paper_properties(app: &mut App, ui: &mut Ui) {
+    ui.label(RichText::new("Ничего не выбрано").weak());
+    ui.separator();
+    ui.heading("Бумага и холст");
+    ui.label(format!(
+        "Область печати: {} × {} точек ({:.1} × {:.1} мм)",
+        app.paper_width_dots(),
+        app.doc.canvas_height_dots,
+        app.paper_width_mm(),
+        app.canvas_height_mm()
+    ));
+    ui.label(format!("Профиль бумаги: {}", app.paper.name));
+    ui.label(format!("DPI печати: {:.0}", app.dpi()));
+
+    ui.horizontal(|ui| {
+        ui.label("Высота холста:");
+        let mut h_mm = app.canvas_height_mm();
+        let resp = ui.add(
+            egui::DragValue::new(&mut h_mm)
+                .speed(0.5)
+                .suffix(" мм")
+                .range(10.0..=5000.0),
+        );
+        if resp.changed() {
+            let dots = util::mm_to_dots(h_mm, app.dpi()).round() as u32;
+            app.doc.set_canvas_height(dots);
+            app.record_edit(Some(CoalesceKey::document("canvas-height")));
+        }
+    });
+
+    ui.add_space(6.0);
+    if ui.button("Вписать объекты в область").clicked() {
+        let w = app.paper_width_dots() as f32;
+        let h = app.doc.canvas_height_dots as f32;
+        if app.doc.fit_all_into(w, h) {
+            app.record_edit(None);
+            app.toast("Объекты сдвинуты внутрь области печати", false);
+        }
+    }
+    let outside = app
+        .doc
+        .objects_outside(
+            app.paper_width_dots() as f32,
+            app.doc.canvas_height_dots as f32,
+        )
+        .len();
+    if outside > 0 {
+        ui.colored_label(
+            Color32::from_rgb(255, 196, 70),
+            format!("⚠ {outside} объект(ов) выходит за область бумаги"),
+        );
+    }
+}
+
+fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
+    let id = obj.id;
+    let dpi = app.dpi();
+    let _dpm = app.dots_per_mm();
+    let mut edited = false;
+    let mut edit_key: Option<CoalesceKey> = None;
+
+    // Name.
+    ui.horizontal(|ui| {
+        ui.label("Имя:");
+        let resp = ui.add(egui::TextEdit::singleline(&mut obj.name).desired_width(170.0));
+        if resp.changed() {
+            edited = true;
+        }
+    });
+    let kind_label = match &obj.kind {
+        ObjectKind::Image { .. } => "Изображение",
+        ObjectKind::Text(_) => "Текст",
+        ObjectKind::Shape(_) => "Фигура",
+        ObjectKind::PixToPix { .. } => "Pix-to-pix",
+    };
+    ui.label(RichText::new(kind_label).small().weak());
+    ui.horizontal(|ui| {
+        let mut vis = obj.visible;
+        if ui.checkbox(&mut vis, "Видимый").changed() {
+            obj.visible = vis;
+            edited = true;
+        }
+        let mut locked = obj.locked;
+        if ui.checkbox(&mut locked, "Заблокирован").changed() {
+            obj.locked = locked;
+            edited = true;
+        }
+    });
+    ui.separator();
+
+    // Transform.
+    ui.label(RichText::new("Положение и размер").strong());
+    egui::Grid::new("transform_grid")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("X:");
+            if mm_drag(ui, &mut obj.transform.x, dpi, 0.1) {
+                edited = true;
+                edit_key = Some(CoalesceKey::new(Some(id), "transform-x"));
+            }
+            ui.label("Y:");
+            if mm_drag(ui, &mut obj.transform.y, dpi, 0.1) {
+                edited = true;
+                edit_key = Some(CoalesceKey::new(Some(id), "transform-y"));
+            }
+            ui.label("Ш:");
+            let w_editable = !matches!(&obj.kind, ObjectKind::Text(_));
+            if w_editable {
+                if mm_drag(ui, &mut obj.transform.w, dpi, 0.1) {
+                    edited = true;
+                    edit_key = Some(CoalesceKey::new(Some(id), "transform-w"));
+                }
+            } else {
+                ui.label(format!(
+                    "{:.1} мм (авто)",
+                    util::dots_to_mm(obj.transform.w, dpi)
+                ));
+            }
+            ui.label("В:");
+            let h_editable = !matches!(&obj.kind, ObjectKind::Text(_));
+            if h_editable {
+                if mm_drag(ui, &mut obj.transform.h, dpi, 0.1) {
+                    edited = true;
+                    edit_key = Some(CoalesceKey::new(Some(id), "transform-h"));
+                }
+            } else {
+                ui.label(format!(
+                    "{:.1} мм (авто)",
+                    util::dots_to_mm(obj.transform.h, dpi)
+                ));
+            }
+            ui.end_row();
+        });
+
+    ui.horizontal(|ui| {
+        ui.label("Поворот:");
+        let mut rot = obj.transform.rotation_deg;
+        if ui
+            .add(
+                egui::DragValue::new(&mut rot)
+                    .speed(1.0)
+                    .suffix("°")
+                    .range(0.0..=360.0),
+            )
+            .changed()
+        {
+            obj.transform.rotation_deg = rot;
+            edited = true;
+            edit_key = Some(CoalesceKey::new(Some(id), "rotation"));
+        }
+        if ui.checkbox(&mut obj.transform.flip_h, "⇋").changed() {
+            edited = true;
+        }
+        if ui.checkbox(&mut obj.transform.flip_v, "⇵").changed() {
+            edited = true;
+        }
+    });
+    ui.separator();
+
+    // Kind-specific editors.
+    match &mut obj.kind {
+        ObjectKind::Image {
+            asset_id,
+            crop,
+            effects,
+            quant,
+        } => {
+            let asset_id = *asset_id;
+            let w = obj.transform.w;
+            image_properties(
+                app,
+                ui,
+                id,
+                w,
+                asset_id,
+                crop,
+                effects,
+                quant,
+                &mut edited,
+                &mut edit_key,
+            );
+        }
+        ObjectKind::PixToPix { asset_id, scale } => {
+            let asset_id = *asset_id;
+            let mut s = *scale;
+            ui.label(RichText::new("Pix-to-pix (1 px = 1 точка)").strong());
+            ui.horizontal(|ui| {
+                ui.label("Масштаб ×");
+                if ui
+                    .add(egui::DragValue::new(&mut s).speed(1.0).range(1..=16))
+                    .changed()
+                {
+                    *scale = s;
+                    if let Some(asset) = app.doc.asset(asset_id) {
+                        obj.transform.w = (asset.width * s) as f32;
+                        obj.transform.h = (asset.height * s) as f32;
+                    }
+                    edited = true;
+                    edit_key = Some(CoalesceKey::new(Some(id), "pix-scale"));
+                }
+            });
+            obj.transform.x = obj.transform.x.round();
+            obj.transform.y = obj.transform.y.round();
+            if let Some(asset) = app.doc.asset(asset_id) {
+                ui.label(
+                    RichText::new(format!(
+                        "Источник: {} × {} px, печать 203 dpi, nearest-ресемплинг",
+                        asset.width, asset.height
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+            if ui.button("Заменить файл…").clicked() {
+                app.replace_image_dialog(id);
+            }
+        }
+        ObjectKind::Text(text) => {
+            let w = obj.transform.w;
+            text_properties(app, ui, id, w, text, dpi, &mut edited, &mut edit_key);
+        }
+        ObjectKind::Shape(shape) => {
+            ui.label(RichText::new("Фигура").strong());
+            let mut kind = shape.shape;
+            egui::ComboBox::from_id_salt("shape_kind")
+                .selected_text(match kind {
+                    ShapeKind::Rect => "Прямоугольник",
+                    ShapeKind::Line => "Линия",
+                    ShapeKind::Frame => "Рамка",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut kind, ShapeKind::Rect, "Прямоугольник");
+                    ui.selectable_value(&mut kind, ShapeKind::Line, "Линия");
+                    ui.selectable_value(&mut kind, ShapeKind::Frame, "Рамка");
+                });
+            if kind != shape.shape {
+                shape.shape = kind;
+                edited = true;
+                edit_key = Some(CoalesceKey::new(Some(id), "shape-kind"));
+            }
+            let mut stroke_mm = util::dots_to_mm(shape.stroke_dots, dpi);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut stroke_mm)
+                        .speed(0.1)
+                        .suffix(" мм")
+                        .range(0.1..=5.0),
+                )
+                .changed()
+            {
+                shape.stroke_dots = util::mm_to_dots(stroke_mm, dpi).max(1.0);
+                edited = true;
+                edit_key = Some(CoalesceKey::new(Some(id), "stroke"));
+            }
+            if matches!(shape.shape, ShapeKind::Rect) {
+                if ui.checkbox(&mut shape.filled, "Заливка").changed() {
+                    edited = true;
+                }
+            }
+        }
+    }
+
+    if edited {
+        if let Some(dst) = app.doc.object_mut(id) {
+            *dst = obj;
+        }
+        if matches!(
+            &app.doc.object(id).map(|o| &o.kind),
+            Some(ObjectKind::Text(_))
+        ) {
+            app.sync_text_bounds(id);
+        }
+        app.record_edit(edit_key);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_properties(
+    app: &mut App,
+    ui: &mut Ui,
+    id: u64,
+    transform_w: f32,
+    asset_id: u64,
+    crop: &mut Option<Crop>,
+    effects: &mut EffectStack,
+    quant: &mut QuantSettings,
+    edited: &mut bool,
+    edit_key: &mut Option<CoalesceKey>,
+) {
+    let dpi = app.dpi();
+
+    ui.label(RichText::new("Изображение").strong());
+    if let Some(asset) = app.doc.asset(asset_id) {
+        let src_dpi = if transform_w > 0.0 {
+            asset.width as f32 / (util::dots_to_mm(transform_w, dpi) / 25.4)
+        } else {
+            0.0
+        };
+        let factor = if asset.width > 0 {
+            transform_w / asset.width as f32
+        } else {
+            1.0
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} × {} px · источник ≈{:.0} dpi → печать {:.0} dpi (×{:.2})",
+                asset.width, asset.height, src_dpi, dpi, factor
+            ))
+            .small()
+            .weak(),
+        );
+        if factor > 2.0 {
+            ui.colored_label(
+                Color32::from_rgb(255, 196, 70),
+                "⚠ сильный апскейл: возможна потеря деталей",
+            );
+        }
+    }
+    if ui.button("Заменить файл…").clicked() {
+        app.replace_image_dialog(id);
+    }
+
+    ui.add_space(4.0);
+    ui.label(RichText::new("Эффекты").strong());
+    let changed = effects_sliders(ui, effects);
+    if changed {
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "effects"));
+    }
+    ui.horizontal(|ui| {
+        if ui.small_button("Фото").clicked() {
+            *effects = EffectStack::default();
+            *quant = QuantSettings::FloydSteinberg { strength: 1.0 };
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
+        }
+        if ui.small_button("Текст/документ").clicked() {
+            *effects = EffectStack::default();
+            *quant = QuantSettings::Threshold { threshold: 140 };
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
+        }
+        if ui.small_button("Логотип").clicked() {
+            *effects = EffectStack::default();
+            *quant = QuantSettings::Atkinson { strength: 1.0 };
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
+        }
+        if ui.small_button("Пиксель-арт").clicked() {
+            *effects = EffectStack::default();
+            *quant = QuantSettings::Threshold { threshold: 100 };
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
+        }
+        if ui.small_button("Сброс").clicked() {
+            *effects = EffectStack::default();
+            *quant = QuantSettings::default();
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.label(RichText::new("Квантование").strong());
+    let mut kind_idx = match quant {
+        QuantSettings::Threshold { .. } => 0,
+        QuantSettings::FloydSteinberg { .. } => 1,
+        QuantSettings::Atkinson { .. } => 2,
+        QuantSettings::Bayer {
+            size: BayerSize::N4,
+            ..
+        } => 3,
+        QuantSettings::Bayer {
+            size: BayerSize::N8,
+            ..
+        } => 4,
+    };
+    egui::ComboBox::from_id_salt("quant_kind")
+        .selected_text(quant.label())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut kind_idx, 0, "Порог");
+            ui.selectable_value(&mut kind_idx, 1, "Floyd–Steinberg");
+            ui.selectable_value(&mut kind_idx, 2, "Atkinson");
+            ui.selectable_value(&mut kind_idx, 3, "Bayer 4×4");
+            ui.selectable_value(&mut kind_idx, 4, "Bayer 8×8");
+        });
+    let current_idx = match quant {
+        QuantSettings::Threshold { .. } => 0,
+        QuantSettings::FloydSteinberg { .. } => 1,
+        QuantSettings::Atkinson { .. } => 2,
+        QuantSettings::Bayer {
+            size: BayerSize::N4,
+            ..
+        } => 3,
+        QuantSettings::Bayer {
+            size: BayerSize::N8,
+            ..
+        } => 4,
+    };
+    if kind_idx != current_idx {
+        *quant = match kind_idx {
+            0 => QuantSettings::Threshold { threshold: 128 },
+            1 => QuantSettings::FloydSteinberg { strength: 1.0 },
+            2 => QuantSettings::Atkinson { strength: 1.0 },
+            3 => QuantSettings::Bayer {
+                size: BayerSize::N4,
+                strength: 1.0,
+            },
+            _ => QuantSettings::Bayer {
+                size: BayerSize::N8,
+                strength: 1.0,
+            },
+        };
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "quant"));
+    }
+    match quant {
+        QuantSettings::Threshold { threshold } => {
+            let mut t = *threshold as f32;
+            if ui
+                .add(egui::Slider::new(&mut t, 1.0..=254.0).text("порог"))
+                .changed()
+            {
+                *threshold = t.round() as u8;
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "quant-threshold"));
+            }
+        }
+        QuantSettings::FloydSteinberg { strength }
+        | QuantSettings::Atkinson { strength }
+        | QuantSettings::Bayer { strength, .. } => {
+            if ui
+                .add(egui::Slider::new(strength, 0.0..=1.0).text("сила дизеринга"))
+                .changed()
+            {
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "quant-strength"));
+            }
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.label(RichText::new("Обрезка (crop)").strong());
+    let mut has_crop = crop.is_some();
+    if ui.checkbox(&mut has_crop, "обрезать края").changed() {
+        if has_crop {
+            let (w, h) = app
+                .doc
+                .asset(asset_id)
+                .map(|a| (a.width as f32, a.height as f32))
+                .unwrap_or((100.0, 100.0));
+            *crop = Some(Crop {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h,
+            });
+        } else {
+            *crop = None;
+        }
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "crop"));
+    }
+    if let Some(c) = crop {
+        egui::Grid::new("crop_grid").num_columns(2).show(ui, |ui| {
+            ui.label("X px:");
+            if ui.add(egui::DragValue::new(&mut c.x).speed(1.0)).changed() {
+                *edited = true;
+            }
+            ui.label("Y px:");
+            if ui.add(egui::DragValue::new(&mut c.y).speed(1.0)).changed() {
+                *edited = true;
+            }
+            ui.label("Ш px:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut c.w)
+                        .speed(1.0)
+                        .range(1.0..=20000.0),
+                )
+                .changed()
+            {
+                *edited = true;
+            }
+            ui.label("В px:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut c.h)
+                        .speed(1.0)
+                        .range(1.0..=20000.0),
+                )
+                .changed()
+            {
+                *edited = true;
+            }
+            ui.end_row();
+        });
+        *edit_key = Some(CoalesceKey::new(Some(id), "crop-values"));
+    }
+}
+
+fn effects_sliders(ui: &mut Ui, fx: &mut EffectStack) -> bool {
+    let mut changed = false;
+    changed |= ui
+        .add(egui::Slider::new(&mut fx.brightness, -1.0..=1.0).text("яркость"))
+        .changed();
+    changed |= ui
+        .add(egui::Slider::new(&mut fx.contrast, -1.0..=1.0).text("контраст"))
+        .changed();
+    changed |= ui
+        .add(egui::Slider::new(&mut fx.gamma, 0.2..=3.0).text("гамма"))
+        .changed();
+    changed |= ui.checkbox(&mut fx.invert, "инверсия").changed();
+    if fx != &EffectStack::default() {
+        if ui.small_button("Сбросить эффекты").clicked() {
+            *fx = EffectStack::default();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn text_properties(
+    app: &mut App,
+    ui: &mut Ui,
+    id: u64,
+    transform_w: f32,
+    text: &mut TextObject,
+    dpi: f32,
+    edited: &mut bool,
+    edit_key: &mut Option<CoalesceKey>,
+) {
+    ui.label(RichText::new("Текст").strong());
+    let resp = ui.add(
+        egui::TextEdit::multiline(&mut text.content)
+            .desired_rows(5)
+            .desired_width(f32::INFINITY)
+            .hint_text("Введите текст…"),
+    );
+    if resp.changed() {
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "text-content"));
+    }
+    if app.focus_text_request {
+        resp.request_focus();
+        app.focus_text_request = false;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label("Гарнитура:");
+        let families = app.font_families.clone();
+        let mut search = app.font_search.clone();
+        let mut selected = text.family.clone();
+        font_combo(ui, &mut app.fonts, &families, &mut search, &mut selected);
+        app.font_search = search;
+        if selected != text.family {
+            text.family = selected;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "text-font"));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Начертание:");
+        let mut style = text.style;
+        egui::ComboBox::from_id_salt("font_style")
+            .selected_text(style.label())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut style, FontStyle::Regular, FontStyle::Regular.label());
+                ui.selectable_value(&mut style, FontStyle::Bold, FontStyle::Bold.label());
+                ui.selectable_value(&mut style, FontStyle::Italic, FontStyle::Italic.label());
+                ui.selectable_value(
+                    &mut style,
+                    FontStyle::BoldItalic,
+                    FontStyle::BoldItalic.label(),
+                );
+            });
+        if style != text.style {
+            text.style = style;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "text-style"));
+        }
+    });
+
+    // Height in mm.
+    ui.horizontal(|ui| {
+        ui.label("Высота строки:");
+        let mut h_mm = util::dots_to_mm(text.height_dots, dpi);
+        let r = ui.add(
+            egui::DragValue::new(&mut h_mm)
+                .speed(0.05)
+                .suffix(" мм")
+                .range(0.2..=200.0),
+        );
+        if r.changed() {
+            text.height_dots = util::mm_to_dots(h_mm, dpi).max(1.0);
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "text-height"));
+        }
+        ui.label(
+            RichText::new(format!("({:.0} px)", text.height_dots))
+                .small()
+                .weak(),
+        );
+        let min_mm = util::dots_to_mm(app.config.config.editor.min_text_height_dots.max(1.0), dpi);
+        if h_mm < min_mm {
+            ui.colored_label(
+                Color32::from_rgb(255, 196, 70),
+                format!("< минимума {min_mm:.1} мм — текст может быть нечитаем"),
+            );
+        }
+    });
+
+    ui.horizontal(|ui| {
+        let mut auto = text.block_width_dots.is_none();
+        if ui.checkbox(&mut auto, "Ширина блока: авто").changed() {
+            text.block_width_dots = if auto {
+                None
+            } else {
+                Some(transform_w.max(1.0))
+            };
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "text-width"));
+        }
+        if let Some(bw) = &mut text.block_width_dots {
+            let mut w_mm = util::dots_to_mm(*bw, dpi);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut w_mm)
+                        .speed(0.2)
+                        .suffix(" мм")
+                        .range(0.5..=1000.0),
+                )
+                .changed()
+            {
+                *bw = util::mm_to_dots(w_mm, dpi).max(1.0);
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "text-width"));
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Выравнивание:");
+        let mut align = text.align;
+        egui::ComboBox::from_id_salt("text_align")
+            .selected_text(match align {
+                Align::Left => "слева",
+                Align::Center => "центр",
+                Align::Right => "справа",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut align, Align::Left, "слева");
+                ui.selectable_value(&mut align, Align::Center, "центр");
+                ui.selectable_value(&mut align, Align::Right, "справа");
+            });
+        if align != text.align {
+            text.align = align;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "text-align"));
+        }
+        ui.checkbox(&mut text.wrap, "перенос")
+            .on_hover_text("Перенос строк по ширине блока");
+        if ui
+            .add(
+                egui::DragValue::new(&mut text.line_spacing)
+                    .speed(0.02)
+                    .range(0.6..=3.0)
+                    .prefix("межстрочный ×"),
+            )
+            .changed()
+        {
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "line-spacing"));
+        }
+    });
+}
+
+fn font_combo(
+    ui: &mut Ui,
+    fonts: &mut crate::fonts::FontPreview,
+    families: &[String],
+    search: &mut String,
+    selected: &mut String,
+) {
+    egui::ComboBox::from_id_salt("font_combo")
+        .width(190.0)
+        .selected_text(preview_text(ui, fonts, selected))
+        .show_ui(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    .hint_text("поиск шрифта…")
+                    .desired_width(180.0),
+            );
+            let needle = search.to_lowercase();
+            let mut shown = 0usize;
+            for fam in families {
+                if !needle.is_empty() && !fam.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let family = fonts.ensure(ui.ctx(), fam);
+                let text = RichText::new(fam).family(family);
+                if ui.selectable_label(*selected == *fam, text).clicked() {
+                    *selected = fam.clone();
+                    ui.close();
+                }
+                shown += 1;
+                if shown >= 40 {
+                    ui.label(RichText::new("… уточните запрос").small().weak());
+                    break;
+                }
+            }
+        });
+}
+
+fn preview_text(ui: &Ui, fonts: &mut crate::fonts::FontPreview, family: &str) -> RichText {
+    let fam = fonts.ensure(ui.ctx(), family);
+    RichText::new(family).family(fam)
+}
+
+fn mm_drag(ui: &mut Ui, dots: &mut f32, dpi: f32, speed_mm: f32) -> bool {
+    let mut mm = util::dots_to_mm(*dots, dpi);
+    let r = ui.add(
+        egui::DragValue::new(&mut mm)
+            .speed(speed_mm)
+            .suffix(" мм")
+            .max_decimals(2),
+    );
+    if r.changed() {
+        *dots = util::mm_to_dots(mm, dpi);
+        true
+    } else {
+        false
+    }
+}
+
+// ======================================================================
+// Bottom status bar
+// ======================================================================
+pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
+    egui::TopBottomPanel::bottom("status_bar_bottom")
+        .exact_height(26.0)
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(format!(
+                    "{} × {} px · {:.1} × {:.1} мм",
+                    app.paper_width_dots(),
+                    app.doc.canvas_height_dots,
+                    app.paper_width_mm(),
+                    app.canvas_height_mm()
+                ));
+                ui.separator();
+                let mm = util::tape_length_mm(app.doc.canvas_height_dots, app.dpi());
+                ui.label(format!("лента ≈ {:.1} см", mm / 10.0));
+                ui.separator();
+                let outside = app
+                    .doc
+                    .objects_outside(
+                        app.paper_width_dots() as f32,
+                        app.doc.canvas_height_dots as f32,
+                    )
+                    .len();
+                if outside > 0 {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 196, 70),
+                        format!("⚠ {outside} объект(ов) обрезано бумагой"),
+                    );
+                }
+                if app
+                    .rendered
+                    .as_ref()
+                    .map(|r| {
+                        r.warnings
+                            .iter()
+                            .any(|w| matches!(w, RenderWarning::DenseInk { .. }))
+                    })
+                    .unwrap_or(false)
+                {
+                    ui.colored_label(Color32::from_rgb(255, 196, 70), "⚠ очень тёмная область");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let sel = app.selection.len();
+                    if sel > 0 {
+                        ui.label(format!("выбрано: {sel}"));
+                        ui.separator();
+                    }
+                    if let Some(path) = &app.file_path {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let star = if app.dirty { "*" } else { "" };
+                        ui.label(format!("{name}{star}"));
+                    } else if app.dirty {
+                        ui.label("несохранённый проект *");
+                    }
+                    if app.render_busy {
+                        ui.label(RichText::new("пересчёт…").small().weak());
+                    }
+                });
+            });
+        });
+}
+
+// ======================================================================
+// Toasts
+// ======================================================================
+pub fn toasts(app: &mut App, ctx: &egui::Context) {
+    app.toasts
+        .retain(|t| t.created.elapsed() < std::time::Duration::from_secs(4));
+    if app.toasts.is_empty() {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let mut offset = 0.0;
+    let toasts: Vec<(String, bool)> = app
+        .toasts
+        .iter()
+        .map(|t| (t.text.clone(), t.error))
+        .collect();
+    for (text, error) in toasts {
+        let rect = egui::Rect::from_min_size(
+            egui::Pos2::new(screen.right() - 360.0, screen.bottom() - 80.0 - offset),
+            egui::vec2(340.0, 34.0),
+        );
+        let bg = if error {
+            Color32::from_rgb(90, 30, 30)
+        } else {
+            Color32::from_rgb(30, 50, 38)
+        };
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new(("toast", offset as i32)),
+        ));
+        painter.rect_filled(rect, 6.0, bg);
+        painter.text(
+            rect.left_center() + egui::vec2(10.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(13.0),
+            Color32::from_gray(230),
+        );
+        offset += 40.0;
+    }
+}

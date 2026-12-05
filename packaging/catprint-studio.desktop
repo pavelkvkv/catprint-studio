@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CatPrint Studio
+GenericName=Thermal Printer Editor
+Comment=Редактор и печать на термопринтерах YHK/WalkPrint
+Exec=catprint-studio %F
+Icon=catprint-studio
+Terminal=false
+Categories=Graphics;Office;Utility;
+MimeType=application/x-cprint;
+Keywords=printer;thermal;thermal printer;YHK;WalkPrint;cat printer;
+StartupWMClass=catprint-studio

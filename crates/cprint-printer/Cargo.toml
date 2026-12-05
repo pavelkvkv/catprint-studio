@@ -1,0 +1,16 @@
+[package]
+name = "cprint-printer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cprint-doc = { workspace = true }
+cprint-config = { workspace = true }
+libc = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+crossbeam-channel = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

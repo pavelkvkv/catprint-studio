@@ -1,0 +1,31 @@
+[package]
+name = "catprint-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "catprint-studio"
+path = "src/main.rs"
+
+[dependencies]
+cprint-doc = { workspace = true }
+cprint-config = { workspace = true }
+cprint-render = { workspace = true }
+cprint-printer = { workspace = true }
+
+eframe = { version = "0.32", default-features = false, features = ["wgpu", "wayland", "x11"] }
+egui = "0.32"
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+crossbeam-channel = { workspace = true }
+arboard = { version = "3", features = ["wayland-data-control"] }
+rfd = "0.18"
+dirs = { workspace = true }
+fontdb = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

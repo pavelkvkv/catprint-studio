@@ -1,0 +1,17 @@
+[package]
+name = "cprint-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cprint-doc = { workspace = true }
+image = { workspace = true }
+fontdue = { workspace = true }
+fontdb = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
