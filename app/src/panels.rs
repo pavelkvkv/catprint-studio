@@ -657,8 +657,8 @@ pub fn right_panel(app: &mut App, ctx: &egui::Context) {
     }
     egui::SidePanel::right("properties_panel")
         .resizable(true)
-        .default_width(310.0)
-        .width_range(250.0..=460.0)
+        .default_width(360.0)
+        .width_range(280.0..=520.0)
         .show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
