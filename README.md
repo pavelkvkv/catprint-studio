@@ -1,5 +1,7 @@
 # CatPrint Studio
 
+![CatPrint Studio](docs/screenshot.png)
+
 Десктопный редактор и драйвер термопечати для карманных термопринтеров
 **YHK / WalkPrint** (целевая модель `YHK-E19A`, «Cat Printer») на Linux/Wayland.
 Холст одновременно является редактором и точным 1-битным предпросмотром:
@@ -59,6 +61,19 @@ cargo build --release
 
 Или `cargo run --release`. Приложение Wayland-first; X11-бэкенд собран как
 запасной вариант для отладки, но не требуется.
+
+Ассоциация `.cprint` и иконка (по желанию):
+
+```bash
+install -Dm644 packaging/catprint-studio.desktop \
+  ~/.local/share/applications/catprint-studio.desktop
+install -Dm644 packaging/icons/catprint-studio.svg \
+  ~/.local/share/icons/hicolor/scalable/apps/catprint-studio.svg
+install -Dm644 packaging/application-x-cprint.xml \
+  ~/.local/share/mime/packages/application-x-cprint.xml
+update-mime-database ~/.local/share/mime
+update-desktop-database ~/.local/share/applications
+```
 
 Bluetooth: `bluetoothd` должен быть запущен, принтер включён. Root не нужен —
 используется обычный RFCOMM-сокет (как в `catprinter.py`). Устройство держит
