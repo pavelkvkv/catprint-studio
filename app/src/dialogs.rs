@@ -23,11 +23,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 // ======================================================================
 fn print_dialog(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
+    let mut open = true;
+    let default_pos = ctx.screen_rect().center() - egui::vec2(190.0, 260.0);
     egui::Window::new("Печать")
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(360.0)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .movable(true)
+        .default_width(380.0)
+        .default_pos(default_pos)
         .show(ctx, |ui| {
             if let Some(tex) = &app.print_tex {
                 let size = tex.size_vec2();
@@ -59,7 +63,9 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
             let mut warnings: Vec<String> = Vec::new();
             if let Some(rendered) = &app.rendered {
                 for w in &rendered.warnings {
-                    warnings.push(format_warning(w));
+                    if !matches!(w, RenderWarning::ObjectClipped { .. }) {
+                        warnings.push(format_warning(w));
+                    }
                 }
             }
             if matches!(app.battery_level(), BatteryLevel::Critical) {
@@ -103,9 +109,12 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
                 if app.print_cancellable && ui.button("Отменить печать").clicked() {
                     app.cancel_print();
                 }
+                if ui.button("Закрыть").clicked() {
+                    close = true;
+                }
             } else {
                 ui.horizontal(|ui| {
-                    if ui.button("Вернуться к макету").clicked() {
+                    if ui.button("Отмена").clicked() {
                         close = true;
                     }
                     let can_print =
@@ -133,7 +142,7 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
                 }
             }
         });
-    if close {
+    if close || !open {
         app.dialog = Dialog::None;
     }
 }

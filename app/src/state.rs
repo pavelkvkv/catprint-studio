@@ -45,6 +45,18 @@ pub enum Units {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeftTab {
+    Objects,
+    Tools,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RightTab {
+    Object,
+    Paper,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
     Printers,
     Paper,
@@ -127,6 +139,8 @@ pub struct App {
     pub product: Option<String>,
     pub temperature: Option<f32>,
     pub device_error: Option<String>,
+    pub paper_ok: Option<bool>,
+    pub last_activity: Instant,
     pub last_mac: Option<String>,
     pub discovered: Vec<DiscoveredDevice>,
     pub scanning: bool,
@@ -166,6 +180,8 @@ pub struct App {
 
     pub show_left: bool,
     pub show_right: bool,
+    pub left_tab: LeftTab,
+    pub right_tab: RightTab,
     pub show_grid: bool,
     pub snap_enabled: bool,
     pub show_help: bool,
@@ -179,6 +195,7 @@ pub struct App {
     pub window_size_applied: bool,
     pub tick_logged: bool,
     pub frame_done_logged: bool,
+    pub pending_tab_toggle: bool,
     pub last_title: String,
 }
 
@@ -293,6 +310,8 @@ impl App {
             product: None,
             temperature: None,
             device_error: None,
+            paper_ok: None,
+            last_activity: Instant::now(),
             last_mac: persisted.last_mac.clone(),
             discovered: Vec::new(),
             scanning: false,
@@ -327,6 +346,8 @@ impl App {
             focus_text_request: false,
             show_left: true,
             show_right: true,
+            left_tab: LeftTab::Objects,
+            right_tab: RightTab::Paper,
             show_grid: false,
             snap_enabled,
             show_help: false,
@@ -338,6 +359,7 @@ impl App {
             window_size_applied: false,
             tick_logged: false,
             frame_done_logged: false,
+            pending_tab_toggle: false,
             last_title: String::new(),
         };
         // Font list from the print pipeline (same families, sorted).
@@ -422,6 +444,7 @@ impl App {
             height_dots: self.doc.canvas_height_dots,
             dpi: self.dpi(),
             min_text_height_dots: self.config.config.editor.min_text_height_dots,
+            clip_check_by_ink: self.config.config.editor.clip_check_ink,
         }
     }
 
@@ -456,6 +479,7 @@ impl App {
     pub fn select_only(&mut self, id: ObjectId) {
         self.selection.clear();
         self.selection.push(id);
+        self.right_tab = RightTab::Object;
     }
 
     pub fn toggle_selection(&mut self, id: ObjectId) {
@@ -463,6 +487,7 @@ impl App {
             self.selection.remove(pos);
         } else {
             self.selection.push(id);
+            self.right_tab = RightTab::Object;
         }
     }
 
@@ -653,6 +678,7 @@ impl App {
             }
         }
         self.connect_pending = Some(mac.to_string());
+        self.last_activity = Instant::now();
         if let Ok(mut slot) = self.transport_timeouts.lock() {
             *slot = (
                 self.profile.transport.connect_timeout_ms,
@@ -669,13 +695,29 @@ impl App {
         self.toast(format!("Подключаюсь к {mac}…"), false);
     }
 
+    /// MAC to try for a connection: last successful, discovered, or the MAC
+    /// rule of the active profile (so printing can wake a known printer).
+    pub fn preferred_mac(&self) -> Option<String> {
+        self.last_mac
+            .clone()
+            .or_else(|| {
+                self.discovered
+                    .iter()
+                    .find(|d| self.device_matches(d))
+                    .map(|d| d.mac.clone())
+            })
+            .or_else(|| {
+                self.profile.match_rules.iter().find_map(|rule| match rule {
+                    cprint_config::MatchRule::Mac { mac } if !mac.trim().is_empty() => {
+                        Some(mac.clone())
+                    }
+                    _ => None,
+                })
+            })
+    }
+
     pub fn connect_last(&mut self) {
-        let mac = self.last_mac.clone().or_else(|| {
-            self.discovered
-                .iter()
-                .find(|d| self.device_matches(d))
-                .map(|d| d.mac.clone())
-        });
+        let mac = self.preferred_mac();
         if let Some(mac) = mac {
             let name = self
                 .discovered
@@ -731,19 +773,55 @@ impl App {
     }
 
     pub fn request_print(&mut self) -> bool {
+        if self.temperature.map(|t| t > 60.0).unwrap_or(false) {
+            self.toast("Головка горячая (>60 °C), печать заблокирована", true);
+            return false;
+        }
+        if let Some(err) = &self.device_error {
+            self.toast(format!("Принтер сообщает ошибку: {err}"), true);
+            return false;
+        }
+        if self.render_dirty || self.render_busy {
+            self.toast("Предпросмотр ещё пересчитывается, подождите", false);
+            return false;
+        }
         if !matches!(self.printer_state, PrinterState::Ready) {
-            self.toast("Принтер не подключён", true);
+            // Network-printer UX: a print request first tries to reconnect.
+            if let Some(mac) = self.preferred_mac() {
+                self.pending_print = true;
+                self.connect_to(&mac, None);
+                self.toast("Подключаюсь к принтеру для печати…", false);
+            } else {
+                self.toast("Принтер не подключён и его MAC неизвестен", true);
+            }
             return false;
         }
         let Some(raster) = self.rendered_packed.clone() else {
             self.toast("Нет готового растра для печати", true);
             return false;
         };
+        if raster.is_empty()
+            || self
+                .rendered
+                .as_ref()
+                .map(|r| {
+                    r.warnings
+                        .iter()
+                        .any(|w| matches!(w, cprint_render::RenderWarning::EmptyCanvas))
+                })
+                .unwrap_or(false)
+        {
+            self.toast("Холст пуст — печатать нечего", true);
+            return false;
+        }
         if self.rendered_generation != self.render_generation {
             self.toast("Предпросмотр ещё пересчитывается, подождите", false);
             return false;
         }
         if let Some(svc) = &self.printer {
+            svc.send(cprint_printer::PrinterCommand::QueryStatus);
+            self.last_activity = Instant::now();
+            self.last_job_summary = None;
             let opts = cprint_printer::JobOptions {
                 density: self.config.config.print.density,
                 feed_lines: self.config.config.print.feed_lines,
@@ -761,7 +839,44 @@ impl App {
         }
     }
 
-    /// UI gate: printer ready, preview fresh, no thermal/device error, ink present.
+    /// Object ids currently clipped by the paper area, honouring the editor
+    /// setting (real ink pixels vs bounding box).
+    pub fn clipped_object_ids(&self) -> Vec<ObjectId> {
+        if self.config.config.editor.clip_check_ink {
+            if self.rendered_generation == self.render_generation {
+                if let Some(rendered) = &self.rendered {
+                    return rendered
+                        .warnings
+                        .iter()
+                        .filter_map(|w| match w {
+                            cprint_render::RenderWarning::ObjectClipped { id, .. } => Some(*id),
+                            _ => None,
+                        })
+                        .collect();
+                }
+            }
+        }
+        self.doc.objects_outside(
+            self.paper_width_dots() as f32,
+            self.doc.canvas_height_dots as f32,
+        )
+    }
+
+    /// The print dialog may be opened and the job requested when the printer is
+    /// disconnected, as long as we know how to reconnect (network-printer UX).
+    pub fn can_request_print(&self) -> bool {
+        !self.render_dirty
+            && !self.render_busy
+            && self.temperature.map(|t| t <= 60.0).unwrap_or(true)
+            && self.device_error.is_none()
+            && self
+                .rendered_packed
+                .as_ref()
+                .map(|r| !r.is_empty())
+                .unwrap_or(false)
+            && (matches!(self.printer_state, PrinterState::Ready) || self.preferred_mac().is_some())
+    }
+
     pub fn can_print_now(&self) -> bool {
         matches!(self.printer_state, PrinterState::Ready)
             && !self.render_dirty
@@ -813,6 +928,21 @@ impl App {
                 }
             }
         }
+        // Free the printer after the configured idle period (spec: printer
+        // sleeps by itself, but we release the link explicitly).
+        if matches!(self.printer_state, PrinterState::Ready) {
+            let idle = self.config.config.print.idle_disconnect_secs;
+            if idle > 0 && self.last_activity.elapsed() >= Duration::from_secs(idle) {
+                self.disconnect();
+                self.toast(
+                    format!(
+                        "Принтер освобождён после {} мин простоя (настройки → Печать)",
+                        idle / 60
+                    ),
+                    false,
+                );
+            }
+        }
         // Periodic status refresh in idle (not more often than 1/10 s).
         if matches!(self.printer_state, PrinterState::Ready) {
             let due = self
@@ -831,6 +961,11 @@ impl App {
             PrinterEvent::State(state) => {
                 self.printer_state = state;
                 if state == PrinterState::Ready {
+                    self.last_activity = Instant::now();
+                    // Never block a fresh connection with stale error/thermal data.
+                    self.device_error = None;
+                    self.temperature = None;
+                    self.paper_ok = None;
                     if let Some(mac) = self.connect_pending.clone() {
                         self.last_mac = Some(mac.clone());
                         self.persisted.last_mac = Some(mac);
@@ -904,6 +1039,7 @@ impl App {
                 self.print_progress = Some((sent_rows, total_rows));
             }
             PrinterEvent::JobFinished(outcome) => {
+                self.last_activity = Instant::now();
                 self.print_progress = None;
                 self.print_cancellable = false;
                 match outcome {
@@ -934,6 +1070,15 @@ impl App {
                 if let Some(text) = &err {
                     self.toast(format!("Ошибка принтера: {text}"), true);
                 }
+                self.paper_ok = Some(match &err {
+                    None => true,
+                    Some(text) => {
+                        let lower = text.to_lowercase();
+                        !(lower.contains("paper")
+                            || lower.contains("no paper")
+                            || lower.contains("бумаг"))
+                    }
+                });
                 self.device_error = err;
             }
             PrinterEvent::Temperature(t) => {

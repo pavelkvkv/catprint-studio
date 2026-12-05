@@ -21,6 +21,13 @@ pub struct EditorConfig {
     /// Minimum text line height in printer dots (≈1.5 mm at 203 dpi).
     pub min_text_height_dots: f32,
     pub autosave_secs: u64,
+    /// Warn about clipping using actual ink pixels instead of object bounds.
+    #[serde(default = "default_true")]
+    pub clip_check_ink: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for EditorConfig {
@@ -32,6 +39,7 @@ impl Default for EditorConfig {
             default_dither: "floyd_steinberg".to_string(),
             min_text_height_dots: 12.0,
             autosave_secs: 60,
+            clip_check_ink: true,
         }
     }
 }
@@ -45,6 +53,9 @@ pub struct PrintConfig {
     /// Advanced: printer speed command value (0 = firmware default).
     #[serde(default)]
     pub speed: u8,
+    /// Free the printer after this many idle seconds (0 = never). Default 5 min.
+    #[serde(default = "default_idle_disconnect")]
+    pub idle_disconnect_secs: u64,
 }
 
 impl Default for PrintConfig {
@@ -54,8 +65,13 @@ impl Default for PrintConfig {
             feed_lines: 3,
             disconnect_after_job: true,
             speed: 0,
+            idle_disconnect_secs: 300,
         }
     }
+}
+
+fn default_idle_disconnect() -> u64 {
+    300
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -28,6 +28,8 @@ pub struct RenderParams {
     pub dpi: f32,
     /// Readability threshold used by the editor for text warnings.
     pub min_text_height_dots: f32,
+    /// Detect clipping by real ink pixels instead of object bounds (editor setting).
+    pub clip_check_by_ink: bool,
 }
 
 impl Default for RenderParams {
@@ -39,6 +41,7 @@ impl Default for RenderParams {
             height_dots: 960,
             dpi: 203.0,
             min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
         }
     }
 }
@@ -158,12 +161,9 @@ impl Renderer {
 
         for object in doc.objects.iter().filter(|obj| obj.visible) {
             let (bx0, by0, bx1, by1) = object.transform.rotated_bounds();
-            if bx0 < 0.0 || by0 < 0.0 || bx1 > paper_width as f32 || by1 > height as f32 {
-                warnings.push(RenderWarning::ObjectClipped {
-                    id: object.id,
-                    name: doc.display_name(object),
-                });
-            }
+            let bbox_outside =
+                bx0 < 0.0 || by0 < 0.0 || bx1 > paper_width as f32 || by1 > height as f32;
+            let ink_outside;
             match &object.kind {
                 ObjectKind::Image {
                     asset_id,
@@ -174,7 +174,7 @@ impl Renderer {
                 } => {
                     let source = self.decode_asset(*asset_id, doc)?;
                     let cropped = crop_image(&source, crop.as_ref());
-                    self.composite_image(
+                    ink_outside = self.composite_image(
                         object,
                         &cropped,
                         effects,
@@ -208,7 +208,7 @@ impl Renderer {
                     );
                     let quant = cprint_doc::QuantSettings::Threshold { threshold: 128 };
                     let effects = cprint_doc::EffectStack::default();
-                    self.composite_image(
+                    ink_outside = self.composite_image(
                         object,
                         &scaled,
                         &effects,
@@ -247,6 +247,13 @@ impl Renderer {
                         &object.transform,
                         false,
                     );
+                    ink_outside = clamp_ink_outside(
+                        &transformed,
+                        object.transform.x.round() as i32,
+                        object.transform.y.round() as i32,
+                        paper_width,
+                        height,
+                    );
                     composite_text_like(
                         &transformed,
                         &object.transform,
@@ -265,6 +272,13 @@ impl Renderer {
                     let h = object.transform.h.round().max(1.0) as u32;
                     let local = shape::rasterize(shape_object, w, h);
                     let transformed = transform_gray(&local, w, h, &object.transform, false);
+                    ink_outside = clamp_ink_outside(
+                        &transformed,
+                        object.transform.x.round() as i32,
+                        object.transform.y.round() as i32,
+                        paper_width,
+                        height,
+                    );
                     composite_text_like(
                         &transformed,
                         &object.transform,
@@ -278,6 +292,17 @@ impl Renderer {
                         true,
                     );
                 }
+            }
+            let clipped = if params.clip_check_by_ink {
+                ink_outside
+            } else {
+                bbox_outside
+            };
+            if clipped {
+                warnings.push(RenderWarning::ObjectClipped {
+                    id: object.id,
+                    name: doc.display_name(object),
+                });
             }
         }
 
@@ -322,7 +347,7 @@ impl Renderer {
         paper_width: u32,
         offset: u32,
         warnings: &mut Vec<RenderWarning>,
-    ) -> Result<(), RenderError> {
+    ) -> Result<bool, RenderError> {
         let local = source.clone();
         let (target_w, target_h) = if pix_to_pix {
             (local.width, local.height)
@@ -359,6 +384,16 @@ impl Renderer {
         let x0 = object.transform.x.round() as i32;
         let y0 = object.transform.y.round() as i32;
         let bits = quantize_at(&transformed, quant, x0, y0);
+        let ink_outside = packed_ink_outside(
+            &bits,
+            bit_stride,
+            target_w,
+            target_h,
+            x0,
+            y0,
+            paper_width,
+            height,
+        );
         for y in 0..target_h as i32 {
             let py = y0 + y;
             if py < 0 || py as u32 >= height {
@@ -374,8 +409,58 @@ impl Renderer {
                 set_ink_bit(ink, stride, head, offset + px as u32, py as u32, on);
             }
         }
-        Ok(())
+        Ok(ink_outside)
     }
+}
+
+/// True when any 1-bit ink pixel of the object falls outside the paper area.
+#[allow(clippy::too_many_arguments)]
+fn packed_ink_outside(
+    bits: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    paper_width: u32,
+    paper_height: u32,
+) -> bool {
+    for y in 0..height {
+        for x in 0..width {
+            if !bit_at(bits, stride, x as usize, y as usize) {
+                continue;
+            }
+            let gx = x0 + x as i32;
+            let gy = y0 + y as i32;
+            if gx < 0 || gy < 0 || gx >= paper_width as i32 || gy >= paper_height as i32 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Same check for a grayscale (text/shape) local raster.
+fn clamp_ink_outside(
+    img: &GrayImage,
+    x0: i32,
+    y0: i32,
+    paper_width: u32,
+    paper_height: u32,
+) -> bool {
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.data[(y * img.width + x) as usize] >= 128 {
+                continue;
+            }
+            let gx = x0 + x as i32;
+            let gy = y0 + y as i32;
+            if gx < 0 || gy < 0 || gx >= paper_width as i32 || gy >= paper_height as i32 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn crop_image(source: &GrayImage, crop: Option<&cprint_doc::Crop>) -> GrayImage {
@@ -486,6 +571,7 @@ mod tests {
             height_dots: 16,
             dpi: 203.0,
             min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
         }
     }
 
@@ -714,6 +800,7 @@ mod cache_tests {
             height_dots: 4,
             dpi: 203.0,
             min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
         };
         let mut a = Document::new();
         let asset_a = a.add_asset("dark", "a.png", 2, 2, png(0));
@@ -810,9 +897,76 @@ mod catprinter_render_golden {
             height_dots: h,
             dpi: 203.0,
             min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
         };
         let out = Renderer::new().render(&doc, &params).unwrap();
         let expected = unhex("010000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000002810000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000025");
         assert_eq!(out.packed.data, expected);
+    }
+}
+
+#[cfg(test)]
+mod clipping_tests {
+    use super::*;
+    use cprint_doc::{Document, EffectStack, ObjectKind, QuantSettings, SceneObject, Transform};
+
+    fn doc_with_offset_image() -> Document {
+        // 20×10 image: white margins, a black 2×2 square in the middle.
+        let mut img = GrayImage::new_white(20, 10);
+        for y in 0..2 {
+            for x in 10..12 {
+                img.set(x, y, 0);
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(img.to_luma())
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut doc = Document::new();
+        let asset = doc.add_asset("margins", "m.png", 20, 10, png);
+        doc.add_object(SceneObject::new(
+            1,
+            "margins",
+            Transform::new(-10.0, 0.0, 20.0, 10.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: EffectStack::default(),
+                quant: QuantSettings::Threshold { threshold: 128 },
+                nearest: true,
+            },
+        ));
+        doc
+    }
+
+    #[test]
+    fn ink_clipping_ignores_white_outside_area() {
+        let doc = doc_with_offset_image();
+        let mut params = RenderParams {
+            head_width_dots: 32,
+            paper_offset_dots: 0,
+            paper_width_dots: 16,
+            height_dots: 16,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
+        };
+        let out = Renderer::new().render(&doc, &params).unwrap();
+        assert!(
+            !out.warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::ObjectClipped { .. })),
+            "white pixels outside the paper must not count as clipping"
+        );
+        assert!(!out.packed.is_empty());
+
+        params.clip_check_by_ink = false;
+        let out = Renderer::new().render(&doc, &params).unwrap();
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::ObjectClipped { .. })),
+            "bbox mode must still report the object bounds"
+        );
     }
 }

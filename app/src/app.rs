@@ -22,6 +22,35 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick(ctx);
     }
+
+    /// egui computes Tab focus navigation *before* `update`, so a shortcut
+    /// consumed there still moves focus. Intercept plain Tab here instead.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if ctx.wants_keyboard_input() {
+            return; // keep Tab navigation inside text fields
+        }
+        let before = raw_input.events.len();
+        let mut toggled = false;
+        raw_input.events.retain(|event| {
+            if let egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                if !modifiers.shift && !modifiers.ctrl && !modifiers.alt {
+                    toggled = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if toggled {
+            self.pending_tab_toggle = true;
+        }
+        let _ = before;
+    }
 }
 
 impl App {
@@ -125,7 +154,12 @@ impl App {
             self.delete_selected();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.clear_selection();
+            if self.dialog != Dialog::None {
+                self.pending_action = None;
+                self.dialog = Dialog::None;
+            } else {
+                self.clear_selection();
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
             if let Some(id) = self.primary_selection() {
@@ -138,9 +172,14 @@ impl App {
                 self.show_left = true;
             }
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
-            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::P))
-        {
+        if self.pending_tab_toggle {
+            self.pending_tab_toggle = false;
+            self.mode = match self.mode {
+                ViewMode::Original => ViewMode::Print,
+                ViewMode::Print => ViewMode::Original,
+            };
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::P)) {
             self.mode = match self.mode {
                 ViewMode::Original => ViewMode::Print,
                 ViewMode::Print => ViewMode::Original,
@@ -899,12 +938,21 @@ impl App {
             self.save_state_file();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // Apply persisted window size once.
+        // Apply persisted window size once, clamped to the current screen so a
+        // stale size from another monitor cannot push panels off-screen.
         if !self.window_size_applied {
-            if let Some(size) = self.persisted.window_size {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                    size[0], size[1],
-                )));
+            let screen = ctx.input(|i| i.screen_rect().size());
+            let desired = self
+                .persisted
+                .window_size
+                .map(|s| egui::vec2(s[0], s[1]))
+                .unwrap_or(screen);
+            let clamped = egui::vec2(
+                desired.x.min(screen.x * 0.95).max(980.0),
+                desired.y.min(screen.y * 0.95).max(620.0),
+            );
+            if (clamped.x - screen.x).abs() > 1.0 || (clamped.y - screen.y).abs() > 1.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(clamped));
             }
             self.window_size_applied = true;
         }
@@ -923,8 +971,10 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
-        // Record window size for the next run.
-        let size = ctx.input(|i| i.screen_rect().size());
+        // Record the actual window size for the next run.
+        let size = ctx
+            .input(|i| i.viewport().inner_rect.map(|r| r.size()))
+            .unwrap_or_else(|| ctx.input(|i| i.screen_rect().size()));
         if size.x > 100.0 && size.y > 100.0 {
             self.persisted.window_size = Some([size.x, size.y]);
         }
@@ -1064,6 +1114,58 @@ mod tests {
         assert_eq!(app.paper.id, "paper-30");
         app.undo();
         assert_eq!(app.paper.id, old_paper);
+    }
+
+    #[test]
+    fn tab_toggles_without_focus_navigation() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        for expected in [ViewMode::Print, ViewMode::Original] {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            ));
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            <App as eframe::App>::raw_input_hook(&mut app, &ctx, &mut input);
+            let _ = ctx.run(input, |ctx| app.tick(ctx));
+            assert_eq!(app.mode, expected);
+            assert!(!app.pending_tab_toggle);
+        }
+    }
+
+    #[test]
+    fn print_is_offered_while_disconnected_if_mac_is_known() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_shape();
+        app.add_text();
+        for _ in 0..20 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(50));
+            if app.rendered_packed.is_some() && !app.render_dirty && !app.render_busy {
+                break;
+            }
+        }
+        app.printer_state = cprint_printer::PrinterState::Disconnected;
+        app.last_mac = None;
+        app.discovered.clear();
+        assert!(
+            app.preferred_mac().is_some(),
+            "profile MAC rule is a fallback: profile={} rules={:?}",
+            app.profile.id,
+            app.profile.match_rules
+        );
+        assert!(app.can_request_print());
+        assert!(!app.can_print_now());
     }
 
     #[test]

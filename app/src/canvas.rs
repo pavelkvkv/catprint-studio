@@ -109,11 +109,21 @@ fn hit_handle(app: &App, screen: Pos2, origin: Pos2, zoom: f32) -> Option<Handle
             continue;
         }
         let d = pos.distance(screen);
-        if d <= 8.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+        if d <= 14.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
             best = Some((handle, d));
         }
     }
     best.map(|(h, _)| h)
+}
+
+fn objects_at(app: &App, canvas: Pos2) -> Vec<ObjectId> {
+    app.doc
+        .objects
+        .iter()
+        .rev()
+        .filter(|o| o.visible && o.transform.contains_point(canvas.x, canvas.y))
+        .map(|o| o.id)
+        .collect()
 }
 
 fn hit_object(app: &App, canvas: Pos2) -> Option<ObjectId> {
@@ -230,95 +240,97 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // ---------------- drag start ----------------
     if resp.drag_started() {
         app.selection.retain(|id| app.doc.object(*id).is_some());
+        // egui reports `drag_started` only after the pointer has already moved.
+        // Hit-test the *press* position, otherwise a fast drag off a handle is
+        // interpreted as a drag of the object underneath (wrong layer/action).
+        let press = ui
+            .input(|i| i.pointer.press_origin())
+            .or(pointer)
+            .unwrap_or(view.center());
         if middle || space {
             app.canvas_drag = Some(CanvasDrag::Pan {
-                start: pointer.unwrap_or(view.center()),
+                start: press,
                 start_pan: app.pan,
             });
-        } else if let Some(handle) = pointer
-            .filter(|p| view.contains(*p))
-            .and_then(|p| hit_handle(app, p, origin, app.zoom))
-        {
-            if let Some(id) = app.primary_selection() {
-                if let Some(obj) = app.doc.object(id) {
-                    let original = obj.transform;
-                    if handle == Handle::Rotate {
-                        let (cx, cy) = original.center();
-                        let center = to_screen(Pos2::new(cx, cy));
-                        let p = pointer.unwrap_or(center);
-                        app.canvas_drag = Some(CanvasDrag::Rotate {
-                            id,
-                            original,
-                            start_angle: (p.y - center.y).atan2(p.x - center.x),
-                            changed: false,
-                        });
-                    } else {
-                        let is_text = matches!(&obj.kind, ObjectKind::Text(_));
-                        let original_text_height = match &obj.kind {
-                            ObjectKind::Text(t) => Some(t.height_dots),
-                            _ => None,
-                        };
-                        app.canvas_drag = Some(CanvasDrag::Resize {
-                            id,
-                            handle,
-                            original,
-                            start: to_canvas(pointer.unwrap_or(view.center())),
-                            is_text,
-                            original_text_height,
-                        });
+        } else if full.contains(press) {
+            if let Some(handle) = hit_handle(app, press, origin, app.zoom) {
+                if let Some(id) = app.primary_selection() {
+                    if let Some(obj) = app.doc.object(id) {
+                        let original = obj.transform;
+                        if handle == Handle::Rotate {
+                            let (cx, cy) = original.center();
+                            let center = to_screen(Pos2::new(cx, cy));
+                            app.canvas_drag = Some(CanvasDrag::Rotate {
+                                id,
+                                original,
+                                start_angle: (press.y - center.y).atan2(press.x - center.x),
+                                changed: false,
+                            });
+                        } else {
+                            let is_text = matches!(&obj.kind, ObjectKind::Text(_));
+                            let original_text_height = match &obj.kind {
+                                ObjectKind::Text(t) => Some(t.height_dots),
+                                _ => None,
+                            };
+                            app.canvas_drag = Some(CanvasDrag::Resize {
+                                id,
+                                handle,
+                                original,
+                                start: to_canvas(press),
+                                is_text,
+                                original_text_height,
+                            });
+                        }
                     }
                 }
-            }
-        } else if let Some(p) = pointer {
-            // Bottom edge of the canvas = height handle.
-            if (p.y - paper_rect.bottom()).abs() <= 10.0
-                && p.x >= paper_rect.left() - 10.0
-                && p.x <= paper_rect.right() + 10.0
-            {
-                app.canvas_drag = Some(CanvasDrag::CanvasHeight {
-                    start_y: p.y,
-                    start_h: app.doc.canvas_height_dots,
-                    changed: false,
-                    top: paper_rect.top(),
-                });
             } else {
+                // Not a handle: object hit-test also uses the press position.
+                let p = press;
                 let canvas_p = to_canvas(p);
-                match hit_object(app, canvas_p) {
-                    Some(id) => {
-                        let already = app.is_selected(id);
-                        if shift {
-                            app.toggle_selection(id);
-                        } else if !already {
-                            app.select_only(id);
-                        }
-                        let originals: Vec<(ObjectId, Transform)> = app
-                            .doc
-                            .objects
-                            .iter()
-                            .filter(|o| app.selection.contains(&o.id) && !o.locked && o.visible)
-                            .map(|o| (o.id, o.transform))
-                            .collect();
-                        let primary_bbox = app
-                            .primary_selection()
-                            .and_then(|pid| app.doc.object(pid))
-                            .map(|o| o.transform.rotated_bounds())
-                            .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                        app.canvas_drag = Some(CanvasDrag::Move {
-                            start: canvas_p,
-                            originals,
-                            primary_bbox,
-                            moved: false,
-                        });
+                if let Some(id) = hit_object(app, canvas_p) {
+                    let already = app.is_selected(id);
+                    if shift {
+                        app.toggle_selection(id);
+                    } else if !already {
+                        app.select_only(id);
                     }
-                    None => {
-                        if !shift {
-                            app.clear_selection();
-                        }
-                        app.canvas_drag = Some(CanvasDrag::Marquee {
-                            start: canvas_p,
-                            current: canvas_p,
-                        });
+                    let originals: Vec<(ObjectId, Transform)> = app
+                        .doc
+                        .objects
+                        .iter()
+                        .filter(|o| app.selection.contains(&o.id) && !o.locked && o.visible)
+                        .map(|o| (o.id, o.transform))
+                        .collect();
+                    let primary_bbox = app
+                        .primary_selection()
+                        .and_then(|pid| app.doc.object(pid))
+                        .map(|o| o.transform.rotated_bounds())
+                        .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                    app.canvas_drag = Some(CanvasDrag::Move {
+                        start: canvas_p,
+                        originals,
+                        primary_bbox,
+                        moved: false,
+                    });
+                } else if (p.y - paper_rect.bottom()).abs() <= 10.0
+                    && p.x >= paper_rect.left() - 10.0
+                    && p.x <= paper_rect.right() + 10.0
+                {
+                    // Empty bottom margin: canvas-height handle.
+                    app.canvas_drag = Some(CanvasDrag::CanvasHeight {
+                        start_y: p.y,
+                        start_h: app.doc.canvas_height_dots,
+                        changed: false,
+                        top: paper_rect.top(),
+                    });
+                } else {
+                    if !shift {
+                        app.clear_selection();
                     }
+                    app.canvas_drag = Some(CanvasDrag::Marquee {
+                        start: canvas_p,
+                        current: canvas_p,
+                    });
                 }
             }
         }
@@ -405,6 +417,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         cur - *start,
                         *is_text,
                         min_text_height(app),
+                        shift,
                     );
                     if let Some(obj) = app.doc.object_mut(*id) {
                         let t = res.transform;
@@ -554,17 +567,30 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if resp.clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
             let canvas_p = to_canvas(p);
-            match hit_object(app, canvas_p) {
-                Some(id) => {
-                    if shift {
-                        app.toggle_selection(id);
-                    } else {
-                        app.select_only(id);
+            let alt = ui.input(|i| i.modifiers.alt);
+            let hits = objects_at(app, canvas_p);
+            if alt && hits.len() > 1 {
+                // Cycle through overlapping objects (helps picking the right layer).
+                let current = app.primary_selection();
+                let next = hits
+                    .iter()
+                    .position(|id| Some(*id) == current)
+                    .map(|i| hits[(i + 1) % hits.len()])
+                    .unwrap_or(hits[0]);
+                app.select_only(next);
+            } else {
+                match hits.first().copied() {
+                    Some(id) => {
+                        if shift {
+                            app.toggle_selection(id);
+                        } else {
+                            app.select_only(id);
+                        }
                     }
-                }
-                None => {
-                    if !shift {
-                        app.clear_selection();
+                    None => {
+                        if !shift {
+                            app.clear_selection();
+                        }
                     }
                 }
             }
@@ -578,6 +604,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.show_right = true;
                 }
             }
+        }
+    }
+
+    // Cursor feedback for the current hover target.
+    if let Some(p) = resp.hover_pos() {
+        if space || middle {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        } else if let Some(handle) = hit_handle(app, p, origin, app.zoom) {
+            ui.ctx().set_cursor_icon(match handle {
+                Handle::N | Handle::S => egui::CursorIcon::ResizeVertical,
+                Handle::E | Handle::W => egui::CursorIcon::ResizeHorizontal,
+                Handle::NW | Handle::SE => egui::CursorIcon::ResizeNwSe,
+                Handle::NE | Handle::SW => egui::CursorIcon::ResizeNeSw,
+                Handle::Rotate => egui::CursorIcon::Grab,
+            });
+        } else if hit_object(app, to_canvas(p)).is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
     }
 
@@ -650,16 +693,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // Yellow outline for objects clipped by the paper area.
+    let clipped_ids = app.clipped_object_ids();
     for obj in &app.doc.objects {
         if !obj.visible {
             continue;
         }
-        let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
-        let clipped = x0 < 0.0
-            || y0 < 0.0
-            || x1 > app.paper_width_dots() as f32
-            || y1 > app.doc.canvas_height_dots as f32;
-        if clipped {
+        if clipped_ids.contains(&obj.id) {
             let pts: Vec<Pos2> = rotated_rect(&obj.transform)
                 .iter()
                 .map(|p| to_screen(*p))
@@ -929,6 +968,7 @@ fn resize_transform(
     delta_local: Vec2,
     is_text: bool,
     min_h: f32,
+    keep_aspect: bool,
 ) -> ResizeResult {
     // Convert the pointer delta into the object's local axes.
     let rad = original.rotation_deg.to_radians();
@@ -968,6 +1008,24 @@ fn resize_transform(
 
     let mut w = (right - left).max(1.0);
     let mut h = (bottom - top).max(1.0);
+
+    // Shift on a corner keeps the original aspect ratio (images/shapes).
+    if keep_aspect
+        && !is_text
+        && matches!(handle, Handle::NW | Handle::NE | Handle::SE | Handle::SW)
+        && original.w > 0.0
+        && original.h > 0.0
+    {
+        let sx = w / original.w;
+        let sy = h / original.h;
+        let scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() {
+            sx
+        } else {
+            sy
+        };
+        w = (original.w * scale).max(1.0);
+        h = (original.h * scale).max(1.0);
+    }
 
     let mut clamped_min = false;
     if is_text && touched_h && h < min_h {
@@ -1040,8 +1098,9 @@ pub fn resize_preview(
     delta_local: Vec2,
     is_text: bool,
     min_h: f32,
+    keep_aspect: bool,
 ) -> Transform {
-    resize_transform(original, handle, delta_local, is_text, min_h).transform
+    resize_transform(original, handle, delta_local, is_text, min_h, keep_aspect).transform
 }
 
 #[cfg(test)]
@@ -1055,7 +1114,14 @@ mod tests {
     #[test]
     fn resize_nw_keeps_opposite_corner() {
         let orig = t(100.0, 100.0, 100.0, 100.0);
-        let res = resize_transform(&orig, Handle::NW, Vec2::new(-20.0, -20.0), false, 12.0);
+        let res = resize_transform(
+            &orig,
+            Handle::NW,
+            Vec2::new(-20.0, -20.0),
+            false,
+            12.0,
+            false,
+        );
         assert!((res.transform.x - 80.0).abs() < 0.01);
         assert!((res.transform.y - 80.0).abs() < 0.01);
         assert!((res.transform.w - 120.0).abs() < 0.01);
@@ -1068,7 +1134,7 @@ mod tests {
     #[test]
     fn text_resize_clamps_min_height() {
         let orig = t(0.0, 0.0, 100.0, 20.0);
-        let res = resize_transform(&orig, Handle::S, Vec2::new(0.0, -15.0), true, 12.0);
+        let res = resize_transform(&orig, Handle::S, Vec2::new(0.0, -15.0), true, 12.0, false);
         assert!(res.clamped_min);
         assert!((res.transform.h - 12.0).abs() < 0.01);
         assert!((res.transform.w - 100.0).abs() < 0.01);
@@ -1078,7 +1144,7 @@ mod tests {
     #[test]
     fn text_width_handle_does_not_stretch_glyphs() {
         let orig = t(0.0, 0.0, 100.0, 20.0);
-        let res = resize_transform(&orig, Handle::E, Vec2::new(30.0, 0.0), true, 12.0);
+        let res = resize_transform(&orig, Handle::E, Vec2::new(30.0, 0.0), true, 12.0, false);
         assert!((res.transform.w - 130.0).abs() < 0.01);
         assert!((res.transform.h - 20.0).abs() < 0.01);
     }

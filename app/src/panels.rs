@@ -9,7 +9,7 @@ use cprint_printer::PrinterState;
 use cprint_render::RenderWarning;
 use egui::{Color32, RichText, Ui};
 
-use crate::state::{App, Dialog, Units, ViewMode};
+use crate::state::{App, Dialog, LeftTab, RightTab, Units, ViewMode};
 use crate::util;
 
 // ======================================================================
@@ -63,14 +63,6 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                         PrinterState::Connecting => {}
                     }
                 }
-                if ui
-                    .small_button("Обновить")
-                    .on_hover_text("Обновить статус")
-                    .clicked()
-                {
-                    app.query_status();
-                }
-
                 ui.separator();
                 // Profile picker.
                 let profiles = app.config.all_profiles();
@@ -85,46 +77,6 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                             }
                         }
                     });
-
-                ui.separator();
-                // Battery.
-                if let Some(soc) = app.battery_soc() {
-                    let level = app.battery_level();
-                    let color = match level {
-                        BatteryLevel::Ok => Color32::from_rgb(110, 210, 120),
-                        BatteryLevel::Warn => Color32::from_rgb(255, 196, 70),
-                        BatteryLevel::Critical => Color32::from_rgb(235, 100, 100),
-                    };
-                    let raw = app.status.as_ref().and_then(|s| s.volt_mv).unwrap_or(0);
-                    let cell = app.cell_voltage_v().unwrap_or(0.0);
-                    let response = ui.colored_label(color, format!("Батарея ~{soc:.0}% (оценка)"));
-                    let icon = match level {
-                        BatteryLevel::Ok => "",
-                        BatteryLevel::Warn => " — низкий заряд",
-                        BatteryLevel::Critical => " — критический заряд!",
-                    };
-                    response.on_hover_text(format!(
-                        "VOLT raw: {raw} мВ\nЯчейка: {cell:.2} В (cells={}, ×{:.2})\n{}{icon}\nОценка по напряжению под нагрузкой, не точный остаток.",
-                        app.profile.battery.cells, app.profile.battery.volt_scale,
-                        if app.print_progress.is_some() { "Значение до печати. " } else { "" },
-                    ));
-                } else {
-                    ui.label(RichText::new("Батарея —").weak());
-                }
-                if let Some(err) = &app.device_error {
-                    ui.colored_label(
-                        Color32::from_rgb(235, 100, 100),
-                        format!("! {} — печать заблокирована", err),
-                    );
-                }
-                if let Some(t) = app.temperature {
-                    let color = if t > 60.0 {
-                        Color32::from_rgb(235, 100, 100)
-                    } else {
-                        Color32::from_gray(170)
-                    };
-                    ui.colored_label(color, format!("{t:.0}°C"));
-                }
 
                 ui.separator();
                 let papers = app.papers_for_active();
@@ -147,12 +99,107 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Right edge: battery indicator, temperature, paper sensor.
+                    let tooltip = app
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.volt_mv)
+                        .map(|raw| {
+                            let cell = app.cell_voltage_v().unwrap_or(0.0);
+                            format!(
+                                "VOLT raw: {raw} мВ\nЯчейка: {cell:.2} В (cells={}, ×{:.2})\nОценка по напряжению под нагрузкой, не точный остаток.",
+                                app.profile.battery.cells, app.profile.battery.volt_scale
+                            )
+                        })
+                        .unwrap_or_else(|| "Нет данных: принтер не подключён".into());
+                    battery_icon(ui, app.battery_soc(), app.battery_level(), tooltip);
+                    if let Some(t) = app.temperature {
+                        let color = if t > 60.0 {
+                            Color32::from_rgb(235, 100, 100)
+                        } else {
+                            Color32::from_gray(180)
+                        };
+                        ui.colored_label(color, format!("{t:.0}°C")).on_hover_text(
+                            if t > 60.0 {
+                                "Головка горячая — печать заблокирована"
+                            } else {
+                                "Температура головки"
+                            },
+                        );
+                    }
+                    let (paper_text, paper_color) = match app.paper_ok {
+                        Some(true) => ("Бумага: OK", Color32::from_rgb(110, 210, 120)),
+                        Some(false) => ("Бумага: НЕТ", Color32::from_rgb(235, 100, 100)),
+                        None => ("Бумага: ?", Color32::from_gray(140)),
+                    };
+                    ui.colored_label(paper_color, paper_text)
+                        .on_hover_text("Датчик бумаги (по ответу принтера об ошибке)");
+                    if let Some(err) = &app.device_error {
+                        ui.colored_label(
+                            Color32::from_rgb(235, 100, 100),
+                            "! Ошибка",
+                        )
+                        .on_hover_text(format!("{err}\nПечать заблокирована"));
+                    }
+                    ui.separator();
                     if ui.button("Настройки").on_hover_text("Настройки").clicked() {
                         app.dialog = Dialog::Settings;
                     }
                 });
             });
         });
+}
+
+fn battery_icon(ui: &mut egui::Ui, soc: Option<f32>, level: BatteryLevel, tooltip: String) {
+    use egui::{pos2, vec2, Align2, FontId, Sense, Stroke};
+    let (rect, response) = ui.allocate_exact_size(vec2(64.0, 20.0), Sense::hover());
+    let painter = ui.painter();
+    let body = egui::Rect::from_min_max(
+        pos2(rect.left(), rect.top() + 3.0),
+        pos2(rect.right() - 7.0, rect.bottom() - 3.0),
+    );
+    let terminal = egui::Rect::from_min_max(
+        pos2(body.right() + 1.0, rect.center().y - 4.0),
+        pos2(rect.right(), rect.center().y + 4.0),
+    );
+    let outline = Color32::from_gray(150);
+    painter.rect_stroke(
+        body,
+        2.0,
+        Stroke::new(1.2_f32, outline),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(terminal, 1.0, outline);
+    let color = match level {
+        BatteryLevel::Ok => Color32::from_rgb(110, 210, 120),
+        BatteryLevel::Warn => Color32::from_rgb(255, 196, 70),
+        BatteryLevel::Critical => Color32::from_rgb(235, 100, 100),
+    };
+    if let Some(soc) = soc {
+        let inner = body.shrink(2.0);
+        let fill_w = inner.width() * (soc.clamp(0.0, 100.0) / 100.0);
+        painter.rect_filled(
+            egui::Rect::from_min_size(inner.min, vec2(fill_w, inner.height())),
+            1.0,
+            color,
+        );
+        painter.text(
+            body.center(),
+            Align2::CENTER_CENTER,
+            format!("{soc:.0}%"),
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            body.center(),
+            Align2::CENTER_CENTER,
+            "—",
+            FontId::proportional(10.0),
+            Color32::from_gray(160),
+        );
+    }
+    response.on_hover_text(tooltip);
 }
 
 // ======================================================================
@@ -348,7 +395,7 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
-                            app.can_print_now(),
+                            app.rendered_packed.is_some(),
                             egui::Button::new(RichText::new("Печать").strong()),
                         )
                         .clicked()
@@ -433,17 +480,26 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.heading("Объекты");
+                ui.selectable_value(&mut app.left_tab, LeftTab::Objects, "Объекты");
+                ui.selectable_value(&mut app.left_tab, LeftTab::Tools, "Инструм.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("×")
-                        .on_hover_text("Скрыть панель")
+                        .on_hover_text("Скрыть панель (Вид → Панель объектов, Ctrl+L)")
                         .clicked()
                     {
                         app.show_left = false;
+                        app.toast(
+                            "Панель объектов скрыта. Открыть: Вид → Панель объектов (Ctrl+L)",
+                            false,
+                        );
                     }
                 });
             });
+            if app.left_tab == LeftTab::Tools {
+                tools_tab(app, ui);
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("+ Картинка").clicked() {
                     app.add_image_dialog(false);
@@ -534,24 +590,26 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                                             }
                                             resp.request_focus();
                                         } else {
-                                            let label = ui
-                                                .dnd_drag_source(
-                                                    egui::Id::new(("obj_drag", *id)),
-                                                    *id,
-                                                    |ui| {
-                                                        ui.selectable_label(
-                                                            selected,
-                                                            RichText::new(name).color(
-                                                                if *visible {
-                                                                    ui.visuals().text_color()
-                                                                } else {
-                                                                    Color32::from_gray(110)
-                                                                },
-                                                            ),
-                                                        )
-                                                    },
-                                                )
-                                                .inner;
+                                            // The drag handle is a separate small
+                                            // widget: putting dnd on the whole row
+                                            // swallowed clicks on the name.
+                                            let grip = ui.dnd_drag_source(
+                                                egui::Id::new(("obj_drag", *id)),
+                                                *id,
+                                                |ui| {
+                                                    ui.label(RichText::new("::").weak());
+                                                },
+                                            );
+                                            grip.response
+                                                .on_hover_text("Перетащите: порядок слоёв");
+                                            let label = ui.selectable_label(
+                                                selected,
+                                                RichText::new(name).color(if *visible {
+                                                    ui.visuals().text_color()
+                                                } else {
+                                                    Color32::from_gray(110)
+                                                }),
+                                            );
                                             if label.clicked() {
                                                 select_action = Some(*id);
                                             }
@@ -662,22 +720,37 @@ pub fn right_panel(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.heading("Свойства");
+                ui.selectable_value(&mut app.right_tab, RightTab::Object, "Свойства");
+                ui.selectable_value(&mut app.right_tab, RightTab::Paper, "Бумага");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("×")
-                        .on_hover_text("Скрыть панель")
+                        .on_hover_text("Скрыть панель (Вид → Панель свойств)")
                         .clicked()
                     {
                         app.show_right = false;
+                        app.toast(
+                            "Панель свойств скрыта. Открыть: Вид → Панель свойств",
+                            false,
+                        );
                     }
                 });
             });
+            ui.separator();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let Some(id) = app.primary_selection() else {
+                    if app.right_tab == RightTab::Paper {
                         paper_properties(app, ui);
+                        return;
+                    }
+                    let Some(id) = app.primary_selection() else {
+                        ui.label(RichText::new("Ничего не выбрано").weak());
+                        ui.add_space(6.0);
+                        ui.label(
+                            "Кликните объект на холсте или в списке слева. Параметры холста — \
+                             на вкладке «Бумага».",
+                        );
                         return;
                     };
                     let Some(obj) = app.doc.object(id).cloned() else {
@@ -686,6 +759,34 @@ pub fn right_panel(app: &mut App, ctx: &egui::Context) {
                     object_properties(app, ui, obj);
                 });
         });
+}
+
+fn tools_tab(app: &mut App, ui: &mut Ui) {
+    ui.label(RichText::new("Инструменты и привязки").strong());
+    ui.checkbox(
+        &mut app.snap_enabled,
+        "Привязки к объектам и краям (Alt — отключить)",
+    );
+    ui.checkbox(&mut app.snap_to_dots, "Привязка позиции к сетке точек");
+    ui.checkbox(&mut app.show_grid, "Показывать сетку точек");
+    ui.horizontal(|ui| {
+        ui.label("Единицы:");
+        ui.selectable_value(&mut app.units, Units::Mm, "мм");
+        ui.selectable_value(&mut app.units, Units::Dots, "точки");
+    });
+    ui.separator();
+    ui.label(RichText::new("Мышь").strong());
+    ui.label("• ручки — изменение размера; Shift — сохранить пропорции");
+    ui.label("• верхняя ручка — поворот; Shift — шаг 15°");
+    ui.label("• Ctrl при перемещении — только по одной оси");
+    ui.label("• Alt — временно отключить привязки");
+    ui.label("• СКМ / Space+ЛКМ — панорама, Ctrl+колесо — зум");
+    ui.separator();
+    ui.label(
+        RichText::new("Карандаш и ластик в пределах объекта — в беклоге (docs/BACKLOG.md, п. 12).")
+            .small()
+            .weak(),
+    );
 }
 
 fn paper_properties(app: &mut App, ui: &mut Ui) {
@@ -1035,7 +1136,7 @@ fn image_properties(
         *edited = true;
         *edit_key = Some(CoalesceKey::new(Some(id), "effects"));
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.small_button("Фото").clicked() {
             *effects = EffectStack::default();
             *nearest = false;
@@ -1501,13 +1602,7 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                     ui.label(format!("лента ≈ {:.1} см", mm / 10.0));
                 }
                 ui.separator();
-                let outside = app
-                    .doc
-                    .objects_outside(
-                        app.paper_width_dots() as f32,
-                        app.doc.canvas_height_dots as f32,
-                    )
-                    .len();
+                let outside = app.clipped_object_ids().len();
                 if outside > 0 {
                     ui.colored_label(
                         Color32::from_rgb(255, 196, 70),
