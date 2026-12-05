@@ -726,7 +726,11 @@ impl App {
             .unwrap_or_else(|| file_name.clone());
 
         let (tw, th, kind) = if pix_to_pix {
-            let kind = ObjectKind::PixToPix { asset_id, scale: 1 };
+            let kind = ObjectKind::PixToPix {
+                asset_id,
+                scale: 1,
+                paint: Vec::new(),
+            };
             (w as f32, h as f32, kind)
         } else {
             let scale = (paper_w * 0.9 / w as f32).min(1.0);
@@ -738,6 +742,7 @@ impl App {
                 effects: Default::default(),
                 quant: quant_from_preset(&self.config.config.editor.default_dither),
                 nearest: self.config.config.editor.default_dither == "pixel",
+                paint: Vec::new(),
             };
             (tw, th, kind)
         };
@@ -791,7 +796,9 @@ impl App {
                     old_asset = Some(*asset_id);
                     *asset_id = new_asset;
                 }
-                ObjectKind::PixToPix { asset_id, scale } => {
+                ObjectKind::PixToPix {
+                    asset_id, scale, ..
+                } => {
                     old_asset = Some(*asset_id);
                     *asset_id = new_asset;
                     obj.transform.w = (w * *scale) as f32;

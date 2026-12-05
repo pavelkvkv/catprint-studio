@@ -9,7 +9,7 @@ use cprint_printer::PrinterState;
 use cprint_render::RenderWarning;
 use egui::{Color32, RichText, Ui};
 
-use crate::state::{App, Dialog, LeftTab, RightTab, Units, ViewMode};
+use crate::state::{App, Dialog, DrawTool, LeftTab, RightTab, Units, ViewMode};
 use crate::util;
 
 // ======================================================================
@@ -762,7 +762,29 @@ pub fn right_panel(app: &mut App, ctx: &egui::Context) {
 }
 
 fn tools_tab(app: &mut App, ui: &mut Ui) {
-    ui.label(RichText::new("Инструменты и привязки").strong());
+    ui.label(RichText::new("Рисование").strong());
+    ui.label(
+        RichText::new("Работает по выбранному изображению/Pix-to-pix; мазки неразрушающие.")
+            .small()
+            .weak(),
+    );
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut app.tool, DrawTool::Select, "Выбор");
+        ui.selectable_value(&mut app.tool, DrawTool::Pencil, "Карандаш");
+        ui.selectable_value(&mut app.tool, DrawTool::Eraser, "Ластик");
+    });
+    ui.add(
+        egui::Slider::new(&mut app.brush_dots, 1.0..=40.0)
+            .text("кисть, точек")
+            .logarithmic(true),
+    );
+    ui.label(
+        RichText::new("Shift — прямая от начала мазка, Ctrl — шаг 90°.")
+            .small()
+            .weak(),
+    );
+    ui.separator();
+    ui.label(RichText::new("Привязки").strong());
     ui.checkbox(
         &mut app.snap_enabled,
         "Привязки к объектам и краям (Alt — отключить)",
@@ -781,12 +803,6 @@ fn tools_tab(app: &mut App, ui: &mut Ui) {
     ui.label("• Ctrl при перемещении — только по одной оси");
     ui.label("• Alt — временно отключить привязки");
     ui.label("• СКМ / Space+ЛКМ — панорама, Ctrl+колесо — зум");
-    ui.separator();
-    ui.label(
-        RichText::new("Карандаш и ластик в пределах объекта — в беклоге (docs/BACKLOG.md, п. 12).")
-            .small()
-            .weak(),
-    );
 }
 
 fn paper_properties(app: &mut App, ui: &mut Ui) {
@@ -971,6 +987,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
             effects,
             quant,
             nearest,
+            paint,
         } => {
             let asset_id = *asset_id;
             let w = obj.transform.w;
@@ -984,13 +1001,25 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 effects,
                 quant,
                 nearest,
+                paint,
                 &mut edited,
                 &mut edit_key,
             );
         }
-        ObjectKind::PixToPix { asset_id, scale } => {
+        ObjectKind::PixToPix {
+            asset_id,
+            scale,
+            paint,
+        } => {
             let asset_id = *asset_id;
             let mut s = *scale;
+            if !paint.is_empty() {
+                if ui.button("Очистить мазки").clicked() {
+                    paint.clear();
+                    edited = true;
+                    edit_key = Some(CoalesceKey::new(Some(id), "paint-clear"));
+                }
+            }
             ui.label(RichText::new("Pix-to-pix (1 px = 1 точка)").strong());
             ui.horizontal(|ui| {
                 ui.label("Масштаб ×");
@@ -1093,6 +1122,7 @@ fn image_properties(
     effects: &mut EffectStack,
     quant: &mut QuantSettings,
     nearest: &mut bool,
+    paint: &mut Vec<cprint_doc::PaintStroke>,
     edited: &mut bool,
     edit_key: &mut Option<CoalesceKey>,
 ) {
@@ -1125,9 +1155,16 @@ fn image_properties(
             );
         }
     }
-    if ui.button("Заменить файл…").clicked() {
-        app.replace_image_dialog(id);
-    }
+    ui.horizontal(|ui| {
+        if ui.button("Заменить файл…").clicked() {
+            app.replace_image_dialog(id);
+        }
+        if !paint.is_empty() && ui.button("Очистить мазки").clicked() {
+            paint.clear();
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "paint-clear"));
+        }
+    });
 
     ui.add_space(4.0);
     ui.label(RichText::new("Эффекты").strong());

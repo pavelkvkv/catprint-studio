@@ -1,10 +1,12 @@
 //! Interactive canvas: rulers, pan/zoom, selection, move/resize/rotate,
 //! snapping, dot grid and canvas-height handle.
 
-use cprint_doc::{CoalesceKey, ObjectId, ObjectKind, Transform};
+use cprint_doc::{
+    CoalesceKey, ObjectId, ObjectKind, PaintPoint, PaintStroke, SceneObject, Transform,
+};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
-use crate::state::{App, ViewMode};
+use crate::state::{App, DrawTool, ViewMode};
 use crate::util;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +57,12 @@ pub enum CanvasDrag {
     Marquee {
         start: Pos2,
         current: Pos2,
+    },
+    Paint {
+        id: ObjectId,
+        stroke_index: usize,
+        start: (f32, f32),
+        erase: bool,
     },
 }
 
@@ -145,6 +153,57 @@ fn rotated_rect(t: &Transform) -> Vec<Pos2> {
         .iter()
         .map(|(dx, dy)| Pos2::new(cx + dx * c - dy * s, cy + dx * s + dy * c))
         .collect()
+}
+
+/// Maps a canvas position to source-image pixel coordinates plus the local
+/// dots-per-source-pixel scale. Returns `None` outside the object.
+fn canvas_to_source(app: &App, obj: &SceneObject, canvas: Pos2) -> Option<(f32, f32, f32)> {
+    let (asset_id, crop) = match &obj.kind {
+        ObjectKind::Image { asset_id, crop, .. } => (*asset_id, *crop),
+        ObjectKind::PixToPix { asset_id, .. } => (*asset_id, None),
+        _ => return None,
+    };
+    let asset = app.doc.asset(asset_id)?;
+    let t = obj.transform;
+    let (cx, cy) = t.center();
+    let rad = -t.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let dx = canvas.x - cx;
+    let dy = canvas.y - cy;
+    let lx = dx * c - dy * s;
+    let ly = dx * s + dy * c;
+    let mut u = (lx + t.w * 0.5) / t.w.max(0.001);
+    let mut v = (ly + t.h * 0.5) / t.h.max(0.001);
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    if t.flip_h {
+        u = 1.0 - u;
+    }
+    if t.flip_v {
+        v = 1.0 - v;
+    }
+    let (sx0, sy0, sw, sh) = match crop {
+        Some(c) => (c.x, c.y, c.w.max(1.0), c.h.max(1.0)),
+        None => (
+            0.0,
+            0.0,
+            asset.width.max(1) as f32,
+            asset.height.max(1) as f32,
+        ),
+    };
+    let scale = t.w / sw;
+    Some((sx0 + u * sw, sy0 + v * sh, scale.max(0.001)))
+}
+
+fn draw_target(app: &App, press: Pos2) -> Option<(ObjectId, (f32, f32, f32))> {
+    if app.tool == DrawTool::Select {
+        return None;
+    }
+    let id = app.primary_selection()?;
+    let obj = app.doc.object(id)?;
+    let source = canvas_to_source(app, obj, press)?;
+    Some((id, source))
 }
 
 fn snap_targets(app: &App, exclude: &[ObjectId]) -> (Vec<f32>, Vec<f32>) {
@@ -247,7 +306,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .input(|i| i.pointer.press_origin())
             .or(pointer)
             .unwrap_or(view.center());
-        if middle || space {
+        let paint_target = draw_target(app, to_canvas(press));
+        if let Some((id, (sx, sy, scale))) = paint_target {
+            let erase = app.tool == DrawTool::Eraser;
+            let size = (app.brush_dots / scale).max(1.0);
+            let stroke = PaintStroke {
+                points: vec![PaintPoint { x: sx, y: sy }],
+                size,
+                erase,
+            };
+            let stroke_index = if let Some(obj) = app.doc.object_mut(id) {
+                match &mut obj.kind {
+                    ObjectKind::Image { paint, .. } | ObjectKind::PixToPix { paint, .. } => {
+                        paint.push(stroke);
+                        paint.len() - 1
+                    }
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            app.canvas_drag = Some(CanvasDrag::Paint {
+                id,
+                stroke_index,
+                start: (sx, sy),
+                erase,
+            });
+            app.render_dirty = true;
+            app.last_change = std::time::Instant::now();
+        } else if middle || space {
             app.canvas_drag = Some(CanvasDrag::Pan {
                 start: press,
                 start_pan: app.pan,
@@ -508,6 +595,53 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.render_dirty = true;
                     app.last_change = std::time::Instant::now();
                 }
+                CanvasDrag::Paint {
+                    id,
+                    stroke_index,
+                    start,
+                    erase: _,
+                } => {
+                    let Some(obj) = app.doc.object(*id).cloned() else {
+                        return;
+                    };
+                    let Some((sx, sy, _)) = canvas_to_source(app, &obj, to_canvas(p)) else {
+                        return;
+                    };
+                    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                    let (mut nx, mut ny) = (sx, sy);
+                    if ctrl {
+                        if (nx - start.0).abs() >= (ny - start.1).abs() {
+                            ny = start.1;
+                        } else {
+                            nx = start.0;
+                        }
+                    }
+                    if let Some(obj) = app.doc.object_mut(*id) {
+                        if let ObjectKind::Image { paint, .. }
+                        | ObjectKind::PixToPix { paint, .. } = &mut obj.kind
+                        {
+                            if let Some(stroke) = paint.get_mut(*stroke_index) {
+                                if shift {
+                                    stroke.points = vec![
+                                        PaintPoint {
+                                            x: start.0,
+                                            y: start.1,
+                                        },
+                                        PaintPoint { x: nx, y: ny },
+                                    ];
+                                } else if let Some(last) = stroke.points.last() {
+                                    if (last.x - nx).abs() > 0.5 || (last.y - ny).abs() > 0.5 {
+                                        stroke.points.push(PaintPoint { x: nx, y: ny });
+                                    }
+                                } else {
+                                    stroke.points.push(PaintPoint { x: nx, y: ny });
+                                }
+                            }
+                        }
+                    }
+                    app.render_dirty = true;
+                    app.last_change = std::time::Instant::now();
+                }
                 CanvasDrag::Marquee { current, .. } => {
                     *current = to_canvas(p);
                 }
@@ -537,6 +671,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     if changed {
                         app.record_edit(Some(CoalesceKey::document("canvas-height")));
                     }
+                }
+                CanvasDrag::Paint { id, .. } => {
+                    app.record_edit(Some(CoalesceKey::new(Some(id), "paint")));
                 }
                 CanvasDrag::Marquee { start, current }
                     if ((start.x - current.x).abs() > 1.0 || (start.y - current.y).abs() > 1.0) =>
@@ -609,7 +746,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // Cursor feedback for the current hover target.
     if let Some(p) = resp.hover_pos() {
-        if space || middle {
+        if app.tool != DrawTool::Select && draw_target(app, to_canvas(p)).is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if space || middle {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         } else if let Some(handle) = hit_handle(app, p, origin, app.zoom) {
             ui.ctx().set_cursor_icon(match handle {

@@ -45,6 +45,13 @@ pub enum Units {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DrawTool {
+    Select,
+    Pencil,
+    Eraser,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LeftTab {
     Objects,
     Tools,
@@ -182,6 +189,8 @@ pub struct App {
     pub show_right: bool,
     pub left_tab: LeftTab,
     pub right_tab: RightTab,
+    pub tool: DrawTool,
+    pub brush_dots: f32,
     pub show_grid: bool,
     pub snap_enabled: bool,
     pub show_help: bool,
@@ -348,6 +357,8 @@ impl App {
             show_right: true,
             left_tab: LeftTab::Objects,
             right_tab: RightTab::Paper,
+            tool: DrawTool::Select,
+            brush_dots: 8.0,
             show_grid: false,
             snap_enabled,
             show_help: false,
@@ -549,6 +560,7 @@ impl App {
                     cprint_doc::ObjectKind::PixToPix {
                         asset_id,
                         scale: px,
+                        ..
                     } => {
                         // Pixel art stays 1 source pixel = 1 printer dot.
                         if let Some(asset) = self.doc.assets.get(asset_id) {

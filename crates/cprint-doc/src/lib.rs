@@ -18,7 +18,7 @@ pub use error::ProjectError;
 pub use project::{load_project, project_from_bytes, project_to_bytes, save_project_atomic};
 pub use types::{
     Align, AssetId, BayerSize, Crop, EffectStack, FontStyle, ObjectId, ObjectKind, OutputMode,
-    PackedRaster, QuantSettings, SceneObject, ShapeKind, ShapeObject, TextObject, Transform,
-    DEFAULT_MIN_TEXT_HEIGHT_DOTS,
+    PackedRaster, PaintPoint, PaintStroke, QuantSettings, SceneObject, ShapeKind, ShapeObject,
+    TextObject, Transform, DEFAULT_MIN_TEXT_HEIGHT_DOTS,
 };
 pub use undo::{CoalesceKey, EditorHistory, COALESCE_WINDOW, HISTORY_CAPACITY};

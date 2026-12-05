@@ -171,8 +171,10 @@ impl Renderer {
                     effects,
                     quant,
                     nearest,
+                    paint,
                 } => {
-                    let source = self.decode_asset(*asset_id, doc)?;
+                    let mut source = self.decode_asset(*asset_id, doc)?;
+                    apply_paint(&mut source, paint);
                     let cropped = crop_image(&source, crop.as_ref());
                     ink_outside = self.composite_image(
                         object,
@@ -191,8 +193,13 @@ impl Renderer {
                         &mut warnings,
                     )?;
                 }
-                ObjectKind::PixToPix { asset_id, scale } => {
-                    let source = self.decode_asset(*asset_id, doc)?;
+                ObjectKind::PixToPix {
+                    asset_id,
+                    scale,
+                    paint,
+                } => {
+                    let mut source = self.decode_asset(*asset_id, doc)?;
+                    apply_paint(&mut source, paint);
                     let scale = (*scale).clamp(1, 16);
                     if scale > 2 {
                         warnings.push(RenderWarning::StrongUpscale {
@@ -463,6 +470,61 @@ fn clamp_ink_outside(
     false
 }
 
+/// Rasterizes non-destructive pencil/eraser strokes into the source image.
+fn apply_paint(img: &mut GrayImage, strokes: &[cprint_doc::PaintStroke]) {
+    for stroke in strokes {
+        if stroke.points.is_empty() {
+            continue;
+        }
+        let value = if stroke.erase { 255 } else { 0 };
+        let radius = (stroke.size.max(1.0) / 2.0).max(0.5);
+        if stroke.points.len() == 1 {
+            let p = stroke.points[0];
+            stamp_disc(img, p.x, p.y, radius, value);
+            continue;
+        }
+        for pair in stroke.points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                stamp_disc(img, a.x + dx * t, a.y + dy * t, radius, value);
+            }
+        }
+    }
+}
+
+fn stamp_disc(img: &mut GrayImage, cx: f32, cy: f32, radius: f32, value: u8) {
+    let r = radius.max(0.5);
+    let x0 = (cx - r).floor() as i32;
+    let x1 = (cx + r).ceil() as i32;
+    let y0 = (cy - r).floor() as i32;
+    let y1 = (cy + r).ceil() as i32;
+    let r2 = r * r;
+    for y in y0..=y1 {
+        if y < 0 || y as u32 >= img.height {
+            continue;
+        }
+        for x in x0..=x1 {
+            if x < 0 || x as u32 >= img.width {
+                continue;
+            }
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            if dx * dx + dy * dy <= r2 {
+                if let Some(slot) = img
+                    .data
+                    .get_mut(y as usize * img.width as usize + x as usize)
+                {
+                    *slot = value;
+                }
+            }
+        }
+    }
+}
+
 fn crop_image(source: &GrayImage, crop: Option<&cprint_doc::Crop>) -> GrayImage {
     let Some(crop) = crop else {
         return source.clone();
@@ -728,6 +790,7 @@ mod tests {
             ObjectKind::PixToPix {
                 asset_id: asset,
                 scale: 2,
+                paint: Vec::new(),
             },
         ));
         let out = Renderer::new().render(&doc, &params()).unwrap();
@@ -759,6 +822,7 @@ mod tests {
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
                 nearest: false,
+                paint: Vec::new(),
             },
         );
         let id = doc.add_object(object);
@@ -814,6 +878,7 @@ mod cache_tests {
                 effects: Default::default(),
                 quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
                 nearest: false,
+                paint: Vec::new(),
             },
         ));
         let first = renderer.render(&a, &params).unwrap();
@@ -830,6 +895,7 @@ mod cache_tests {
                 effects: Default::default(),
                 quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
                 nearest: false,
+                paint: Vec::new(),
             },
         ));
         // Without clearing, the cached asset id 1 would leak the dark image.
@@ -888,6 +954,7 @@ mod catprinter_render_golden {
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
                 nearest: true,
+                paint: Vec::new(),
             },
         ));
         let params = RenderParams {
@@ -934,6 +1001,7 @@ mod clipping_tests {
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
                 nearest: true,
+                paint: Vec::new(),
             },
         ));
         doc
@@ -968,5 +1036,71 @@ mod clipping_tests {
                 .any(|w| matches!(w, RenderWarning::ObjectClipped { .. })),
             "bbox mode must still report the object bounds"
         );
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use cprint_doc::{
+        Document, EffectStack, ObjectKind, PaintPoint, PaintStroke, QuantSettings, SceneObject,
+        Transform,
+    };
+
+    fn png_white(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(w, h, image::Luma([255])))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn pencil_and_eraser_strokes_change_the_raster() {
+        let mut doc = Document::new();
+        let asset = doc.add_asset("canvas", "c.png", 16, 16, png_white(16, 16));
+        let stroke = PaintStroke {
+            points: vec![
+                PaintPoint { x: 2.0, y: 8.0 },
+                PaintPoint { x: 14.0, y: 8.0 },
+            ],
+            size: 3.0,
+            erase: false,
+        };
+        let id = doc.add_object(SceneObject::new(
+            1,
+            "canvas",
+            Transform::new(0.0, 0.0, 16.0, 16.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: EffectStack::default(),
+                quant: QuantSettings::Threshold { threshold: 128 },
+                nearest: true,
+                paint: vec![stroke],
+            },
+        ));
+        let params = RenderParams {
+            head_width_dots: 16,
+            paper_offset_dots: 0,
+            paper_width_dots: 16,
+            height_dots: 16,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
+        };
+        let out = Renderer::new().render(&doc, &params).unwrap();
+        assert!(!out.packed.is_empty(), "pencil stroke must produce ink");
+
+        if let Some(obj) = doc.object_mut(id) {
+            if let ObjectKind::Image { paint, .. } = &mut obj.kind {
+                paint[0].erase = true;
+            }
+        }
+        let out = Renderer::new().render(&doc, &params).unwrap();
+        assert!(out.packed.is_empty(), "eraser must clear the stroke");
     }
 }

@@ -245,6 +245,23 @@ impl QuantSettings {
     }
 }
 
+/// One point of a paint stroke, in source-image pixel coordinates.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct PaintPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// A non-destructive pencil/eraser stroke drawn over an image asset.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PaintStroke {
+    pub points: Vec<PaintPoint>,
+    /// Brush diameter in source pixels.
+    pub size: f32,
+    /// `true` paints white (eraser), `false` paints black.
+    pub erase: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Crop {
     pub x: f32,
@@ -324,6 +341,8 @@ pub enum ObjectKind {
         /// Resample with nearest-neighbour even for a normal image (pixel art).
         #[serde(default)]
         nearest: bool,
+        #[serde(default)]
+        paint: Vec<PaintStroke>,
     },
     Text(TextObject),
     Shape(ShapeObject),
@@ -332,6 +351,8 @@ pub enum ObjectKind {
         asset_id: AssetId,
         #[serde(default = "default_scale")]
         scale: u32,
+        #[serde(default)]
+        paint: Vec<PaintStroke>,
     },
 }
 

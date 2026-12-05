@@ -175,3 +175,44 @@ mod tests {
         assert!(leftovers.is_empty());
     }
 }
+
+#[cfg(test)]
+mod paint_roundtrip {
+    use super::*;
+    use crate::types::{ObjectKind, PaintPoint, PaintStroke, SceneObject, Transform};
+
+    #[test]
+    fn paint_strokes_survive_project_roundtrip() {
+        let mut doc = Document::new();
+        let asset = doc.add_asset("a", "a.png", 4, 4, vec![1, 2, 3]);
+        let mut obj = SceneObject::new(
+            1,
+            "a",
+            Transform::new(0.0, 0.0, 4.0, 4.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: Default::default(),
+                quant: Default::default(),
+                nearest: false,
+                paint: vec![PaintStroke {
+                    points: vec![PaintPoint { x: 1.0, y: 2.0 }],
+                    size: 2.0,
+                    erase: true,
+                }],
+            },
+        );
+        obj.id = 1;
+        doc.objects.push(obj);
+        let bytes = project_to_bytes(&doc).unwrap();
+        let loaded = project_from_bytes(&bytes).unwrap();
+        match &loaded.objects[0].kind {
+            ObjectKind::Image { paint, .. } => {
+                assert_eq!(paint.len(), 1);
+                assert!(paint[0].erase);
+                assert_eq!(paint[0].points[0], PaintPoint { x: 1.0, y: 2.0 });
+            }
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+}
