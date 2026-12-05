@@ -48,7 +48,7 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                     PrinterState::Printing => ("печать…", Color32::from_rgb(110, 170, 255)),
                     PrinterState::Error => ("ошибка", Color32::from_rgb(235, 100, 100)),
                 };
-                ui.colored_label(state_color, "●");
+                ui.colored_label(state_color, "•");
                 ui.label(state_text);
 
                 let connect_label = match app.printer_state {
@@ -64,7 +64,7 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                     }
                 }
                 if ui
-                    .small_button("⟳")
+                    .small_button("Обновить")
                     .on_hover_text("Обновить статус")
                     .clicked()
                 {
@@ -97,7 +97,7 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                     };
                     let raw = app.status.as_ref().and_then(|s| s.volt_mv).unwrap_or(0);
                     let cell = app.cell_voltage_v().unwrap_or(0.0);
-                    let response = ui.colored_label(color, format!("🔋 ~{soc:.0}% (оценка)"));
+                    let response = ui.colored_label(color, format!("Батарея ~{soc:.0}% (оценка)"));
                     let icon = match level {
                         BatteryLevel::Ok => "",
                         BatteryLevel::Warn => " — низкий заряд",
@@ -109,12 +109,12 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                         if app.print_progress.is_some() { "Значение до печати. " } else { "" },
                     ));
                 } else {
-                    ui.label(RichText::new("🔋 —").weak());
+                    ui.label(RichText::new("Батарея —").weak());
                 }
                 if let Some(err) = &app.device_error {
                     ui.colored_label(
                         Color32::from_rgb(235, 100, 100),
-                        format!("⚠ {} — печать заблокирована", err),
+                        format!("! {} — печать заблокирована", err),
                     );
                 }
                 if let Some(t) = app.temperature {
@@ -147,7 +147,7 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⚙").on_hover_text("Настройки").clicked() {
+                    if ui.button("Настройки").on_hover_text("Настройки").clicked() {
                         app.dialog = Dialog::Settings;
                     }
                 });
@@ -349,20 +349,20 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                     if ui
                         .add_enabled(
                             app.can_print_now(),
-                            egui::Button::new(RichText::new("🖶 Печать").strong()),
+                            egui::Button::new(RichText::new("Печать").strong()),
                         )
                         .clicked()
                     {
                         app.open_print_dialog();
                     }
                     if ui
-                        .add_enabled(app.history.can_redo(), egui::Button::new("↷"))
+                        .add_enabled(app.history.can_redo(), egui::Button::new("Повторить"))
                         .clicked()
                     {
                         app.redo();
                     }
                     if ui
-                        .add_enabled(app.history.can_undo(), egui::Button::new("↶"))
+                        .add_enabled(app.history.can_undo(), egui::Button::new("Отменить"))
                         .clicked()
                     {
                         app.undo();
@@ -436,7 +436,7 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                 ui.heading("Объекты");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("✕")
+                        .small_button("×")
                         .on_hover_text("Скрыть панель")
                         .clicked()
                     {
@@ -501,7 +501,7 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                                 egui::Frame::new().inner_margin(egui::Margin::same(1)),
                                 |ui| {
                                     ui.horizontal(|ui| {
-                                        let eye = if *visible { "👁" } else { "–" };
+                                        let eye = if *visible { "V" } else { "–" };
                                         if ui
                                             .small_button(eye)
                                             .on_hover_text("Показать/скрыть")
@@ -509,7 +509,7 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                                         {
                                             toggle_visible = Some(*id);
                                         }
-                                        let lock = if *locked { "🔒" } else { "🔓" };
+                                        let lock = if *locked { "L" } else { "U" };
                                         if ui
                                             .small_button(lock)
                                             .on_hover_text("Заблокировать")
@@ -665,7 +665,7 @@ pub fn right_panel(app: &mut App, ctx: &egui::Context) {
                 ui.heading("Свойства");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("✕")
+                        .small_button("×")
                         .on_hover_text("Скрыть панель")
                         .clicked()
                     {
@@ -745,7 +745,7 @@ fn paper_properties(app: &mut App, ui: &mut Ui) {
     if outside > 0 {
         ui.colored_label(
             Color32::from_rgb(255, 196, 70),
-            format!("⚠ {outside} объект(ов) выходит за область бумаги"),
+            format!("! {outside} объект(ов) выходит за область бумаги"),
         );
     }
 }
@@ -847,10 +847,16 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
             edited = true;
             edit_key = Some(CoalesceKey::new(Some(id), "rotation"));
         }
-        if ui.checkbox(&mut obj.transform.flip_h, "⇋").changed() {
+        if ui
+            .checkbox(&mut obj.transform.flip_h, "отразить X")
+            .changed()
+        {
             edited = true;
         }
-        if ui.checkbox(&mut obj.transform.flip_v, "⇵").changed() {
+        if ui
+            .checkbox(&mut obj.transform.flip_v, "отразить Y")
+            .changed()
+        {
             edited = true;
         }
     });
@@ -1005,7 +1011,7 @@ fn image_properties(
         };
         ui.label(
             RichText::new(format!(
-                "{} × {} px · источник ≈{:.0} dpi → печать {:.0} dpi (×{:.2})",
+                "{} × {} px · источник ≈{:.0} dpi -> печать {:.0} dpi (×{:.2})",
                 asset.width, asset.height, src_dpi, dpi, factor
             ))
             .small()
@@ -1014,7 +1020,7 @@ fn image_properties(
         if factor > 2.0 {
             ui.colored_label(
                 Color32::from_rgb(255, 196, 70),
-                "⚠ сильный апскейл: возможна потеря деталей",
+                "! сильный апскейл: возможна потеря деталей",
             );
         }
     }
@@ -1505,7 +1511,7 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                 if outside > 0 {
                     ui.colored_label(
                         Color32::from_rgb(255, 196, 70),
-                        format!("⚠ {outside} объект(ов) обрезано бумагой"),
+                        format!("! {outside} объект(ов) обрезано бумагой"),
                     );
                 }
                 if app
@@ -1518,7 +1524,7 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                     })
                     .unwrap_or(false)
                 {
-                    ui.colored_label(Color32::from_rgb(255, 196, 70), "⚠ очень тёмная область");
+                    ui.colored_label(Color32::from_rgb(255, 196, 70), "! очень тёмная область");
                 }
                 ui.separator();
                 ui.selectable_value(&mut app.units, Units::Mm, "мм");

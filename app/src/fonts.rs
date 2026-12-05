@@ -83,6 +83,27 @@ impl FontPreview {
             }],
         ));
         self.loaded.insert(family.to_string());
-        FontFamily::Name(Arc::from(family))
+        // `add_font` takes effect at the start of the next pass. Using the new
+        // named family in this same frame would panic in epaint, so fall back
+        // to the default family for the first layout.
+        FontFamily::Proportional
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_preview_use_falls_back_to_proportional() {
+        let ctx = egui::Context::default();
+        let mut fonts = FontPreview::new();
+        assert!(fonts.has_family("DejaVu Sans"));
+        let first = fonts.ensure(&ctx, "DejaVu Sans");
+        assert!(matches!(first, FontFamily::Proportional));
+        // The font installation is queued for the next pass; subsequent
+        // frames may use the named family.
+        let second = fonts.ensure(&ctx, "DejaVu Sans");
+        assert!(matches!(second, FontFamily::Name(_)));
     }
 }

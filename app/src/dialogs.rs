@@ -31,9 +31,11 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             if let Some(tex) = &app.print_tex {
                 let size = tex.size_vec2();
-                let width = 320.0_f32.min(size.x);
-                let scale = width / size.x.max(1.0);
-                let display = egui::vec2(width, (size.y * scale).max(20.0));
+                // Compact thumbnail: fit the whole page into 320×220.
+                let scale = (320.0 / size.x.max(1.0))
+                    .min(220.0 / size.y.max(1.0))
+                    .min(1.0);
+                let display = egui::vec2((size.x * scale).max(20.0), (size.y * scale).max(20.0));
                 ui.add(egui::Image::new(egui::load::SizedTexture::new(
                     tex.id(),
                     display,
@@ -82,7 +84,7 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
                 ui.colored_label(Color32::from_rgb(110, 210, 120), "Предупреждений нет");
             } else {
                 for w in &warnings {
-                    ui.colored_label(Color32::from_rgb(255, 196, 70), format!("⚠ {w}"));
+                    ui.colored_label(Color32::from_rgb(255, 196, 70), format!("! {w}"));
                 }
             }
 
@@ -280,7 +282,7 @@ fn printers_tab(app: &mut App, ui: &mut egui::Ui) {
         let cell = cprint_config::cell_voltage_mv(raw, &profile.battery) / 1000.0;
         let soc = cprint_config::soc_percent(&profile.battery, raw);
         ui.label(format!(
-            "Живое превью: raw {raw} мВ → {cell:.2} В → ~{soc:.0}%"
+            "Живое превью: raw {raw} мВ -> {cell:.2} В -> ~{soc:.0}%"
         ));
     }
 
@@ -298,7 +300,7 @@ fn printers_tab(app: &mut App, ui: &mut egui::Ui) {
             };
             ui.label(format!("{label}:"));
             ui.add(egui::TextEdit::singleline(value).desired_width(180.0));
-            if ui.small_button("✕").clicked() {
+            if ui.small_button("×").clicked() {
                 remove_rule = Some(i);
             }
         });
@@ -444,13 +446,13 @@ fn printers_tab(app: &mut App, ui: &mut egui::Ui) {
             let matched_profile = cprint_config::match_device(&all_profiles, &identity)
                 .and_then(|m| all_profiles.iter().find(|p| p.id == m.profile_id).cloned());
             let mark = if matched_profile.is_some() {
-                "●"
+                "•"
             } else {
-                "○"
+                "·"
             };
             let profile_hint = matched_profile
                 .as_ref()
-                .map(|p| format!(" → {}", p.name))
+                .map(|p| format!(" -> {}", p.name))
                 .unwrap_or_default();
             ui.label(format!("{mark} {}  {}{profile_hint}", dev.name, dev.mac));
             if ui.small_button("Подключить").clicked() {
