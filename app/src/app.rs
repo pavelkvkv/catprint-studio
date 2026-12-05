@@ -27,6 +27,10 @@ impl eframe::App for App {
 impl App {
     /// One frame of UI logic, separated from eframe so headless tests can call it.
     pub fn tick(&mut self, ctx: &egui::Context) {
+        if !self.tick_logged {
+            self.tick_logged = true;
+            tracing::info!("first UI frame");
+        }
         self.handle_printer_events(ctx);
         self.poll_render(ctx);
         self.handle_shortcuts(ctx);
@@ -53,6 +57,10 @@ impl App {
         self.schedule_render(ctx);
         self.autosave_tick();
         self.handle_close(ctx);
+        if !self.frame_done_logged {
+            self.frame_done_logged = true;
+            tracing::info!("first UI frame finished");
+        }
     }
 }
 
@@ -204,6 +212,14 @@ impl App {
                         &out.packed,
                         max_side,
                     );
+                    if self.rendered.is_none() {
+                        tracing::info!(
+                            rows = out.rows,
+                            ink = out.ink_fraction,
+                            warnings = out.warnings.len(),
+                            "первый кадр предпросмотра отрендерен"
+                        );
+                    }
                     self.original_tex = Some(orig_tex);
                     self.print_tex = Some(print_tex);
                     self.original_tex_step = orig_step;
@@ -235,17 +251,25 @@ impl App {
             self.render_dirty = true;
             self.last_change = Instant::now();
         }
-        if self.render_dirty && !self.render_busy && self.last_change.elapsed() >= RENDER_DEBOUNCE {
-            self.render_generation += 1;
-            self.last_render_sig = Some(sig);
-            self.renderer.request(RenderRequest {
-                generation: self.render_generation,
-                doc_epoch: self.doc_epoch,
-                doc: self.doc.clone(),
-                params,
-            });
-            self.render_busy = true;
-            self.render_dirty = false;
+        if self.render_dirty && !self.render_busy {
+            let elapsed = self.last_change.elapsed();
+            if elapsed >= RENDER_DEBOUNCE {
+                self.render_generation += 1;
+                self.last_render_sig = Some(sig);
+                self.renderer.request(RenderRequest {
+                    generation: self.render_generation,
+                    doc_epoch: self.doc_epoch,
+                    doc: self.doc.clone(),
+                    params,
+                });
+                self.render_busy = true;
+                self.render_dirty = false;
+                tracing::debug!(generation = self.render_generation, "render requested");
+            } else {
+                // The debounce window has not elapsed yet: wake the UI for the
+                // actual request instead of waiting for an external event.
+                ctx.request_repaint_after(RENDER_DEBOUNCE - elapsed);
+            }
         }
         if self.render_busy {
             ctx.request_repaint_after(Duration::from_millis(60));

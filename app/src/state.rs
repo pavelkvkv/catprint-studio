@@ -175,6 +175,8 @@ pub struct App {
 
     pub exit_after_save: bool,
     pub window_size_applied: bool,
+    pub tick_logged: bool,
+    pub frame_done_logged: bool,
 }
 
 impl App {
@@ -231,9 +233,12 @@ impl App {
         let saved_fingerprint = Some(fingerprint(&doc));
         let history = EditorHistory::new(doc.clone());
 
+        tracing::info!("config loaded, scanning fonts");
         let fonts = FontPreview::new();
+        tracing::info!(families = fonts.families().len(), "fonts scanned");
         let font_families = fonts.families().to_vec();
 
+        tracing::info!("starting printer service");
         let printer = PrinterService::spawn(|mac, channel| {
             Box::new(RfcommTransport::new(mac, channel, Duration::from_secs(10)))
         });
@@ -316,6 +321,8 @@ impl App {
             last_job_summary: None,
             exit_after_save: false,
             window_size_applied: false,
+            tick_logged: false,
+            frame_done_logged: false,
         };
         // Font list from the print pipeline (same families, sorted).
         let book = FontBook::new();
@@ -323,6 +330,7 @@ impl App {
         if light_theme {
             apply_theme(ctx, false);
         }
+        tracing::info!("app constructed");
         app
     }
 

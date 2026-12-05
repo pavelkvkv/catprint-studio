@@ -56,29 +56,11 @@ fn shared_database() -> &'static Database {
 
 impl FontBook {
     /// Loads the embedded fonts and scans the system font directories once.
+    /// Font files are read lazily, only when a family is actually rasterized.
     pub fn new() -> Self {
-        let db = shared_database().clone();
-        let mut bytes = HashMap::new();
-        for face in db.faces() {
-            match &face.source {
-                Source::Binary(data) => {
-                    bytes.insert(face.id, Arc::new(data.as_ref().as_ref().to_vec()));
-                }
-                Source::File(path) => {
-                    if let Ok(data) = std::fs::read(path) {
-                        bytes.insert(face.id, Arc::new(data));
-                    }
-                }
-                Source::SharedFile(path, _) => {
-                    if let Ok(data) = std::fs::read(path) {
-                        bytes.insert(face.id, Arc::new(data));
-                    }
-                }
-            }
-        }
         Self {
-            db,
-            bytes,
+            db: shared_database().clone(),
+            bytes: HashMap::new(),
             fonts: HashMap::new(),
         }
     }
