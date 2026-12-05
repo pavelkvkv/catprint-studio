@@ -752,3 +752,67 @@ mod cache_tests {
         assert!(second.packed.is_empty(), "white image must stay blank");
     }
 }
+
+#[cfg(test)]
+mod catprinter_render_golden {
+    use super::*;
+    use cprint_doc::{Document, EffectStack, ObjectKind, QuantSettings, SceneObject, Transform};
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rendered_raster_matches_catprinter_py() {
+        let w = 384u32;
+        let h = 2u32;
+        let mut img = GrayImage::new_white(w, h);
+        let black = [
+            (0u32, 0u32),
+            (2, 0),
+            (5, 0),
+            (100, 0),
+            (376, 0),
+            (383, 0),
+            (1, 1),
+            (200, 1),
+            (376, 1),
+        ];
+        for (x, y) in black {
+            img.set(x as i32, y as i32, 0);
+        }
+        let luma = img.to_luma();
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(luma)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut doc = Document::new();
+        let asset = doc.add_asset("golden", "golden.png", w, h, png);
+        doc.add_object(SceneObject::new(
+            1,
+            "golden",
+            Transform::new(0.0, 0.0, w as f32, h as f32),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: EffectStack::default(),
+                quant: QuantSettings::Threshold { threshold: 128 },
+                nearest: true,
+            },
+        ));
+        let params = RenderParams {
+            head_width_dots: 384,
+            paper_offset_dots: 0,
+            paper_width_dots: 384,
+            height_dots: h,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+        };
+        let out = Renderer::new().render(&doc, &params).unwrap();
+        let expected = unhex("010000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000002810000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000025");
+        assert_eq!(out.packed.data, expected);
+    }
+}

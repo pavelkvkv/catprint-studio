@@ -200,3 +200,44 @@ mod tests {
         assert!(packed.is_empty());
     }
 }
+
+#[cfg(test)]
+mod catprinter_golden {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Pattern: black pixels at (0,0),(2,0),(5,0),(100,0),(376,0),(383,0),
+    /// (1,1),(200,1),(376,1) on a 384×2 page.
+    fn expected() -> Vec<u8> {
+        unhex("010000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000002810000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000025")
+    }
+
+    #[test]
+    fn packing_matches_catprinter_py() {
+        let w = 384u32;
+        let h = 2u32;
+        let mut bits = vec![0u8; (w / 8) as usize * h as usize];
+        let black = [
+            (0u32, 0u32),
+            (2, 0),
+            (5, 0),
+            (100, 0),
+            (376, 0),
+            (383, 0),
+            (1, 1),
+            (200, 1),
+            (376, 1),
+        ];
+        for (x, y) in black {
+            bits[(y * (w / 8) + x / 8) as usize] |= 0x80 >> (x % 8);
+        }
+        let packed = pack_raster(&bits, w, h, 384, 0, 384);
+        assert_eq!(packed.data, expected());
+    }
+}
