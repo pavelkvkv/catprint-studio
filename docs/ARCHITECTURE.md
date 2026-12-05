@@ -126,7 +126,9 @@ catprint-studio (bin, app/)
 
 - `Transport` — трейт (connect/write/read_timeout/disconnect); продакшн —
   `RfcommTransport` на `libc` `AF_BLUETOOTH/SOCK_STREAM/BTPROTO_RFCOMM`,
-  retry EBUSY/EAGAIN 8×1.5 с, SO_RCVTIMEO/SO_SNDTIMEO, Drop закрывает сокет.
+  retry транзиентных ошибок подключения (EBUSY/EAGAIN/EHOSTDOWN/EHOSTUNREACH/
+  ENETUNREACH/ETIMEDOUT) 8×1.5 с, SO_RCVTIMEO/SO_SNDTIMEO, Drop закрывает
+  сокет. `EHOSTDOWN` — типичный ответ только что разбуженного принтера.
 - `PrinterService::spawn(factory)` — рабочий поток; `factory(mac, channel)`
   создаёт транспорт под конкретное подключение (так mock-тесты и реальный
   RFCOMM используют один код).

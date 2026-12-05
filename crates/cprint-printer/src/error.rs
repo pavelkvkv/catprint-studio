@@ -44,6 +44,22 @@ impl TransportError {
         )
     }
 
+    /// Errors that are worth retrying while a sleeping printer wakes up:
+    /// EBUSY/EAGAIN, EHOSTDOWN, EHOSTUNREACH, ENETUNREACH, ETIMEDOUT.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            TransportError::Io(err) => {
+                matches!(
+                    err.raw_os_error(),
+                    Some(16) | Some(11) | Some(112) | Some(113) | Some(101) | Some(110)
+                )
+            }
+            TransportError::TimedOut => true,
+            TransportError::Connect(_) => true,
+            TransportError::NotConnected => false,
+        }
+    }
+
     pub fn is_timeout(&self) -> bool {
         match self {
             TransportError::TimedOut => true,

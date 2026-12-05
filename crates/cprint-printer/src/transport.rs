@@ -26,10 +26,11 @@ pub trait Transport: Send {
     fn is_connected(&self) -> bool;
 }
 
-/// Retry EBUSY/EAGAIN connection attempts without any hardware dependency.
+/// Retry transient connection attempts without any hardware dependency.
 ///
-/// `attempt` opens one connection; `sleep` is injected so tests can use a
-/// zero delay. Non-busy errors fail immediately.
+/// A just-woken printer often answers `EHOSTDOWN` for a few seconds, so
+/// EBUSY/EAGAIN/EHOSTDOWN/EHOSTUNREACH/ENETUNREACH/ETIMEDOUT are retried;
+/// other errors fail immediately. `sleep` is injected so tests use zero delay.
 pub fn retry_connect<T, F, S>(
     mut attempt: F,
     mut sleep: S,
@@ -45,7 +46,15 @@ where
         match attempt() {
             Ok(value) => return Ok(value),
             Err(err) => {
-                let retryable = err.is_busy() && index + 1 < max_attempts.max(1);
+                let retryable = err.is_transient() && index + 1 < max_attempts.max(1);
+                if retryable {
+                    tracing::debug!(
+                        attempt = index + 1,
+                        max = max_attempts,
+                        error = %err,
+                        "повтор подключения к принтеру"
+                    );
+                }
                 last_error = Some(err);
                 if !retryable {
                     break;
@@ -492,6 +501,26 @@ mod tests {
         );
         assert!(matches!(failure, Err(TransportError::NotConnected)));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn retry_connect_retries_a_waking_printer() {
+        let mut count = 0;
+        let result = retry_connect(
+            || {
+                count += 1;
+                if count < 3 {
+                    Err(TransportError::Io(io::Error::from_raw_os_error(112)))
+                } else {
+                    Ok(7)
+                }
+            },
+            |_| {},
+            8,
+            Duration::ZERO,
+        );
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(count, 3);
     }
 
     #[test]

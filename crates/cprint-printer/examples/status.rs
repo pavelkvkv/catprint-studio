@@ -27,7 +27,12 @@ fn main() {
     let mac = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "26:00:01:01:E1:9A".to_string());
-    let mut t = RfcommTransport::new(&mac, 2, Duration::from_secs(10));
+    let mut t = RfcommTransport::with_timeouts(
+        &mac,
+        2,
+        Duration::from_millis(10_000),
+        Duration::from_millis(5_000),
+    );
     println!("connecting to {mac} ch2 ...");
     if let Err(e) = t.connect() {
         eprintln!("connect failed: {e}");
