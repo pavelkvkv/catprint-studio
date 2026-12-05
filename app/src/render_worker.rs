@@ -8,6 +8,8 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 
 pub struct RenderRequest {
     pub generation: u64,
+    /// Identifies the open document; a change invalidates the decoded-asset cache.
+    pub doc_epoch: u64,
     pub doc: Document,
     pub params: RenderParams,
 }
@@ -31,10 +33,15 @@ impl RenderWorker {
             .name("cprint-render".into())
             .spawn(move || {
                 let mut renderer = Renderer::new();
+                let mut last_epoch = u64::MAX;
                 while let Ok(mut req) = req_rx.recv() {
                     // Keep only the freshest request while the previous render ran.
                     while let Ok(newer) = req_rx.try_recv() {
                         req = newer;
+                    }
+                    if req.doc_epoch != last_epoch {
+                        renderer.clear_assets();
+                        last_epoch = req.doc_epoch;
                     }
                     let result = renderer
                         .render(&req.doc, &req.params)

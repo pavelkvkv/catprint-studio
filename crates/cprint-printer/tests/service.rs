@@ -299,7 +299,7 @@ fn write_failure_finishes_the_job_without_reconnect() {
         }
         other => panic!("expected a failed job, got {other:?}"),
     }
-    assert!(events.contains(&PrinterEvent::State(PrinterState::Disconnected)));
+    assert!(events.contains(&PrinterEvent::State(PrinterState::Error)));
     assert!(!events
         .iter()
         .any(|e| matches!(e, PrinterEvent::JobFinished(JobOutcome::Completed))));
@@ -313,7 +313,7 @@ fn write_failure_finishes_the_job_without_reconnect() {
 }
 
 #[test]
-fn connect_failure_reports_error_and_disconnected_state() {
+fn connect_failure_reports_error_state() {
     let state = Arc::new(Mutex::new(MockState::new()));
     state.lock().unwrap().connect_fails = true;
     let service = service_with(&state, None);
@@ -322,11 +322,15 @@ fn connect_failure_reports_error_and_disconnected_state() {
         channel: 2,
     });
     let events = collect_until(&service, |event| {
-        matches!(event, PrinterEvent::State(PrinterState::Disconnected))
+        matches!(
+            event,
+            PrinterEvent::State(PrinterState::Error)
+                | PrinterEvent::State(PrinterState::Disconnected)
+        )
     });
     assert_eq!(events[0], PrinterEvent::State(PrinterState::Connecting));
     assert!(matches!(events[1], PrinterEvent::Error { .. }));
-    assert_eq!(events[2], PrinterEvent::State(PrinterState::Disconnected));
+    assert_eq!(events[2], PrinterEvent::State(PrinterState::Error));
     assert!(!events
         .iter()
         .any(|e| matches!(e, PrinterEvent::State(PrinterState::Ready))));
@@ -403,4 +407,27 @@ fn atomic_cancel_flag_can_be_set_concurrently() {
     let handle = std::thread::spawn(move || worker.store(true, Ordering::SeqCst));
     handle.join().unwrap();
     assert!(flag.load(Ordering::SeqCst));
+}
+
+#[test]
+fn job_can_keep_the_connection() {
+    let state = Arc::new(Mutex::new(MockState::new()));
+    let service = service_with(&state, None);
+    service.send(PrinterCommand::Connect {
+        mac: "26:00:01:01:E1:9A".into(),
+        channel: 2,
+    });
+    let mut opts = options();
+    opts.disconnect_after = false;
+    service.send(PrinterCommand::Print {
+        raster: raster(4),
+        opts,
+    });
+    let events = wait_for_finished(&service);
+    assert_eq!(
+        events.last(),
+        Some(&PrinterEvent::JobFinished(JobOutcome::Completed))
+    );
+    assert!(state.lock().unwrap().connected, "connection stays open");
+    assert!(events.contains(&PrinterEvent::State(PrinterState::Ready)));
 }

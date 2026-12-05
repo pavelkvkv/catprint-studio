@@ -11,8 +11,9 @@ use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 
 use crate::error::TransportError;
 use crate::proto::{
-    build_job, feed, parse_product, parse_serial, parse_status, parse_temperature, validate_raster,
-    JobOptions, PRODUCT_QUERY, SERIAL_QUERY, STATUS_QUERY, TEMP_QUERY,
+    build_job, feed, parse_error, parse_product, parse_serial, parse_status, parse_temperature,
+    validate_raster, JobOptions, ERROR_QUERY, PRODUCT_QUERY, SERIAL_QUERY, STATUS_QUERY,
+    TEMP_QUERY,
 };
 use crate::transport::{Transport, QUERY_TIMEOUT};
 
@@ -48,6 +49,7 @@ pub enum PrinterEvent {
     },
     JobFinished(JobOutcome),
     Temperature(f32),
+    DeviceError(Option<String>),
     Error {
         message: String,
         detail: Option<String>,
@@ -66,6 +68,7 @@ pub enum PrinterCommand {
     QuerySerial,
     QueryProduct,
     QueryTemperature,
+    QueryError,
     Print {
         raster: PackedRaster,
         opts: JobOptions,
@@ -80,6 +83,7 @@ enum Query {
     Serial,
     Product,
     Temperature,
+    ErrorStatus,
 }
 
 /// Handle of the printer worker. Cloning is deliberately not supported: the
@@ -156,6 +160,8 @@ impl PrinterService {
 
 impl Drop for PrinterService {
     fn drop(&mut self) {
+        // Abort a running job between chunks before joining the worker.
+        self.cancelled.store(true, Ordering::SeqCst);
         let _ = self.commands.send(PrinterCommand::Shutdown);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -194,7 +200,8 @@ impl Worker {
             PrinterCommand::QueryStatus => self.query(Query::Status, true),
             PrinterCommand::QuerySerial => self.query(Query::Serial, true),
             PrinterCommand::QueryProduct => self.query(Query::Product, true),
-            PrinterCommand::QueryTemperature => self.query(Query::Temperature, true),
+            PrinterCommand::QueryTemperature => self.query(Query::Temperature, false),
+            PrinterCommand::QueryError => self.query(Query::ErrorStatus, false),
             PrinterCommand::Print { raster, opts } => self.print(&raster, &opts),
             PrinterCommand::Feed(lines) => self.manual_feed(lines),
             PrinterCommand::Shutdown => {}
@@ -239,7 +246,7 @@ impl Worker {
                     message: "Не удалось подключиться к принтеру".to_owned(),
                     detail: Some(err.to_string()),
                 });
-                self.set_state(PrinterState::Disconnected);
+                self.set_state(PrinterState::Error);
             }
         }
     }
@@ -265,6 +272,7 @@ impl Worker {
             Query::Serial => (&SERIAL_QUERY[..], "серийный номер"),
             Query::Product => (&PRODUCT_QUERY[..], "идентификатор изделия"),
             Query::Temperature => (&TEMP_QUERY[..], "температуру"),
+            Query::ErrorStatus => (&ERROR_QUERY[..], "состояние ошибки"),
         };
         if let Err(err) = self.write(request) {
             if report_failure {
@@ -300,6 +308,7 @@ impl Worker {
             Query::Serial => parse_serial(reply).map(PrinterEvent::Serial),
             Query::Product => parse_product(reply).map(PrinterEvent::Product),
             Query::Temperature => parse_temperature(reply).map(PrinterEvent::Temperature),
+            Query::ErrorStatus => Some(PrinterEvent::DeviceError(parse_error(reply))),
         };
         match event {
             Some(event) => self.emit(event),
@@ -434,8 +443,12 @@ impl Worker {
             elapsed_ms = started.elapsed().as_millis(),
             "печать завершена"
         );
-        self.close_transport();
-        self.set_state(PrinterState::Disconnected);
+        if opts.disconnect_after {
+            self.close_transport();
+            self.set_state(PrinterState::Disconnected);
+        } else {
+            self.set_state(PrinterState::Ready);
+        }
         self.emit(PrinterEvent::JobFinished(JobOutcome::Completed));
     }
 
@@ -462,7 +475,7 @@ impl Worker {
     fn fail_job(&mut self, err: TransportError) {
         tracing::warn!(error = %err, "печать прервана ошибкой записи");
         self.close_transport();
-        self.set_state(PrinterState::Disconnected);
+        self.set_state(PrinterState::Error);
         self.emit(PrinterEvent::JobFinished(JobOutcome::Failed(
             err.to_string(),
         )));

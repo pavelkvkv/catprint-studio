@@ -253,13 +253,29 @@ impl Document {
         self.canvas_height_dots
     }
 
-    /// Shifts every object so that all rotated bounding boxes fit inside the
-    /// given canvas rectangle (used by "Вписать всё в область").
+    /// Shifts and, when necessary, proportionally scales objects so that all
+    /// rotated bounding boxes fit inside the given canvas rectangle
+    /// ("Вписать всё в область").
     pub fn fit_all_into(&mut self, width: f32, height: f32) -> bool {
         let mut changed = false;
         for obj in &mut self.objects {
             if obj.locked {
                 continue;
+            }
+            let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
+            let bw = (x1 - x0).max(0.001);
+            let bh = (y1 - y0).max(0.001);
+            if bw > width || bh > height {
+                let scale = (width / bw).min(height / bh);
+                obj.transform.w = (obj.transform.w * scale).max(1.0);
+                obj.transform.h = (obj.transform.h * scale).max(1.0);
+                if let ObjectKind::Text(t) = &mut obj.kind {
+                    t.height_dots = (t.height_dots * scale).max(1.0);
+                    if let Some(w) = &mut t.block_width_dots {
+                        *w = (*w * scale).max(1.0);
+                    }
+                }
+                changed = true;
             }
             let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
             let (mut dx, mut dy) = (0.0f32, 0.0f32);

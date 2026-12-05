@@ -14,6 +14,7 @@ pub const STATUS_QUERY: [u8; 3] = [0x1E, 0x47, 0x03];
 pub const SERIAL_QUERY: [u8; 3] = [0x1D, 0x67, 0x39];
 pub const PRODUCT_QUERY: [u8; 3] = [0x1D, 0x67, 0x69];
 pub const TEMP_QUERY: [u8; 3] = [0x1D, 0x67, 0x36];
+pub const ERROR_QUERY: [u8; 3] = [0x1D, 0x67, 0x53];
 
 /// `GS I F0 nn` — density/start-job byte. Kept for compatibility; the E19A
 /// V1.01 firmware ignores its value.
@@ -64,6 +65,8 @@ pub struct JobOptions {
     pub chunk_bytes: usize,
     pub chunk_pause: Duration,
     pub width_dots: u32,
+    /// Disconnect after a successful job (config `disconnect_after_job`).
+    pub disconnect_after: bool,
 }
 
 impl Default for JobOptions {
@@ -74,6 +77,7 @@ impl Default for JobOptions {
             chunk_bytes: 500,
             chunk_pause: Duration::from_millis(100),
             width_dots: 384,
+            disconnect_after: true,
         }
     }
 }
@@ -164,13 +168,34 @@ pub fn parse_temperature(data: &[u8]) -> Option<f32> {
     let text = normalized(data);
     let lower = text.to_ascii_lowercase();
     let idx = lower.find("temp")?;
-    let rest = text.get(idx + 4..)?;
+    let mut rest = &text[idx + 4..];
+    if rest.to_ascii_lowercase().starts_with("erature") {
+        rest = &rest[7..];
+    }
     let rest = rest.trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
     let number: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
         .collect();
-    number.parse::<f32>().ok()
+    number.trim_end_matches('.').parse::<f32>().ok()
+}
+
+/// Parse an error/status string (`err:...`, `error=...`). Returns `None` when
+/// the device reports no error (`0`, `none`, `ok`, empty).
+pub fn parse_error(data: &[u8]) -> Option<String> {
+    let text = normalized(data);
+    let value = labeled_value(&text, &["err", "error", "status"])?;
+    let cleaned = value.trim().trim_matches('.').trim();
+    if cleaned.is_empty()
+        || cleaned.eq_ignore_ascii_case("0")
+        || cleaned.eq_ignore_ascii_case("ok")
+        || cleaned.eq_ignore_ascii_case("none")
+        || cleaned.eq_ignore_ascii_case("no error")
+    {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
 }
 
 /// Replace NUL and other control bytes with spaces while preserving UTF-8.
@@ -494,5 +519,45 @@ mod tests {
         assert_eq!(opts.chunk_bytes, 500);
         assert_eq!(opts.chunk_pause, Duration::from_millis(100));
         assert_eq!(opts.width_dots, 384);
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_temperature_word() {
+        assert_eq!(parse_temperature(b"temp:31\x00"), Some(31.0));
+        assert_eq!(parse_temperature(b"temperature=31.5."), Some(31.5));
+        assert_eq!(parse_temperature(b"TEMP 42"), Some(42.0));
+        assert_eq!(parse_temperature(b"humidity=50"), None);
+    }
+
+    #[test]
+    fn parses_error_state() {
+        assert_eq!(parse_error(b"err:no paper.\x00"), Some("no paper".into()));
+        assert_eq!(parse_error(b"error=0"), None);
+        assert_eq!(parse_error(b"status: OK"), None);
+        assert_eq!(parse_error(b"err:"), None);
+        assert_eq!(parse_error(b""), None);
+    }
+
+    #[test]
+    fn feed_is_bounded() {
+        assert_eq!(feed(3), vec![0x0A; 3]);
+        assert_eq!(feed(u32::MAX).len(), MAX_FEED_LINES as usize);
+    }
+
+    #[test]
+    fn build_job_rejects_huge_feed() {
+        use cprint_doc::PackedRaster;
+        let raster = PackedRaster::new(1, 1, vec![0x80]).unwrap();
+        let opts = JobOptions {
+            feed_lines: MAX_FEED_LINES + 1,
+            width_dots: 8,
+            ..JobOptions::default()
+        };
+        assert!(build_job(&raster, &opts).is_err());
     }
 }

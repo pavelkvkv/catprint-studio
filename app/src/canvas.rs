@@ -49,6 +49,8 @@ pub enum CanvasDrag {
         start_y: f32,
         start_h: u32,
         changed: bool,
+        /// Screen y of the canvas top, kept fixed while the bottom edge moves.
+        top: f32,
     },
     Marquee {
         start: Pos2,
@@ -100,8 +102,12 @@ fn hit_handle(app: &App, screen: Pos2, origin: Pos2, zoom: f32) -> Option<Handle
         return None;
     }
     let to_screen = |p: Pos2| Pos2::new(origin.x + p.x * zoom, origin.y + p.y * zoom);
+    let pix = matches!(&obj.kind, ObjectKind::PixToPix { .. });
     let mut best: Option<(Handle, f32)> = None;
     for (handle, pos) in handle_points(&obj.transform, to_screen, zoom) {
+        if pix && handle != Handle::Rotate {
+            continue;
+        }
         let d = pos.distance(screen);
         if d <= 8.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
             best = Some((handle, d));
@@ -207,7 +213,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Recompute after zoom.
     let zoom = app.zoom;
     let size = Vec2::new(cw * zoom, ch * zoom);
-    let origin = view.center() + app.pan - size * 0.5;
+    let mut origin = view.center() + app.pan - size * 0.5;
+    if let Some(CanvasDrag::CanvasHeight { top, .. }) = &app.canvas_drag {
+        origin.y = *top;
+    }
     let paper_rect = Rect::from_min_size(origin, size);
     let to_screen = move |p: Pos2| Pos2::new(origin.x + p.x * zoom, origin.y + p.y * zoom);
     let to_canvas = move |p: Pos2| Pos2::new((p.x - origin.x) / zoom, (p.y - origin.y) / zoom);
@@ -270,6 +279,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     start_y: p.y,
                     start_h: app.doc.canvas_height_dots,
                     changed: false,
+                    top: paper_rect.top(),
                 });
             } else {
                 let canvas_p = to_canvas(p);
@@ -314,6 +324,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
+    // Middle-button pan fallback (some compositors do not report a drag start).
+    if resp.dragged_by(egui::PointerButton::Middle) && app.canvas_drag.is_none() {
+        app.pan += ui.input(|i| i.pointer.delta());
+    }
+
     // ---------------- drag update ----------------
     let mut snap_guides: Vec<(Pos2, Pos2)> = Vec::new();
     if let Some(p) = pointer {
@@ -336,55 +351,33 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         let ids: Vec<ObjectId> = originals.iter().map(|(id, _)| *id).collect();
                         let (xs, ys) = snap_targets(app, &ids);
                         let (x0, y0, x1, y1) = *primary_bbox;
-                        let mut best: Option<(f32, f32)> = None;
-                        for edge in [x0, x1] {
+                        let mut best_x: Option<(f32, f32)> = None;
+                        for edge in [x0, (x0 + x1) * 0.5, x1] {
                             if let Some(d) = best_snap(edge + dx, &xs, threshold) {
-                                if best.map(|(bd, _)| d.abs() < bd.abs()).unwrap_or(true) {
-                                    best = Some((d, edge));
+                                if best_x.map(|(bd, _)| d.abs() < bd.abs()).unwrap_or(true) {
+                                    best_x = Some((d, edge));
                                 }
                             }
                         }
-                        if let Some((d, edge)) = best {
+                        if let Some((d, edge)) = best_x {
                             dx += d;
                             let gx = to_screen(Pos2::new(edge + dx, 0.0)).x;
                             snap_guides
                                 .push((Pos2::new(gx, view.top()), Pos2::new(gx, view.bottom())));
                         }
-                        // Also snap centres.
-                        let centre_x = (x0 + x1) * 0.5;
-                        if let Some(d) = best_snap(centre_x + dx, &xs, threshold) {
-                            if best.map(|(bd, _)| d.abs() < bd.abs()).unwrap_or(true) {
-                                dx += d;
-                                let gx = to_screen(Pos2::new(centre_x + dx, 0.0)).x;
-                                snap_guides.push((
-                                    Pos2::new(gx, view.top()),
-                                    Pos2::new(gx, view.bottom()),
-                                ));
-                            }
-                        }
-                        let mut best_y: Option<f32> = None;
-                        for edge in [y0, y1] {
+                        let mut best_y: Option<(f32, f32)> = None;
+                        for edge in [y0, (y0 + y1) * 0.5, y1] {
                             if let Some(d) = best_snap(edge + dy, &ys, threshold) {
-                                if best_y.map(|bd| d.abs() < bd.abs()).unwrap_or(true) {
-                                    best_y = Some(d);
+                                if best_y.map(|(bd, _)| d.abs() < bd.abs()).unwrap_or(true) {
+                                    best_y = Some((d, edge));
                                 }
                             }
                         }
-                        if let Some(d) = best_y {
+                        if let Some((d, edge)) = best_y {
                             dy += d;
-                            let gy = to_screen(Pos2::new(0.0, y0 + dy)).y;
+                            let gy = to_screen(Pos2::new(0.0, edge + dy)).y;
                             snap_guides
                                 .push((Pos2::new(view.left(), gy), Pos2::new(view.right(), gy)));
-                        } else {
-                            let centre_y = (y0 + y1) * 0.5;
-                            if let Some(d) = best_snap(centre_y + dy, &ys, threshold) {
-                                dy += d;
-                                let gy = to_screen(Pos2::new(0.0, centre_y + dy)).y;
-                                snap_guides.push((
-                                    Pos2::new(view.left(), gy),
-                                    Pos2::new(view.right(), gy),
-                                ));
-                            }
                         }
                     }
                     for (id, original) in originals.iter() {
@@ -485,6 +478,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     start_y,
                     start_h,
                     changed,
+                    ..
                 } => {
                     let delta_dots = (p.y - *start_y) / app.zoom;
                     let mut h = (*start_h as f32 + delta_dots).round() as i64;
@@ -531,25 +525,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         app.record_edit(Some(CoalesceKey::document("canvas-height")));
                     }
                 }
-                CanvasDrag::Marquee { start, current } => {
-                    if (start.x - current.x).abs() > 1.0 || (start.y - current.y).abs() > 1.0 {
-                        let r = Rect::from_two_pos(
-                            Pos2::new(start.x.min(current.x), start.y.min(current.y)),
-                            Pos2::new(start.x.max(current.x), start.y.max(current.y)),
-                        );
-                        for obj in &app.doc.objects {
-                            if !obj.visible {
-                                continue;
-                            }
-                            let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
-                            if r.intersects(Rect::from_min_max(
-                                Pos2::new(x0, y0),
-                                Pos2::new(x1, y1),
-                            )) {
-                                if !app.selection.contains(&obj.id) {
-                                    app.selection.push(obj.id);
-                                }
-                            }
+                CanvasDrag::Marquee { start, current }
+                    if ((start.x - current.x).abs() > 1.0 || (start.y - current.y).abs() > 1.0) =>
+                {
+                    let r = Rect::from_two_pos(
+                        Pos2::new(start.x.min(current.x), start.y.min(current.y)),
+                        Pos2::new(start.x.max(current.x), start.y.max(current.y)),
+                    );
+                    for obj in &app.doc.objects {
+                        if !obj.visible {
+                            continue;
+                        }
+                        let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
+                        if r.intersects(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)))
+                            && !app.selection.contains(&obj.id)
+                        {
+                            app.selection.push(obj.id);
                         }
                     }
                 }
@@ -883,23 +874,25 @@ fn draw_dot_grid(painter: &egui::Painter, rect: Rect, zoom: f32, dots: bool) {
     if !dots || zoom < 0.5 {
         return;
     }
-    let color = Color32::from_rgba_unmultiplied(0, 0, 0, 26);
+    let color = Color32::from_rgba_unmultiplied(0, 0, 0, 70);
     let step = zoom;
-    let mut x = rect.left() + step;
-    while x < rect.right() {
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(0.5_f32, color),
-        );
-        x += step;
+    if step < 2.0 {
+        return;
     }
-    let mut y = rect.top() + step;
-    while y < rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(0.5_f32, color),
-        );
-        y += step;
+    let cols = (rect.width() / step).floor() as usize;
+    let rows = (rect.height() / step).floor() as usize;
+    if cols.saturating_mul(rows) > 60_000 {
+        return;
+    }
+    let radius = (step * 0.08).clamp(0.4, 1.2);
+    for row in 0..=rows {
+        for col in 0..=cols {
+            let p = Pos2::new(
+                rect.left() + col as f32 * step,
+                rect.top() + row as f32 * step,
+            );
+            painter.circle_filled(p, radius, color);
+        }
     }
 }
 

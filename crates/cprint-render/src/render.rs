@@ -97,6 +97,12 @@ impl Renderer {
         self.assets.remove(&id);
     }
 
+    /// Drops all decoded assets. Must be called when the document changes,
+    /// because asset ids restart from 1 in every project.
+    pub fn clear_assets(&mut self) {
+        self.assets.clear();
+    }
+
     fn decode_asset(&mut self, id: AssetId, doc: &Document) -> Result<GrayImage, RenderError> {
         if let Some(image) = self.assets.get(&id) {
             return Ok(image.clone());
@@ -164,6 +170,7 @@ impl Renderer {
                     crop,
                     effects,
                     quant,
+                    nearest,
                 } => {
                     let source = self.decode_asset(*asset_id, doc)?;
                     let cropped = crop_image(&source, crop.as_ref());
@@ -173,6 +180,7 @@ impl Renderer {
                         effects,
                         quant,
                         false,
+                        *nearest,
                         &mut original,
                         &mut ink,
                         stride,
@@ -205,6 +213,7 @@ impl Renderer {
                         &scaled,
                         &effects,
                         &quant,
+                        true,
                         true,
                         &mut original,
                         &mut ink,
@@ -304,6 +313,7 @@ impl Renderer {
         effects: &cprint_doc::EffectStack,
         quant: &cprint_doc::QuantSettings,
         pix_to_pix: bool,
+        nearest: bool,
         original: &mut GrayImage,
         ink: &mut [u8],
         stride: usize,
@@ -334,7 +344,7 @@ impl Renderer {
                 }
             }
         }
-        let resized = if pix_to_pix {
+        let resized = if pix_to_pix || nearest {
             resize_gray(&local, target_w, target_h, ResizeMode::Nearest)
         } else if target_w < local.width || target_h < local.height {
             resize_gray(&local, target_w, target_h, ResizeMode::Area)
@@ -662,6 +672,7 @@ mod tests {
                 crop: None,
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
+                nearest: false,
             },
         );
         let id = doc.add_object(object);
@@ -673,5 +684,71 @@ mod tests {
         renderer.invalidate_asset(asset);
         let third = renderer.render(&doc, &params()).unwrap();
         assert_eq!(first.packed, third.packed);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use cprint_doc::{Document, ObjectKind, SceneObject, Transform};
+
+    fn png(gray: u8) -> Vec<u8> {
+        let img = image::GrayImage::from_pixel(2, 2, image::Luma([gray]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn clear_assets_prevents_cross_document_leak() {
+        let mut renderer = Renderer::new();
+        let params = RenderParams {
+            head_width_dots: 16,
+            paper_offset_dots: 0,
+            paper_width_dots: 16,
+            height_dots: 4,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+        };
+        let mut a = Document::new();
+        let asset_a = a.add_asset("dark", "a.png", 2, 2, png(0));
+        a.add_object(SceneObject::new(
+            1,
+            "a",
+            Transform::new(0.0, 0.0, 2.0, 2.0),
+            ObjectKind::Image {
+                asset_id: asset_a,
+                crop: None,
+                effects: Default::default(),
+                quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
+                nearest: false,
+            },
+        ));
+        let first = renderer.render(&a, &params).unwrap();
+
+        let mut b = Document::new();
+        let asset_b = b.add_asset("white", "b.png", 2, 2, png(255));
+        b.add_object(SceneObject::new(
+            1,
+            "b",
+            Transform::new(0.0, 0.0, 2.0, 2.0),
+            ObjectKind::Image {
+                asset_id: asset_b,
+                crop: None,
+                effects: Default::default(),
+                quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
+                nearest: false,
+            },
+        ));
+        // Without clearing, the cached asset id 1 would leak the dark image.
+        renderer.clear_assets();
+        let second = renderer.render(&b, &params).unwrap();
+        assert!(!first.packed.is_empty());
+        assert!(second.packed.is_empty(), "white image must stay blank");
     }
 }

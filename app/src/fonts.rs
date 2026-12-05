@@ -30,7 +30,7 @@ impl FontPreview {
             .faces()
             .filter_map(|f| f.families.first().map(|(name, _)| name.clone()))
             .collect();
-        families.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        families.sort_by_key(|a| a.to_lowercase());
         families.dedup();
         if !families.iter().any(|f| f == "DejaVu Sans") {
             families.insert(0, "DejaVu Sans".to_string());

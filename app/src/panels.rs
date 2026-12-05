@@ -24,6 +24,21 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                 if app.profile_auto.is_some() {
                     ui.label(RichText::new("(авто)").small().weak());
                 }
+                let device_label = app
+                    .serial
+                    .clone()
+                    .or_else(|| {
+                        app.last_mac.as_ref().and_then(|mac| {
+                            app.discovered
+                                .iter()
+                                .find(|d| &d.mac == mac)
+                                .map(|d| d.name.clone())
+                        })
+                    })
+                    .or_else(|| app.last_mac.clone());
+                if let Some(label) = device_label {
+                    ui.label(RichText::new(label).small().weak());
+                }
                 ui.separator();
 
                 let (state_text, state_color) = match app.printer_state {
@@ -95,6 +110,12 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                     ));
                 } else {
                     ui.label(RichText::new("🔋 —").weak());
+                }
+                if let Some(err) = &app.device_error {
+                    ui.colored_label(
+                        Color32::from_rgb(235, 100, 100),
+                        format!("⚠ {} — печать заблокирована", err),
+                    );
                 }
                 if let Some(t) = app.temperature {
                     let color = if t > 60.0 {
@@ -263,7 +284,13 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                     ui.checkbox(&mut app.show_left, "Панель объектов\tCtrl+L");
                     ui.checkbox(&mut app.show_right, "Панель свойств");
                     ui.checkbox(&mut app.show_grid, "Сетка точек");
-                    ui.checkbox(&mut app.snap_enabled, "Привязки (Alt — отключить)");
+                    if ui
+                        .checkbox(&mut app.snap_enabled, "Привязки (Alt — отключить)")
+                        .changed()
+                    {
+                        app.config.config.editor.snapping = app.snap_enabled;
+                    }
+                    ui.checkbox(&mut app.snap_to_dots, "Привязка к сетке точек");
                     ui.separator();
                     if ui.button("Вписать\tCtrl+0").clicked() {
                         app.zoom_fit();
@@ -281,6 +308,7 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                     let mut mm = app.units == Units::Mm;
                     if ui.checkbox(&mut mm, "Единицы: мм").changed() {
                         app.units = if mm { Units::Mm } else { Units::Dots };
+                        app.config.config.editor.units = if mm { "mm" } else { "dots" }.to_string();
                     }
                 });
                 ui.menu_button("Печать", |ui| {
@@ -305,8 +333,7 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
-                            matches!(app.printer_state, PrinterState::Ready)
-                                && app.rendered_packed.is_some(),
+                            app.can_print_now(),
                             egui::Button::new(RichText::new("🖶 Печать").strong()),
                         )
                         .clicked()
@@ -662,15 +689,13 @@ fn paper_properties(app: &mut App, ui: &mut Ui) {
 
     ui.horizontal(|ui| {
         ui.label("Высота холста:");
-        let mut h_mm = app.canvas_height_mm();
-        let resp = ui.add(
-            egui::DragValue::new(&mut h_mm)
-                .speed(0.5)
-                .suffix(" мм")
-                .range(10.0..=5000.0),
-        );
-        if resp.changed() {
-            let dots = util::mm_to_dots(h_mm, app.dpi()).round() as u32;
+        let mut h_dots = app.doc.canvas_height_dots as f32;
+        if length_drag(ui, &mut h_dots, app.dpi(), app.units, 0.5) {
+            let mut dots = h_dots.round().max(1.0) as u32;
+            if let Some(max_mm) = app.paper.max_length_mm {
+                let max_dots = (max_mm * app.dots_per_mm()).round() as u32;
+                dots = dots.min(max_dots.max(cprint_doc::MIN_CANVAS_HEIGHT_DOTS));
+            }
             app.doc.set_canvas_height(dots);
             app.record_edit(Some(CoalesceKey::document("canvas-height")));
         }
@@ -743,19 +768,19 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
             ui.label("X:");
-            if mm_drag(ui, &mut obj.transform.x, dpi, 0.1) {
+            if length_drag(ui, &mut obj.transform.x, dpi, app.units, 0.1) {
                 edited = true;
                 edit_key = Some(CoalesceKey::new(Some(id), "transform-x"));
             }
             ui.label("Y:");
-            if mm_drag(ui, &mut obj.transform.y, dpi, 0.1) {
+            if length_drag(ui, &mut obj.transform.y, dpi, app.units, 0.1) {
                 edited = true;
                 edit_key = Some(CoalesceKey::new(Some(id), "transform-y"));
             }
             ui.label("Ш:");
             let w_editable = !matches!(&obj.kind, ObjectKind::Text(_));
             if w_editable {
-                if mm_drag(ui, &mut obj.transform.w, dpi, 0.1) {
+                if length_drag(ui, &mut obj.transform.w, dpi, app.units, 0.1) {
                     edited = true;
                     edit_key = Some(CoalesceKey::new(Some(id), "transform-w"));
                 }
@@ -768,7 +793,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
             ui.label("В:");
             let h_editable = !matches!(&obj.kind, ObjectKind::Text(_));
             if h_editable {
-                if mm_drag(ui, &mut obj.transform.h, dpi, 0.1) {
+                if length_drag(ui, &mut obj.transform.h, dpi, app.units, 0.1) {
                     edited = true;
                     edit_key = Some(CoalesceKey::new(Some(id), "transform-h"));
                 }
@@ -813,6 +838,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
             crop,
             effects,
             quant,
+            nearest,
         } => {
             let asset_id = *asset_id;
             let w = obj.transform.w;
@@ -825,6 +851,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 crop,
                 effects,
                 quant,
+                nearest,
                 &mut edited,
                 &mut edit_key,
             );
@@ -887,29 +914,29 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 edited = true;
                 edit_key = Some(CoalesceKey::new(Some(id), "shape-kind"));
             }
-            let mut stroke_mm = util::dots_to_mm(shape.stroke_dots, dpi);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut stroke_mm)
-                        .speed(0.1)
-                        .suffix(" мм")
-                        .range(0.1..=5.0),
-                )
-                .changed()
-            {
-                shape.stroke_dots = util::mm_to_dots(stroke_mm, dpi).max(1.0);
+            let mut stroke = shape.stroke_dots;
+            if length_drag(ui, &mut stroke, dpi, app.units, 0.1) {
+                shape.stroke_dots = stroke.max(1.0);
                 edited = true;
                 edit_key = Some(CoalesceKey::new(Some(id), "stroke"));
             }
-            if matches!(shape.shape, ShapeKind::Rect) {
-                if ui.checkbox(&mut shape.filled, "Заливка").changed() {
-                    edited = true;
-                }
+            if matches!(shape.shape, ShapeKind::Rect)
+                && ui.checkbox(&mut shape.filled, "Заливка").changed()
+            {
+                edited = true;
             }
         }
     }
 
     if edited {
+        obj.transform.w = obj.transform.w.max(1.0);
+        obj.transform.h = obj.transform.h.max(1.0);
+        if let ObjectKind::Text(t) = &mut obj.kind {
+            t.height_dots = t.height_dots.max(1.0);
+            if let Some(w) = &mut t.block_width_dots {
+                *w = w.max(1.0);
+            }
+        }
         if let Some(dst) = app.doc.object_mut(id) {
             *dst = obj;
         }
@@ -933,6 +960,7 @@ fn image_properties(
     crop: &mut Option<Crop>,
     effects: &mut EffectStack,
     quant: &mut QuantSettings,
+    nearest: &mut bool,
     edited: &mut bool,
     edit_key: &mut Option<CoalesceKey>,
 ) {
@@ -979,35 +1007,48 @@ fn image_properties(
     ui.horizontal(|ui| {
         if ui.small_button("Фото").clicked() {
             *effects = EffectStack::default();
+            *nearest = false;
             *quant = QuantSettings::FloydSteinberg { strength: 1.0 };
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
         }
         if ui.small_button("Текст/документ").clicked() {
             *effects = EffectStack::default();
+            *nearest = false;
             *quant = QuantSettings::Threshold { threshold: 140 };
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
         }
         if ui.small_button("Логотип").clicked() {
             *effects = EffectStack::default();
+            *nearest = false;
             *quant = QuantSettings::Atkinson { strength: 1.0 };
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
         }
         if ui.small_button("Пиксель-арт").clicked() {
             *effects = EffectStack::default();
+            *nearest = true;
             *quant = QuantSettings::Threshold { threshold: 100 };
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
         }
         if ui.small_button("Сброс").clicked() {
             *effects = EffectStack::default();
+            *nearest = false;
             *quant = QuantSettings::default();
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "preset"));
         }
     });
+
+    if ui
+        .checkbox(nearest, "nearest (без сглаживания, для пиксель-арта)")
+        .changed()
+    {
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "nearest"));
+    }
 
     ui.add_space(4.0);
     ui.label(RichText::new("Квантование").strong());
@@ -1160,11 +1201,10 @@ fn effects_sliders(ui: &mut Ui, fx: &mut EffectStack) -> bool {
         .add(egui::Slider::new(&mut fx.gamma, 0.2..=3.0).text("гамма"))
         .changed();
     changed |= ui.checkbox(&mut fx.invert, "инверсия").changed();
-    if fx != &EffectStack::default() {
-        if ui.small_button("Сбросить эффекты").clicked() {
-            *fx = EffectStack::default();
-            changed = true;
-        }
+    if fx != &EffectStack::default() && ui.small_button("Сбросить эффекты").clicked()
+    {
+        *fx = EffectStack::default();
+        changed = true;
     }
     changed
 }
@@ -1271,17 +1311,9 @@ fn text_properties(
             *edit_key = Some(CoalesceKey::new(Some(id), "text-width"));
         }
         if let Some(bw) = &mut text.block_width_dots {
-            let mut w_mm = util::dots_to_mm(*bw, dpi);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut w_mm)
-                        .speed(0.2)
-                        .suffix(" мм")
-                        .range(0.5..=1000.0),
-                )
-                .changed()
-            {
-                *bw = util::mm_to_dots(w_mm, dpi).max(1.0);
+            let mut w = *bw;
+            if length_drag(ui, &mut w, dpi, app.units, 0.2) {
+                *bw = w.max(1.0);
                 *edited = true;
                 *edit_key = Some(CoalesceKey::new(Some(id), "text-width"));
             }
@@ -1365,19 +1397,45 @@ fn preview_text(ui: &Ui, fonts: &mut crate::fonts::FontPreview, family: &str) ->
     RichText::new(family).family(fam)
 }
 
-fn mm_drag(ui: &mut Ui, dots: &mut f32, dpi: f32, speed_mm: f32) -> bool {
-    let mut mm = util::dots_to_mm(*dots, dpi);
-    let r = ui.add(
-        egui::DragValue::new(&mut mm)
-            .speed(speed_mm)
-            .suffix(" мм")
-            .max_decimals(2),
-    );
-    if r.changed() {
-        *dots = util::mm_to_dots(mm, dpi);
-        true
-    } else {
-        false
+fn format_length(dots: f32, dpi: f32, units: Units) -> String {
+    match units {
+        Units::Mm => format!("{:.1} мм", util::dots_to_mm(dots, dpi)),
+        Units::Dots => format!("{dots:.0} px"),
+    }
+}
+
+fn length_drag(ui: &mut Ui, dots: &mut f32, dpi: f32, units: Units, speed_mm: f32) -> bool {
+    match units {
+        Units::Mm => {
+            let mut mm = util::dots_to_mm(*dots, dpi);
+            let r = ui.add(
+                egui::DragValue::new(&mut mm)
+                    .speed(speed_mm)
+                    .suffix(" мм")
+                    .max_decimals(2),
+            );
+            if r.changed() {
+                *dots = util::mm_to_dots(mm, dpi);
+                true
+            } else {
+                false
+            }
+        }
+        Units::Dots => {
+            let mut px = *dots;
+            let r = ui.add(
+                egui::DragValue::new(&mut px)
+                    .speed(1.0)
+                    .suffix(" px")
+                    .max_decimals(1),
+            );
+            if r.changed() {
+                *dots = px;
+                true
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -1425,6 +1483,9 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                 {
                     ui.colored_label(Color32::from_rgb(255, 196, 70), "⚠ очень тёмная область");
                 }
+                ui.separator();
+                ui.selectable_value(&mut app.units, Units::Mm, "мм");
+                ui.selectable_value(&mut app.units, Units::Dots, "точки");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let sel = app.selection.len();
                     if sel > 0 {

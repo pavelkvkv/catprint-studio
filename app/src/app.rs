@@ -20,6 +20,13 @@ use crate::util;
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+}
+
+impl App {
+    /// One frame of UI logic, separated from eframe so headless tests can call it.
+    pub fn tick(&mut self, ctx: &egui::Context) {
         self.handle_printer_events(ctx);
         self.poll_render(ctx);
         self.handle_shortcuts(ctx);
@@ -233,6 +240,7 @@ impl App {
             self.last_render_sig = Some(sig);
             self.renderer.request(RenderRequest {
                 generation: self.render_generation,
+                doc_epoch: self.doc_epoch,
                 doc: self.doc.clone(),
                 params,
             });
@@ -329,13 +337,15 @@ impl App {
 
     pub fn new_project(&mut self) {
         let mut doc = Document::new();
+        doc.paper_profile_id = self.paper.id.clone();
         doc.set_printer_snapshot(
             Some(self.profile.id.clone()),
             self.dpi(),
             self.head_width_dots(),
         );
         self.set_project(doc, None);
-        let _ = std::fs::remove_file(&self.autosave_path);
+        // Never delete the crash-recovery file here: the user may not have seen
+        // the recovery banner yet. It is removed after a successful save.
         self.startup_recovery = None;
         self.toast("Новый проект", false);
     }
@@ -376,6 +386,7 @@ impl App {
             Ok(()) => {
                 self.file_path = Some(path.to_path_buf());
                 self.dirty = false;
+                self.saved_fingerprint = Some(crate::state::fingerprint(&self.doc));
                 let s = path.to_string_lossy().to_string();
                 self.persisted.recent_files.retain(|r| r != &s);
                 self.persisted.recent_files.insert(0, s);
@@ -502,13 +513,28 @@ impl App {
             return;
         }
         let clip = self.clipboard.clone();
+        let mut skipped = 0usize;
         for mut obj in clip {
+            let asset_ok = match &obj.kind {
+                cprint_doc::ObjectKind::Image { asset_id, .. }
+                | cprint_doc::ObjectKind::PixToPix { asset_id, .. } => {
+                    self.doc.asset(*asset_id).is_some()
+                }
+                _ => true,
+            };
+            if !asset_ok {
+                skipped += 1;
+                continue;
+            }
             obj.transform.x += 10.0;
             obj.transform.y += 10.0;
             let id = self.doc.add_object(obj);
             if !self.selection.contains(&id) {
                 self.selection.push(id);
             }
+        }
+        if skipped > 0 {
+            self.toast(format!("Пропущено объектов без ассетов: {skipped}"), true);
         }
         self.record_edit(None);
     }
@@ -530,7 +556,8 @@ impl App {
     pub fn undo(&mut self) {
         if self.history.undo(&mut self.doc) {
             self.selection.retain(|id| self.doc.object(*id).is_some());
-            self.dirty = true;
+            self.adopt_doc_context();
+            self.dirty = self.saved_fingerprint != Some(crate::state::fingerprint(&self.doc));
             self.render_dirty = true;
             self.last_change = Instant::now();
         }
@@ -539,7 +566,8 @@ impl App {
     pub fn redo(&mut self) {
         if self.history.redo(&mut self.doc) {
             self.selection.retain(|id| self.doc.object(*id).is_some());
-            self.dirty = true;
+            self.adopt_doc_context();
+            self.dirty = self.saved_fingerprint != Some(crate::state::fingerprint(&self.doc));
             self.render_dirty = true;
             self.last_change = Instant::now();
         }
@@ -550,8 +578,9 @@ impl App {
     }
 
     pub fn zoom_set(&mut self, zoom: f32) {
-        self.zoom = zoom.clamp(crate::state::ZOOM_MIN, crate::state::ZOOM_MAX);
-        self.pan = egui::Vec2::ZERO;
+        let new = zoom.clamp(crate::state::ZOOM_MIN, crate::state::ZOOM_MAX);
+        self.pan *= new / self.zoom;
+        self.zoom = new;
     }
 
     pub fn zoom_step(&mut self, factor: f32) {
@@ -609,6 +638,7 @@ impl App {
                 crop: None,
                 effects: Default::default(),
                 quant: quant_from_preset(&self.config.config.editor.default_dither),
+                nearest: self.config.config.editor.default_dither == "pixel",
             };
             (tw, th, kind)
         };
@@ -767,6 +797,7 @@ impl App {
             chunk_bytes: self.profile.transport.chunk_bytes,
             chunk_pause: Duration::from_millis(self.profile.transport.chunk_pause_ms),
             width_dots: self.head_width_dots(),
+            disconnect_after: self.config.config.print.disconnect_after_job,
         };
         match cprint_printer::build_job(&raster, &opts) {
             Ok(bytes) => match std::fs::write(&path, bytes) {
@@ -858,4 +889,117 @@ pub fn logical_gray_from_packed(raster: &cprint_doc::PackedRaster) -> image::Gra
         }
     }
     img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn use_temp_xdg() {
+        static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("config"));
+        std::env::set_var("XDG_STATE_HOME", dir.path().join("state"));
+    }
+
+    fn run_frame(ctx: &egui::Context, app: &mut App) {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        ));
+        let _ = ctx.run(input, |ctx| app.tick(ctx));
+    }
+
+    #[test]
+    fn headless_ui_frames_do_not_panic() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(!app.doc.objects.iter().any(|o| o.id == 0));
+
+        // Exercise the editor and property panels with real objects.
+        app.add_text();
+        app.add_shape();
+        app.select_all();
+        for _ in 0..3 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert_eq!(app.doc.objects.len(), 2);
+        assert!(app.selection.len() == 2);
+    }
+
+    #[test]
+    fn packed_roundtrip_matches_logical_layout() {
+        use cprint_render::pack_raster;
+        // 8×2 paper-local image: first row all ink, second row none.
+        let bits = vec![0xFFu8, 0x00];
+        let packed = pack_raster(&bits, 8, 2, 16, 4, 8);
+        let logical = logical_gray_from_packed(&packed);
+        assert_eq!(logical.width(), 16);
+        assert_eq!(logical.height(), 2);
+        // Content sits at the paper offset; the 180° rotation is undone.
+        assert_eq!(logical.get_pixel(4, 0).0[0], 0);
+        assert_eq!(logical.get_pixel(11, 0).0[0], 0);
+        assert_eq!(logical.get_pixel(3, 0).0[0], 255);
+        assert_eq!(logical.get_pixel(12, 0).0[0], 255);
+        assert_eq!(logical.get_pixel(4, 1).0[0], 255);
+    }
+
+    #[test]
+    fn profile_and_paper_switches_are_undoable() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let old_profile = app.profile.id.clone();
+        let old_dpi = app.dpi();
+        let old_paper = app.paper.id.clone();
+
+        app.add_shape();
+        let id = app.primary_selection().unwrap();
+        let before = app.doc.object(id).unwrap().transform;
+
+        let mut p = app.profile.clone();
+        p.id = "test-300dpi".into();
+        p.name = "300 dpi".into();
+        p.head.dpi = 300.0;
+        p.builtin = false;
+        app.config.user_profiles.push(p);
+        app.switch_profile("test-300dpi");
+        assert!((app.dpi() - 300.0).abs() < 0.01);
+        let scaled = app.doc.object(id).unwrap().transform;
+        assert!((scaled.w - before.w * (300.0 / old_dpi)).abs() < 1.0);
+
+        app.undo();
+        assert_eq!(app.profile.id, old_profile);
+        assert!((app.dpi() - old_dpi).abs() < 0.01);
+        let restored = app.doc.object(id).unwrap().transform;
+        assert!(
+            (restored.w - before.w).abs() < 0.01,
+            "geometry restored for old DPI"
+        );
+
+        app.switch_paper("paper-30");
+        assert_eq!(app.paper.id, "paper-30");
+        app.undo();
+        assert_eq!(app.paper.id, old_paper);
+    }
+
+    #[test]
+    fn project_change_clears_clipboard() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_shape();
+        app.copy_selected();
+        assert!(!app.clipboard.is_empty());
+        app.set_project(Document::new(), None);
+        assert!(app.clipboard.is_empty());
+    }
 }

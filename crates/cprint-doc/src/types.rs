@@ -321,6 +321,9 @@ pub enum ObjectKind {
         effects: EffectStack,
         #[serde(default)]
         quant: QuantSettings,
+        /// Resample with nearest-neighbour even for a normal image (pixel art).
+        #[serde(default)]
+        nearest: bool,
     },
     Text(TextObject),
     Shape(ShapeObject),

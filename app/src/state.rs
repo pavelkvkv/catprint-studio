@@ -104,6 +104,7 @@ pub struct App {
 
     pub renderer: RenderWorker,
     pub render_generation: u64,
+    pub doc_epoch: u64,
     pub rendered: Option<RenderOutput>,
     pub rendered_generation: u64,
     pub rendered_packed: Option<PackedRaster>,
@@ -124,18 +125,22 @@ pub struct App {
     pub serial: Option<String>,
     pub product: Option<String>,
     pub temperature: Option<f32>,
+    pub device_error: Option<String>,
     pub last_mac: Option<String>,
     pub discovered: Vec<DiscoveredDevice>,
     pub scanning: bool,
     pub discovery_rx: Option<crossbeam_channel::Receiver<Vec<DiscoveredDevice>>>,
     pub connect_pending: Option<String>,
     pub last_status_query: Option<Instant>,
+    pub pending_print: bool,
 
     pub dialog: Dialog,
     pub settings_tab: SettingsTab,
     pub toasts: Vec<Toast>,
     pub pending_action: Option<PendingAction>,
     pub font_search: String,
+    pub snap_to_dots: bool,
+    pub saved_fingerprint: Option<u64>,
 
     pub file_path: Option<PathBuf>,
     pub dirty: bool,
@@ -174,7 +179,12 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_style(&cc.egui_ctx);
+        Self::new_with_ctx(&cc.egui_ctx)
+    }
+
+    /// UI-facing constructor, also used by headless smoke tests.
+    pub fn new_with_ctx(ctx: &egui::Context) -> Self {
+        configure_style(ctx);
         let config = ConfigStore::load();
         let profiles = config.all_profiles();
         let papers = config.all_papers();
@@ -203,7 +213,22 @@ impl App {
             None
         };
 
-        let doc = Document::new();
+        let units = if config.config.editor.units == "dots" {
+            Units::Dots
+        } else {
+            Units::Mm
+        };
+        let snap_enabled = config.config.editor.snapping;
+        let light_theme = config.config.editor.theme == "light";
+
+        let mut doc = Document::new();
+        doc.paper_profile_id = paper.id.clone();
+        doc.set_printer_snapshot(
+            Some(profile.id.clone()),
+            profile.head.dpi,
+            profile.head.width_dots,
+        );
+        let saved_fingerprint = Some(fingerprint(&doc));
         let history = EditorHistory::new(doc.clone());
 
         let fonts = FontPreview::new();
@@ -221,13 +246,14 @@ impl App {
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             fit_pending: true,
-            units: Units::Mm,
+            units,
             config,
             profile,
             profile_auto: None,
             paper,
             renderer: RenderWorker::spawn(),
             render_generation: 0,
+            doc_epoch: 0,
             rendered: None,
             rendered_generation: 0,
             rendered_packed: None,
@@ -247,17 +273,21 @@ impl App {
             serial: None,
             product: None,
             temperature: None,
+            device_error: None,
             last_mac: persisted.last_mac.clone(),
             discovered: Vec::new(),
             scanning: false,
             discovery_rx: None,
             connect_pending: None,
             last_status_query: None,
+            pending_print: false,
             dialog: Dialog::None,
             settings_tab: SettingsTab::Printers,
             toasts: Vec::new(),
             pending_action: None,
             font_search: String::new(),
+            snap_to_dots: false,
+            saved_fingerprint,
             file_path: None,
             dirty: false,
             last_autosave: Instant::now(),
@@ -278,7 +308,7 @@ impl App {
             show_left: true,
             show_right: true,
             show_grid: false,
-            snap_enabled: true,
+            snap_enabled,
             show_help: false,
             min_text_warn_until: None,
             print_progress: None,
@@ -290,7 +320,9 @@ impl App {
         // Font list from the print pipeline (same families, sorted).
         let book = FontBook::new();
         app.print_font_families = book.families();
-        app.mark_dirty();
+        if light_theme {
+            apply_theme(ctx, false);
+        }
         app
     }
 
@@ -433,10 +465,18 @@ impl App {
             return;
         };
         let old_dpi = self.dpi();
+        let min_text_mm = if old_dpi > 0.0 {
+            self.config.config.editor.min_text_height_dots / crate::util::dots_per_mm(old_dpi)
+        } else {
+            1.5
+        };
         self.profile = new_profile;
         self.config.config.active_profile_id = Some(self.profile.id.clone());
         if (self.dpi() - old_dpi).abs() > 0.01 {
             let scale = self.dpi() / old_dpi;
+            // The editor limit is defined in millimetres (spec §2.4).
+            self.config.config.editor.min_text_height_dots =
+                min_text_mm * crate::util::dots_per_mm(self.dpi());
             for obj in &mut self.doc.objects {
                 obj.transform.x *= scale;
                 obj.transform.y *= scale;
@@ -491,6 +531,7 @@ impl App {
             return;
         };
         self.paper = new_paper;
+        self.doc.paper_profile_id = self.paper.id.clone();
         self.config.config.active_paper_profile_id = Some(self.paper.id.clone());
         let _ = self.config.save();
         self.fit_pending = true;
@@ -619,6 +660,8 @@ impl App {
         if let Some(svc) = &self.printer {
             if matches!(self.printer_state, PrinterState::Ready) {
                 svc.send(cprint_printer::PrinterCommand::QueryStatus);
+                svc.send(cprint_printer::PrinterCommand::QueryTemperature);
+                svc.send(cprint_printer::PrinterCommand::QueryError);
                 self.last_status_query = Some(Instant::now());
             }
         }
@@ -644,6 +687,7 @@ impl App {
                 chunk_bytes: self.profile.transport.chunk_bytes,
                 chunk_pause: Duration::from_millis(self.profile.transport.chunk_pause_ms),
                 width_dots: self.head_width_dots(),
+                disconnect_after: self.config.config.print.disconnect_after_job,
             };
             svc.send(cprint_printer::PrinterCommand::Print { raster, opts });
             self.print_progress = Some((0, self.doc.canvas_height_dots));
@@ -652,6 +696,20 @@ impl App {
         } else {
             false
         }
+    }
+
+    /// UI gate: printer ready, preview fresh, no thermal/device error, ink present.
+    pub fn can_print_now(&self) -> bool {
+        matches!(self.printer_state, PrinterState::Ready)
+            && !self.render_dirty
+            && !self.render_busy
+            && self.temperature.map(|t| t <= 60.0).unwrap_or(true)
+            && self.device_error.is_none()
+            && self
+                .rendered_packed
+                .as_ref()
+                .map(|r| !r.is_empty())
+                .unwrap_or(false)
     }
 
     pub fn cancel_print(&mut self) {
@@ -716,10 +774,15 @@ impl App {
                         self.save_state_file();
                     }
                     self.connect_pending = None;
+                    if self.pending_print {
+                        self.pending_print = false;
+                        self.request_print();
+                    }
                     if let Some(svc) = &self.printer {
                         svc.send(cprint_printer::PrinterCommand::QuerySerial);
                         svc.send(cprint_printer::PrinterCommand::QueryProduct);
                         svc.send(cprint_printer::PrinterCommand::QueryTemperature);
+                        svc.send(cprint_printer::PrinterCommand::QueryError);
                     }
                     self.query_status();
                 }
@@ -804,6 +867,12 @@ impl App {
             PrinterEvent::Info(msg) => {
                 tracing::info!("{msg}");
             }
+            PrinterEvent::DeviceError(err) => {
+                if let Some(text) = &err {
+                    self.toast(format!("Ошибка принтера: {text}"), true);
+                }
+                self.device_error = err;
+            }
             PrinterEvent::Temperature(t) => {
                 self.temperature = Some(t);
                 if t > 60.0 {
@@ -842,12 +911,51 @@ impl App {
         }
     }
 
+    /// Adopts only the paper profile (canvas width) of a loaded document.
+    pub fn adopt_paper_from_doc(&mut self) {
+        let paper_id = self.doc.paper_profile_id.clone();
+        if let Some(p) = self
+            .config
+            .all_papers()
+            .into_iter()
+            .find(|p| p.id == paper_id)
+        {
+            self.paper = p;
+            self.config.config.active_paper_profile_id = Some(paper_id);
+        }
+    }
+
+    /// Restores the profile/paper context stored in the document snapshot
+    /// (used after undo/redo; never rescales geometry).
+    pub fn adopt_doc_context(&mut self) {
+        let paper_id = self.doc.paper_profile_id.clone();
+        if let Some(p) = self
+            .config
+            .all_papers()
+            .into_iter()
+            .find(|p| p.id == paper_id)
+        {
+            self.paper = p;
+            self.config.config.active_paper_profile_id = Some(paper_id);
+        }
+        if let Some(pid) = self.doc.printer_profile_id.clone() {
+            if let Some(np) = self.config.all_profiles().into_iter().find(|p| p.id == pid) {
+                self.profile = np;
+                self.config.config.active_profile_id = Some(pid);
+            }
+        }
+    }
+
     pub fn set_project(&mut self, doc: Document, path: Option<PathBuf>) {
+        self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        self.clipboard.clear();
         self.doc = doc;
+        self.adopt_paper_from_doc();
         self.history = EditorHistory::new(self.doc.clone());
         self.selection.clear();
         self.file_path = path.clone();
         self.dirty = false;
+        self.saved_fingerprint = Some(fingerprint(&self.doc));
         self.render_dirty = true;
         self.fit_pending = true;
         if let Some(p) = path {
@@ -871,6 +979,30 @@ pub fn state_file_path() -> PathBuf {
     state_dir().join("state.json")
 }
 
+pub fn apply_theme(ctx: &egui::Context, dark: bool) {
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = if dark {
+        egui::Color32::from_rgb(24, 25, 28)
+    } else {
+        egui::Color32::from_rgb(238, 238, 240)
+    };
+    visuals.window_fill = if dark {
+        egui::Color32::from_rgb(30, 31, 35)
+    } else {
+        egui::Color32::from_rgb(248, 248, 250)
+    };
+    visuals.extreme_bg_color = if dark {
+        egui::Color32::from_rgb(16, 17, 19)
+    } else {
+        egui::Color32::from_rgb(255, 255, 255)
+    };
+    ctx.set_visuals(visuals);
+}
+
 fn configure_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = egui::Color32::from_rgb(24, 25, 28);
@@ -885,4 +1017,15 @@ fn configure_style(ctx: &egui::Context) {
         o.tessellation_options.feathering = true;
     });
     let _ = Arc::new(());
+}
+
+/// Cheap fingerprint of the document metadata (asset bytes are skipped by serde).
+pub fn fingerprint(doc: &Document) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match serde_json::to_vec(doc) {
+        Ok(bytes) => bytes.hash(&mut hasher),
+        Err(_) => 0u64.hash(&mut hasher),
+    }
+    hasher.finish()
 }
