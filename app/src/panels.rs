@@ -172,6 +172,21 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                         app.request_open();
                         ui.close();
                     }
+                    let recent = app.persisted.recent_files.clone();
+                    if !recent.is_empty() {
+                        ui.menu_button("Недавние", |ui| {
+                            for r in recent {
+                                let label = std::path::Path::new(&r)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| r.clone());
+                                if ui.button(label).on_hover_text(&r).clicked() {
+                                    app.request_open_path(Some(std::path::PathBuf::from(&r)));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
                     ui.separator();
                     if ui.button("Сохранить\tCtrl+S").clicked() {
                         app.save();
@@ -706,8 +721,18 @@ fn paper_properties(app: &mut App, ui: &mut Ui) {
         let w = app.paper_width_dots() as f32;
         let h = app.doc.canvas_height_dots as f32;
         if app.doc.fit_all_into(w, h) {
+            let text_ids: Vec<u64> = app
+                .doc
+                .objects
+                .iter()
+                .filter(|o| matches!(&o.kind, ObjectKind::Text(_)))
+                .map(|o| o.id)
+                .collect();
+            for id in text_ids {
+                app.sync_text_bounds(id);
+            }
             app.record_edit(None);
-            app.toast("Объекты сдвинуты внутрь области печати", false);
+            app.toast("Объекты вписаны в область печати", false);
         }
     }
     let outside = app
@@ -1456,7 +1481,19 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                 ));
                 ui.separator();
                 let mm = util::tape_length_mm(app.doc.canvas_height_dots, app.dpi());
-                ui.label(format!("лента ≈ {:.1} см", mm / 10.0));
+                if let Some((sent, total)) = app.print_progress {
+                    let pct = if total > 0 {
+                        sent as f32 * 100.0 / total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.label(format!(
+                        "печать: {sent}/{total} строк ({pct:.0}%), {:.1} см",
+                        util::tape_length_mm(sent, app.dpi()) / 10.0
+                    ));
+                } else {
+                    ui.label(format!("лента ≈ {:.1} см", mm / 10.0));
+                }
                 ui.separator();
                 let outside = app
                     .doc

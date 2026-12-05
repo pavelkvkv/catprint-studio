@@ -1,7 +1,7 @@
 //! eframe application: frame loop, shortcuts, file/clipboard actions,
 //! background render scheduling and printer event plumbing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cprint_doc::{
@@ -91,6 +91,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::N))) {
             self.request_new();
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::P))) {
+            self.open_print_dialog();
+        }
         if text_focus {
             return;
         }
@@ -145,9 +148,6 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::L))) {
             self.show_left = !self.show_left;
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::P))) {
-            self.open_print_dialog();
         }
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl, Key::Num0))) {
             self.zoom_fit();
@@ -249,7 +249,12 @@ impl App {
         );
         if self.last_render_sig != Some(sig) {
             self.render_dirty = true;
-            self.last_change = Instant::now();
+            // Only a *change* of parameters restarts the debounce window; the
+            // initial signature (None) must not delay the first preview.
+            if self.last_render_sig.is_some() {
+                self.last_change = Instant::now();
+            }
+            self.last_render_sig = Some(sig);
         }
         if self.render_dirty && !self.render_busy {
             let elapsed = self.last_change.elapsed();
@@ -316,11 +321,19 @@ impl App {
     }
 
     pub fn request_open(&mut self) {
+        self.request_open_path(None);
+    }
+
+    pub fn request_open_path(&mut self, path: Option<PathBuf>) {
         if self.dirty {
             self.pending_action = Some(PendingAction::Open);
+            self.pending_path = path;
             self.dialog = Dialog::ConfirmDiscard;
         } else {
-            self.open_dialog_now();
+            match path {
+                Some(p) => self.open_path(&p),
+                None => self.open_dialog_now(),
+            }
         }
     }
 
@@ -341,7 +354,10 @@ impl App {
         self.dialog = Dialog::None;
         match action {
             PendingAction::New => self.new_project(),
-            PendingAction::Open => self.open_dialog_now(),
+            PendingAction::Open => match self.pending_path.take() {
+                Some(p) => self.open_path(&p),
+                None => self.open_dialog_now(),
+            },
             PendingAction::Quit => self.exit_after_save = true,
         }
     }
@@ -354,7 +370,10 @@ impl App {
         self.dialog = Dialog::None;
         match action {
             PendingAction::New => self.new_project(),
-            PendingAction::Open => self.open_dialog_now(),
+            PendingAction::Open => match self.pending_path.take() {
+                Some(p) => self.open_path(&p),
+                None => self.open_dialog_now(),
+            },
             PendingAction::Quit => self.exit_after_save = true,
         }
     }
@@ -417,6 +436,7 @@ impl App {
                 self.persisted.recent_files.truncate(8);
                 self.save_state_file();
                 let _ = std::fs::remove_file(&self.autosave_path);
+                self.startup_recovery = None;
                 self.toast(format!("Сохранено: {}", path.display()), false);
                 true
             }
@@ -434,8 +454,23 @@ impl App {
         else {
             return;
         };
-        match cprint_doc::load_project(&path) {
+        self.open_path(&path);
+    }
+
+    pub fn open_path(&mut self, path: &Path) {
+        match cprint_doc::load_project(path) {
             Ok(doc) => {
+                if let Some(saved_width) = doc.printer_width_dots {
+                    if saved_width != self.head_width_dots() {
+                        self.toast(
+                            format!(
+                                "Проект сохранён для ширины {saved_width} точек, активный профиль — {}",
+                                self.head_width_dots()
+                            ),
+                            false,
+                        );
+                    }
+                }
                 if let Some(saved_dpi) = doc.printer_dpi {
                     if (saved_dpi - self.dpi()).abs() > 0.5 {
                         self.toast(
@@ -448,7 +483,8 @@ impl App {
                         );
                     }
                 }
-                self.set_project(doc, Some(path));
+                self.set_project(doc, Some(path.to_path_buf()));
+                self.startup_recovery = None;
                 self.toast("Проект открыт", false);
             }
             Err(err) => self.toast(format!("Не удалось открыть проект: {err}"), true),
@@ -872,6 +908,21 @@ impl App {
             }
             self.window_size_applied = true;
         }
+        let file_name = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Без имени".to_string());
+        let title = format!(
+            "{}{} — CatPrint Studio",
+            file_name,
+            if self.dirty { " *" } else { "" }
+        );
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
         // Record window size for the next run.
         let size = ctx.input(|i| i.screen_rect().size());
         if size.x > 100.0 && size.y > 100.0 {
@@ -1025,5 +1076,54 @@ mod tests {
         assert!(!app.clipboard.is_empty());
         app.set_project(Document::new(), None);
         assert!(app.clipboard.is_empty());
+    }
+
+    #[test]
+    fn image_renders_end_to_end() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let img = image::GrayImage::from_pixel(3, 3, image::Luma([0]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        app.add_image_bytes(png, "dark.png".into(), false);
+        assert_eq!(app.doc.assets.len(), 1);
+        for _ in 0..8 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let rendered = app.rendered.as_ref().expect("render result");
+        assert!(!rendered.packed.is_empty());
+        assert!(app.rendered_packed.is_some());
+        assert!(app.render_error.is_none());
+    }
+
+    #[test]
+    fn all_dialogs_render_without_panic() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_text();
+        app.add_shape();
+        run_frame(&ctx, &mut app);
+
+        for tab in [
+            crate::state::SettingsTab::Printers,
+            crate::state::SettingsTab::Paper,
+            crate::state::SettingsTab::Printing,
+            crate::state::SettingsTab::Editor,
+            crate::state::SettingsTab::Output,
+        ] {
+            app.settings_tab = tab;
+            app.dialog = Dialog::Settings;
+            run_frame(&ctx, &mut app);
+        }
+        app.dialog = Dialog::Print;
+        run_frame(&ctx, &mut app);
+        app.dialog = Dialog::About;
+        run_frame(&ctx, &mut app);
+        app.dialog = Dialog::None;
     }
 }

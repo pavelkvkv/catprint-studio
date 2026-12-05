@@ -187,6 +187,8 @@ mod rfcomm {
         mac: String,
         channel: u8,
         timeout: Duration,
+        connect_timeout: Duration,
+        write_timeout: Duration,
         fd: Option<libc::c_int>,
     }
 
@@ -196,6 +198,25 @@ mod rfcomm {
                 mac: mac.into(),
                 channel,
                 timeout,
+                connect_timeout: timeout,
+                write_timeout: timeout,
+                fd: None,
+            }
+        }
+
+        /// Per-profile timeouts (spec §7.1).
+        pub fn with_timeouts(
+            mac: impl Into<String>,
+            channel: u8,
+            connect_timeout: Duration,
+            write_timeout: Duration,
+        ) -> Self {
+            Self {
+                mac: mac.into(),
+                channel,
+                timeout: write_timeout,
+                connect_timeout,
+                write_timeout,
                 fd: None,
             }
         }
@@ -221,8 +242,8 @@ mod rfcomm {
         }
 
         fn configure_and_connect(&self, fd: libc::c_int) -> Result<libc::c_int, TransportError> {
-            set_socket_timeout(fd, libc::SO_SNDTIMEO, WRITE_TIMEOUT)?;
-            set_socket_timeout(fd, libc::SO_RCVTIMEO, CONNECT_TIMEOUT)?;
+            set_socket_timeout(fd, libc::SO_SNDTIMEO, self.write_timeout)?;
+            set_socket_timeout(fd, libc::SO_RCVTIMEO, self.connect_timeout)?;
 
             let mut address: SockaddrRc = unsafe { std::mem::zeroed() };
             address.rc_family = AF_BLUETOOTH as libc::sa_family_t;

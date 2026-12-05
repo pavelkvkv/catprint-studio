@@ -1,7 +1,7 @@
 //! Application state, profile/paper selection and persistence glue.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cprint_config::{
@@ -119,6 +119,7 @@ pub struct App {
     pub render_error: Option<String>,
 
     pub printer: Option<PrinterService>,
+    pub transport_timeouts: Arc<Mutex<(u64, u64)>>,
     pub printer_state: PrinterState,
     pub status: Option<StatusInfo>,
     pub status_at: Option<Instant>,
@@ -138,6 +139,7 @@ pub struct App {
     pub settings_tab: SettingsTab,
     pub toasts: Vec<Toast>,
     pub pending_action: Option<PendingAction>,
+    pub pending_path: Option<PathBuf>,
     pub font_search: String,
     pub snap_to_dots: bool,
     pub saved_fingerprint: Option<u64>,
@@ -177,6 +179,7 @@ pub struct App {
     pub window_size_applied: bool,
     pub tick_logged: bool,
     pub frame_done_logged: bool,
+    pub last_title: String,
 }
 
 impl App {
@@ -239,8 +242,18 @@ impl App {
         let font_families = fonts.families().to_vec();
 
         tracing::info!("starting printer service");
-        let printer = PrinterService::spawn(|mac, channel| {
-            Box::new(RfcommTransport::new(mac, channel, Duration::from_secs(10)))
+        let transport_timeouts = Arc::new(Mutex::new((10_000u64, 5_000u64)));
+        let timeouts_for_factory = Arc::clone(&transport_timeouts);
+        let printer = PrinterService::spawn(move |mac, channel| {
+            let (connect_ms, write_ms) = *timeouts_for_factory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Box::new(RfcommTransport::with_timeouts(
+                mac,
+                channel,
+                Duration::from_millis(connect_ms),
+                Duration::from_millis(write_ms),
+            ))
         });
 
         let mut app = Self {
@@ -272,6 +285,7 @@ impl App {
             print_tex_step: 1,
             render_error: None,
             printer: Some(printer),
+            transport_timeouts,
             printer_state: PrinterState::Disconnected,
             status: None,
             status_at: None,
@@ -290,6 +304,7 @@ impl App {
             settings_tab: SettingsTab::Printers,
             toasts: Vec::new(),
             pending_action: None,
+            pending_path: None,
             font_search: String::new(),
             snap_to_dots: false,
             saved_fingerprint,
@@ -323,6 +338,7 @@ impl App {
             window_size_applied: false,
             tick_logged: false,
             frame_done_logged: false,
+            last_title: String::new(),
         };
         // Font list from the print pipeline (same families, sorted).
         let book = FontBook::new();
@@ -358,7 +374,12 @@ impl App {
     // Geometry / active profile
     // ------------------------------------------------------------------
     pub fn dpi(&self) -> f32 {
-        self.profile.head.dpi
+        let d = self.profile.head.dpi;
+        if d.is_finite() && d > 1.0 {
+            d
+        } else {
+            203.0
+        }
     }
 
     pub fn dots_per_mm(&self) -> f32 {
@@ -488,12 +509,31 @@ impl App {
             for obj in &mut self.doc.objects {
                 obj.transform.x *= scale;
                 obj.transform.y *= scale;
-                obj.transform.w *= scale;
-                obj.transform.h *= scale;
-                if let cprint_doc::ObjectKind::Text(t) = &mut obj.kind {
-                    t.height_dots *= scale;
-                    if let Some(w) = &mut t.block_width_dots {
-                        *w *= scale;
+                match &mut obj.kind {
+                    cprint_doc::ObjectKind::Text(t) => {
+                        t.height_dots *= scale;
+                        if let Some(w) = &mut t.block_width_dots {
+                            *w *= scale;
+                        }
+                    }
+                    cprint_doc::ObjectKind::Shape(shape) => {
+                        obj.transform.w *= scale;
+                        obj.transform.h *= scale;
+                        shape.stroke_dots *= scale;
+                    }
+                    cprint_doc::ObjectKind::PixToPix {
+                        asset_id,
+                        scale: px,
+                    } => {
+                        // Pixel art stays 1 source pixel = 1 printer dot.
+                        if let Some(asset) = self.doc.assets.get(asset_id) {
+                            obj.transform.w = (asset.width * *px) as f32;
+                            obj.transform.h = (asset.height * *px) as f32;
+                        }
+                    }
+                    cprint_doc::ObjectKind::Image { .. } => {
+                        obj.transform.w *= scale;
+                        obj.transform.h *= scale;
                     }
                 }
             }
@@ -510,6 +550,15 @@ impl App {
                 ),
                 false,
             );
+        }
+        // Keep the printable width in millimetres when the head DPI changes.
+        {
+            let mut p = self.paper.clone();
+            let head = self.head_width_dots();
+            let dots = (p.print_area_mm * crate::util::dots_per_mm(self.dpi())).round() as u32;
+            p.print_area_dots = dots.clamp(8, head);
+            p.print_area_mm = crate::util::dots_to_mm(p.print_area_dots as f32, self.dpi());
+            self.paper = p;
         }
         // Keep the active paper valid for the new device.
         let papers = self.papers_for_active();
@@ -604,6 +653,12 @@ impl App {
             }
         }
         self.connect_pending = Some(mac.to_string());
+        if let Ok(mut slot) = self.transport_timeouts.lock() {
+            *slot = (
+                self.profile.transport.connect_timeout_ms,
+                self.profile.transport.write_timeout_ms,
+            );
+        }
         self.printer_state = PrinterState::Connecting;
         if let Some(svc) = &self.printer {
             svc.send(cprint_printer::PrinterCommand::Connect {

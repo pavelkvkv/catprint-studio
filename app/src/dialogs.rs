@@ -432,11 +432,27 @@ fn printers_tab(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let discovered = app.discovered.clone();
+    let all_profiles = app.config.all_profiles();
     for dev in &discovered {
         ui.horizontal(|ui| {
-            let matched = app.device_matches(dev);
-            let mark = if matched { "●" } else { "○" };
-            ui.label(format!("{mark} {}  {}", dev.name, dev.mac));
+            let identity = cprint_config::DeviceIdentity {
+                mac: Some(dev.mac.clone()),
+                name: Some(dev.name.clone()),
+                public_id: None,
+                sv: None,
+            };
+            let matched_profile = cprint_config::match_device(&all_profiles, &identity)
+                .and_then(|m| all_profiles.iter().find(|p| p.id == m.profile_id).cloned());
+            let mark = if matched_profile.is_some() {
+                "●"
+            } else {
+                "○"
+            };
+            let profile_hint = matched_profile
+                .as_ref()
+                .map(|p| format!(" → {}", p.name))
+                .unwrap_or_default();
+            ui.label(format!("{mark} {}  {}{profile_hint}", dev.name, dev.mac));
             if ui.small_button("Подключить").clicked() {
                 app.connect_to(&dev.mac, Some(dev.name.clone()));
             }

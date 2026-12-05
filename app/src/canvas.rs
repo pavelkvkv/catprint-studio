@@ -649,6 +649,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     }
 
+    // Yellow outline for objects clipped by the paper area.
+    for obj in &app.doc.objects {
+        if !obj.visible {
+            continue;
+        }
+        let (x0, y0, x1, y1) = obj.transform.rotated_bounds();
+        let clipped = x0 < 0.0
+            || y0 < 0.0
+            || x1 > app.paper_width_dots() as f32
+            || y1 > app.doc.canvas_height_dots as f32;
+        if clipped {
+            let pts: Vec<Pos2> = rotated_rect(&obj.transform)
+                .iter()
+                .map(|p| to_screen(*p))
+                .collect();
+            painter.add(egui::Shape::closed_line(
+                pts,
+                Stroke::new(1.5_f32, Color32::from_rgb(255, 196, 70)),
+            ));
+        }
+    }
+
     // Selection outlines.
     for id in &app.selection {
         if let Some(obj) = app.doc.object(*id) {
