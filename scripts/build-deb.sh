@@ -8,6 +8,7 @@ set -euo pipefail
 
 ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$ROOT"
+umask 022
 
 VERSION="$("$ROOT/scripts/version.sh" version)"
 BUILD="$("$ROOT/scripts/version.sh" build)"
@@ -42,6 +43,10 @@ fi
 
 install -Dm644 "$ROOT/packaging/catprint-studio.desktop" \
   "$STAGE/usr/share/applications/catprint-studio.desktop"
+for size in 16 24 32 48 64 128 256 512; do
+  install -Dm644 "$ROOT/packaging/icons/hicolor/${size}x${size}/apps/catprint-studio.png" \
+    "$STAGE/usr/share/icons/hicolor/${size}x${size}/apps/catprint-studio.png"
+done
 install -Dm644 "$ROOT/packaging/icons/catprint-studio.svg" \
   "$STAGE/usr/share/icons/hicolor/scalable/apps/catprint-studio.svg"
 install -Dm644 "$ROOT/packaging/application-x-cprint.xml" \
@@ -70,7 +75,7 @@ Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $INSTALLED_SIZE
 Depends: libc6, libgcc-s1
-Recommends: bluez, libvulkan1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0, fonts-dejavu-core
+Recommends: bluez, libvulkan1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0, fonts-dejavu-core, hicolor-icon-theme
 Section: graphics
 Priority: optional
 Homepage: https://github.com/$REPO
@@ -91,6 +96,9 @@ if command -v update-mime-database >/dev/null 2>&1; then
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi
 exit 0
 EOF
