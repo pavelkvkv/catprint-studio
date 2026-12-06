@@ -131,6 +131,30 @@ app (catprint-studio)  — eframe UI, холст, панели, диалоги, 
 - `$XDG_STATE_HOME/catprint-studio/` — `state.json` (окно, недавние файлы,
   последний MAC), автосохранение `autosave.cprint`, лог `catprint-studio.log`.
 
+## Debian-пакет и релизы
+
+```bash
+# .deb в dist/
+scripts/build-deb.sh
+# результат: dist/catprint-studio_X.Y.Z-N_amd64.deb
+
+# установка пакета
+sudo apt install ./dist/catprint-studio_*_amd64.deb
+```
+
+Версия — SemVer в `Cargo.toml`, номер сборки — в `BUILD_NUMBER`;
+
+```bash
+scripts/version.sh current
+scripts/version.sh bump patch|minor|major
+scripts/release.sh --bump minor   # тесты, .deb, commit, tag, push, GitHub Release
+```
+
+Релизы публикуются в личный репозиторий `pavelkvkv/catprint-studio` (private
+по умолчанию) с вложением `.deb` и `.sha256`. Токен берётся из git credential
+store или `GH_TOKEN`; подробности и правила выбора major/minor/patch — в
+[CLAUDE.md](CLAUDE.md).
+
 ## Тесты
 
 ```bash
