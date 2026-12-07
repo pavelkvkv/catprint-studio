@@ -382,6 +382,10 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                         app.dialog = Dialog::Settings;
                         ui.close();
                     }
+                    if ui.button("Калибровка…").clicked() {
+                        app.open_calibration();
+                        ui.close();
+                    }
                     if ui.button("Подключить принтер").clicked() {
                         app.connect_last();
                         ui.close();
@@ -1646,9 +1650,16 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                     } else {
                         0.0
                     };
+                    let design_rows = if app.print_design_rows > 0 {
+                        app.print_design_rows
+                    } else {
+                        app.doc.canvas_height_dots
+                    };
+                    let sent_design = util::progress_design_rows(design_rows, sent, total);
+                    let sent_mm = util::tape_length_mm(sent_design, app.dpi());
                     ui.label(format!(
                         "печать: {sent}/{total} строк ({pct:.0}%), {:.1} см",
-                        util::tape_length_mm(sent, app.dpi()) / 10.0
+                        sent_mm / 10.0
                     ));
                 } else {
                     ui.label(format!("лента ≈ {:.1} см", mm / 10.0));

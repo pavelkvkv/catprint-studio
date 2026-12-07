@@ -4,12 +4,14 @@
 //! printer-buffer order. Everything sent to the device is built from that
 //! raster without re-rendering it.
 
+pub mod calibration;
 pub mod encoder;
 mod error;
 pub mod proto;
 pub mod service;
 pub mod transport;
 
+pub use calibration::{resample_rows, FEED_SCALE_MAX, FEED_SCALE_MIN};
 pub use encoder::{BwEncoder, EncoderInput, GrayEncoder, OutputEncoder, GRAY_ROW_CMD};
 pub use error::{JobError, TransportError};
 pub use proto::{

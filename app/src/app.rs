@@ -923,7 +923,7 @@ impl App {
         else {
             return;
         };
-        let img = logical_gray_from_packed(&raster);
+        let img = logical_gray_from_packed(&self.calibrated_raster(&raster));
         match img.save(&path) {
             Ok(()) => self.toast(format!("Экспорт PNG: {}", path.display()), false),
             Err(err) => self.toast(format!("Ошибка экспорта: {err}"), true),
@@ -942,14 +942,8 @@ impl App {
         else {
             return;
         };
-        let opts = cprint_printer::JobOptions {
-            density: self.config.config.print.density,
-            feed_lines: self.config.config.print.feed_lines,
-            chunk_bytes: self.profile.transport.chunk_bytes,
-            chunk_pause: Duration::from_millis(self.profile.transport.chunk_pause_ms),
-            width_dots: self.head_width_dots(),
-            disconnect_after: self.config.config.print.disconnect_after_job,
-        };
+        let raster = self.calibrated_raster(&raster);
+        let opts = self.job_options(self.config.config.print.disconnect_after_job);
         match cprint_printer::build_job(&raster, &opts) {
             Ok(bytes) => match std::fs::write(&path, bytes) {
                 Ok(()) => self.toast(format!("Экспорт .bin: {}", path.display()), false),
@@ -1692,9 +1686,182 @@ mod tests {
         }
         app.dialog = Dialog::Print;
         run_frame(&ctx, &mut app);
+        app.open_calibration();
+        for stage in crate::calibration::CalibrationStage::ALL {
+            app.calibration.stage = stage;
+            run_frame(&ctx, &mut app);
+        }
         app.dialog = Dialog::About;
         run_frame(&ctx, &mut app);
         app.dialog = Dialog::None;
+    }
+
+    #[test]
+    fn calibration_margins_override_the_paper_preset_and_persist() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.switch_paper("paper-30");
+        assert_eq!(app.paper_width_dots(), 192);
+
+        app.calibration = crate::calibration::CalibrationWizard {
+            paper_width_mm: 30.0,
+            left_mm: 3.0,
+            right_mm: 3.0,
+            safety_mm: 1.0,
+            ..crate::calibration::CalibrationWizard::default()
+        };
+        let undo_before = app.history.undo_len();
+        let dirty_before = app.dirty;
+        app.apply_paper_calibration();
+        assert_eq!(
+            app.history.undo_len(),
+            undo_before,
+            "device calibration is not a document edit"
+        );
+        assert_eq!(
+            app.dirty, dirty_before,
+            "calibration does not dirty the project"
+        );
+
+        // 30 mm tape with 1 mm safety margins: 28 mm = 224 dots at 203 dpi.
+        assert_eq!(app.paper_width_dots(), 224);
+        assert_eq!(app.paper_offset_dots(), 80);
+        assert_eq!(app.render_params().paper_width_dots, 224);
+        assert_eq!(app.render_params().paper_offset_dots, 80);
+        let saved = app
+            .config
+            .user_profiles
+            .iter()
+            .find(|profile| profile.id == app.profile.id)
+            .expect("calibration creates a user override");
+        let paper = saved.calibration.paper("paper-30").expect("paper entry");
+        assert!((paper.width_mm - 28.0).abs() < 0.001);
+        // 192 preset dots at 203 dpi are 24.02 mm, not exactly 24 mm.
+        assert!((paper.offset_mm - 10.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn applying_margins_reanchors_inputs_and_requires_new_samples() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.switch_paper("paper-30");
+        app.calibration = crate::calibration::CalibrationWizard {
+            paper_width_mm: 30.0,
+            left_mm: 3.0,
+            right_mm: 3.0,
+            safety_mm: 1.0,
+            printed: [true, true, true],
+            ..crate::calibration::CalibrationWizard::default()
+        };
+        app.apply_paper_calibration();
+        // The frame and the stagger card belong to the old geometry.
+        assert!(!app.calibration.printed[0]);
+        assert!(!app.calibration.printed[2]);
+        // The vertical feed ruler does not depend on the strip width.
+        assert!(app.calibration.printed[1]);
+        // Inputs now describe the new strip, so an immediate mismatch check
+        // does not compare old readings with new geometry.
+        assert!(app.margins_mismatch_mm() < 2.0);
+        assert_eq!(app.paper_width_dots(), 224);
+    }
+
+    #[test]
+    fn resetting_margins_reanchors_inputs_and_locks_apply() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.switch_paper("paper-30");
+        let mut profile = app.profile.clone();
+        profile
+            .calibration
+            .set_paper("paper-30", cprint_config::PaperCalibration::new(10.0, 28.0));
+        app.profile = profile;
+        assert_eq!(app.paper_width_dots(), 224);
+
+        app.open_calibration();
+        app.calibration.printed = [true, true, true];
+        app.reset_paper_calibration();
+
+        assert!(!app.calibration.printed[0]);
+        assert!(!app.calibration.printed[2]);
+        assert_eq!(app.paper_width_dots(), 192);
+        // left/right are rebuilt for the preset frame (12 mm each side).
+        assert!((app.calibration.left_mm - 3.0).abs() < 0.05);
+        assert!(app.computed_paper_calibration().is_some());
+    }
+
+    #[test]
+    fn calibration_wizard_reopens_with_the_measured_tape_width() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let mut profile = app.profile.clone();
+        profile.calibration.set_paper(
+            "paper-57",
+            cprint_config::PaperCalibration::new(0.0, 48.0).with_paper_width(56.1),
+        );
+        app.profile = profile;
+        app.open_calibration();
+        assert!((app.calibration.paper_width_mm - 56.1).abs() < 0.001);
+    }
+
+    #[test]
+    fn every_calibration_pattern_is_a_valid_printable_raster() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        for stage in crate::calibration::CalibrationStage::ALL {
+            app.calibration.stage = stage;
+            let raster = app.calibration_pattern().expect("pattern");
+            assert_eq!(raster.width_dots(), app.head_width_dots());
+            assert!(!raster.is_empty(), "{stage:?} must contain ink");
+            cprint_printer::validate_raster(&raster, app.head_width_dots())
+                .unwrap_or_else(|err| panic!("{stage:?}: {err}"));
+            let corrected = app.calibrated_raster(&raster);
+            cprint_printer::validate_raster(&corrected, app.head_width_dots())
+                .unwrap_or_else(|err| panic!("{stage:?} corrected: {err}"));
+        }
+    }
+
+    #[test]
+    fn feed_calibration_stretches_the_raster_before_sending() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let logical = cprint_doc::PackedRaster::new(1, 4, vec![4, 3, 2, 1]).unwrap();
+        app.profile.calibration.feed_scale = 1.25;
+        let stretched = app.calibrated_raster(&logical);
+        assert_eq!(stretched.height_rows, 5);
+        assert_eq!(stretched.width_bytes, logical.width_bytes);
+        assert_eq!(stretched.data, vec![4, 3, 2, 1, 1]);
+
+        app.profile.calibration.feed_scale = 1.0;
+        assert_eq!(app.calibrated_raster(&logical), logical);
+    }
+
+    #[test]
+    fn stagger_calibration_is_saved_to_the_profile() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.calibration.stagger = cprint_config::StaggerPhase::OddHigher;
+        app.apply_stagger();
+        assert_eq!(
+            app.profile.calibration.stagger,
+            cprint_config::StaggerPhase::OddHigher
+        );
+        let saved = app
+            .config
+            .user_profiles
+            .iter()
+            .find(|profile| profile.id == app.profile.id)
+            .expect("user override");
+        assert_eq!(
+            saved.calibration.stagger,
+            cprint_config::StaggerPhase::OddHigher
+        );
     }
 
     #[test]

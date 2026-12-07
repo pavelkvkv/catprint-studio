@@ -4,6 +4,7 @@
 //! 1-bit raster sent to the printer. The printable paper strip is masked at the
 //! last step, so no object can ever leak dots outside the head's safe area.
 
+pub mod calibration;
 pub mod dither;
 pub mod effects;
 pub mod error;
@@ -14,6 +15,7 @@ pub mod resize;
 pub mod shape;
 pub mod text;
 
+pub use calibration::{feed_pattern, margins_pattern, stagger_pattern, PatternGeometry};
 pub use dither::{quantize, quantize_at};
 pub use effects::apply_effects;
 pub use error::RenderError;

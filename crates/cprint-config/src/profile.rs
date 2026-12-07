@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::calibration::CalibrationConfig;
+
 /// Rule used to bind a discovered device to a profile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -280,6 +282,8 @@ pub struct DeviceProfile {
     pub battery: BatteryConfig,
     pub caps: PrinterCaps,
     pub paper_profiles: Vec<String>,
+    /// Measured margins, feed scale and detected column stagger.
+    pub calibration: CalibrationConfig,
 }
 
 /// Built-in profiles: the verified E19A and an unverified generic template.
@@ -318,6 +322,7 @@ fn builtin_e19a() -> DeviceProfile {
             "paper-40".to_string(),
             "paper-30".to_string(),
         ],
+        calibration: CalibrationConfig::default(),
     }
 }
 
@@ -341,6 +346,7 @@ fn builtin_generic() -> DeviceProfile {
             "paper-40".to_string(),
             "paper-30".to_string(),
         ],
+        calibration: CalibrationConfig::default(),
     }
 }
 
@@ -542,6 +548,34 @@ mod tests {
         assert!(match_device(&profiles, &id).is_none());
         assert!(match_device(&[], &DeviceIdentity::default()).is_none());
         assert!(match_device(&profiles, &DeviceIdentity::default()).is_none());
+    }
+
+    #[test]
+    fn old_profiles_without_calibration_load_neutral_settings() {
+        let profile: DeviceProfile = toml::from_str(r#"id = "old""#).unwrap();
+        assert_eq!(profile.calibration, CalibrationConfig::default());
+        assert_eq!(profile.calibration.feed_scale, 1.0);
+        assert_eq!(
+            profile.calibration.stagger,
+            crate::calibration::StaggerPhase::Unknown
+        );
+    }
+
+    #[test]
+    fn calibration_survives_a_toml_roundtrip() {
+        let mut profile = DeviceProfile {
+            id: "calibrated".to_string(),
+            ..DeviceProfile::default()
+        };
+        profile.calibration.feed_scale = 1.04;
+        profile.calibration.stagger = crate::calibration::StaggerPhase::OddHigher;
+        profile.calibration.set_paper(
+            "paper-30",
+            crate::calibration::PaperCalibration::new(9.5, 28.0),
+        );
+        let text = toml::to_string(&profile).unwrap();
+        let back: DeviceProfile = toml::from_str(&text).unwrap();
+        assert_eq!(back.calibration, profile.calibration);
     }
 
     #[test]

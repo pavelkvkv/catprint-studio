@@ -32,6 +32,16 @@ pub fn tape_length_mm(rows: u32, dpi: f32) -> f32 {
     dots_to_mm(rows as f32, dpi)
 }
 
+/// Maps physical job progress back to design rows, so a feed-corrected job
+/// still reports the physical length of the page (design rows × nominal pitch).
+pub fn progress_design_rows(design_rows: u32, sent: u32, total: u32) -> u32 {
+    if total == 0 {
+        0
+    } else {
+        (design_rows as f32 * sent as f32 / total as f32).round() as u32
+    }
+}
+
 pub fn family_key(style: cprint_doc::FontStyle) -> &'static str {
     match style {
         cprint_doc::FontStyle::Regular => "regular",
@@ -120,4 +130,17 @@ pub fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_maps_physical_rows_back_to_design_rows() {
+        assert_eq!(progress_design_rows(1000, 0, 1040), 0);
+        assert_eq!(progress_design_rows(1000, 520, 1040), 500);
+        assert_eq!(progress_design_rows(1000, 1040, 1040), 1000);
+        assert_eq!(progress_design_rows(1000, 10, 0), 0);
+    }
 }

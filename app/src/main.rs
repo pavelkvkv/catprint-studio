@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod calibration;
 mod canvas;
 mod dialogs;
 mod fonts;

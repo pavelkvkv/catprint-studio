@@ -341,6 +341,13 @@ mod tests {
                 .with_max_length_mm(500.0)
                 .for_device("my-printer"),
         );
+        let profile = store.user_profiles.last_mut().unwrap();
+        profile.calibration.feed_scale = 1.04;
+        profile.calibration.stagger = crate::calibration::StaggerPhase::OddHigher;
+        profile.calibration.set_paper(
+            "paper-57",
+            crate::calibration::PaperCalibration::new(0.0, 48.0).with_paper_width(56.1),
+        );
 
         store.save_to_dirs(&config_dir, &state_dir).unwrap();
         assert!(config_dir.join(xdg::CONFIG_FILE).exists());
@@ -350,6 +357,48 @@ mod tests {
 
         let loaded = ConfigStore::load_from_dirs(&config_dir, &state_dir);
         assert_eq!(loaded, store);
+    }
+
+    #[test]
+    fn calibration_written_to_disk_is_loaded_and_overrides_the_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join(xdg::DEVICE_PROFILES_FILE),
+            r#"[[profiles]]
+id = "yhk-e19a"
+name = "YHK-E19A"
+builtin = false
+
+[profiles.calibration]
+feed_scale = 1.03
+stagger = "odd_higher"
+
+[profiles.calibration.papers.paper-57]
+offset_mm = 0.0
+width_mm = 48.0
+paper_width_mm = 56.1
+"#,
+        )
+        .unwrap();
+        let loaded = ConfigStore::load_from_dirs(&config_dir, &state_dir);
+        let profile = loaded
+            .all_profiles()
+            .into_iter()
+            .find(|profile| profile.id == "yhk-e19a")
+            .unwrap();
+        let paper = profile
+            .calibration
+            .paper("paper-57")
+            .expect("paper calibration parsed");
+        assert!((paper.paper_width_mm - 56.1).abs() < 0.001);
+        assert_eq!(
+            profile.calibration.stagger,
+            crate::calibration::StaggerPhase::OddHigher
+        );
+        assert!((profile.calibration.feed_scale - 1.03).abs() < 0.001);
     }
 
     #[test]

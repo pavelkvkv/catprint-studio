@@ -5,6 +5,7 @@
 //! Built-in profiles are always available; user entries override them by id.
 
 pub mod battery;
+pub mod calibration;
 pub mod config;
 pub mod error;
 pub mod paper;
@@ -13,6 +14,11 @@ pub mod xdg;
 
 pub use battery::{
     battery_level, cell_voltage_mv, corrected_voltage_v, soc_for_voltage, soc_percent, BatteryLevel,
+};
+pub use calibration::{
+    calibration_from_margins, feed_scale_from_measurement, margins_mismatch_mm, paper_geometry,
+    sanitize_feed_scale, CalibrationConfig, MarginMeasurements, PaperCalibration, PaperGeometry,
+    StaggerPhase, DEFAULT_SAFETY_MARGIN_MM, FEED_SCALE_MAX, FEED_SCALE_MIN, FEED_TEST_LENGTH_MM,
 };
 pub use config::{AppConfig, ConfigStore, EditorConfig, PrintConfig};
 pub use error::ConfigError;

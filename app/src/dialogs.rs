@@ -1,9 +1,10 @@
 //! Modal dialogs: print, settings, unsaved changes, crash recovery, about.
 
-use cprint_config::BatteryLevel;
+use cprint_config::{BatteryLevel, StaggerPhase};
 use cprint_render::RenderWarning;
 use egui::{Color32, RichText};
 
+use crate::calibration::CalibrationStage;
 use crate::state::{App, Dialog, SettingsTab};
 use crate::util;
 
@@ -11,6 +12,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     match app.dialog {
         Dialog::Print => print_dialog(app, ctx),
         Dialog::Settings => settings_dialog(app, ctx),
+        Dialog::Calibration => calibration_dialog(app, ctx),
         Dialog::ConfirmDiscard => confirm_dialog(app, ctx, false),
         Dialog::ConfirmQuit => confirm_dialog(app, ctx, true),
         Dialog::About => about_dialog(app, ctx),
@@ -102,9 +104,15 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
                     0.0
                 };
                 ui.add(egui::ProgressBar::new(frac).show_percentage());
+                let design_rows = if app.print_design_rows > 0 {
+                    app.print_design_rows
+                } else {
+                    app.doc.canvas_height_dots
+                };
+                let sent_design = util::progress_design_rows(design_rows, sent, total);
                 ui.label(format!(
                     "{sent} / {total} строк · {:.1} см",
-                    util::tape_length_mm(sent, app.dpi()) / 10.0
+                    util::tape_length_mm(sent_design, app.dpi()) / 10.0
                 ));
                 if app.print_cancellable && ui.button("Отменить печать").clicked() {
                     app.cancel_print();
@@ -145,6 +153,352 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
     if close || !open {
         app.dialog = Dialog::None;
     }
+}
+
+// ======================================================================
+// Calibration wizard
+// ======================================================================
+fn calibration_dialog(app: &mut App, ctx: &egui::Context) {
+    // A profile/paper auto-switch while the dialog is open invalidates the
+    // measurements; restart from the new effective geometry.
+    if app.calibration.profile_id != app.profile.id || app.calibration.paper_id != app.paper.id {
+        app.calibration = crate::calibration::CalibrationWizard::from_app(app);
+        app.calibration_tex = None;
+    }
+    let mut open = true;
+    egui::Window::new("Калибровка принтера")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(560.0)
+        .default_pos(ctx.screen_rect().center() - egui::vec2(280.0, 260.0))
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&app.profile.name).strong());
+                ui.label(
+                    RichText::new(format!("бумага: {}", app.paper.name))
+                        .small()
+                        .weak(),
+                );
+            });
+            let mut stage_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                for stage in CalibrationStage::ALL {
+                    if ui
+                        .selectable_value(&mut app.calibration.stage, stage, stage.label())
+                        .changed()
+                    {
+                        stage_changed = true;
+                    }
+                }
+            });
+            if stage_changed {
+                app.calibration_tex = None;
+            }
+            ui.separator();
+            match app.calibration.stage {
+                CalibrationStage::Margins => calibration_margins(app, ui),
+                CalibrationStage::Feed => calibration_feed(app, ui),
+                CalibrationStage::Stagger => calibration_stagger(app, ui),
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Закрыть").clicked() {
+                    app.dialog = Dialog::None;
+                }
+            });
+        });
+    if !open {
+        app.dialog = Dialog::None;
+    }
+}
+
+fn calibration_print_controls(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        let busy = app.print_progress.is_some();
+        if ui
+            .add_enabled(!busy, egui::Button::new("Напечатать образец"))
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            app.start_calibration_print(&ctx);
+        }
+        if busy {
+            if let Some((sent, total)) = app.print_progress {
+                let fraction = if total > 0 {
+                    sent as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(180.0)
+                        .show_percentage(),
+                );
+                if app.print_cancellable && ui.small_button("Отменить").clicked() {
+                    app.cancel_print();
+                }
+            }
+        } else if !matches!(app.printer_state, cprint_printer::PrinterState::Ready) {
+            ui.label(
+                RichText::new("принтер не подключён")
+                    .small()
+                    .color(Color32::from_rgb(255, 196, 70)),
+            );
+            if app.preferred_mac().is_some() && ui.small_button("Подключить").clicked() {
+                app.connect_last();
+            }
+        }
+    });
+    if let Some(texture) = &app.calibration_tex {
+        let size = texture.size_vec2();
+        let scale = (420.0 / size.x.max(1.0))
+            .min(200.0 / size.y.max(1.0))
+            .min(2.0);
+        let display = egui::vec2((size.x * scale).max(40.0), (size.y * scale).max(20.0));
+        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+            texture.id(),
+            display,
+        )));
+    }
+}
+
+fn calibration_margins(app: &mut App, ui: &mut egui::Ui) {
+    ui.label(
+        "Образец — рамка по краям текущей печатаемой области с миллиметровой шкалой. \
+         Измерьте линейкой ширину ленты и белые поля от краёв ленты до внешней рамки. \
+         Если лента входит в головку каждый раз по-разному, увеличьте безопасный \
+         отступ на величину разброса.",
+    );
+    calibration_print_controls(app, ui);
+    ui.separator();
+    egui::Grid::new("calibration_margins_grid")
+        .num_columns(2)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("Ширина ленты, мм:");
+            ui.add(
+                egui::DragValue::new(&mut app.calibration.paper_width_mm)
+                    .speed(0.1)
+                    .range(5.0..=120.0)
+                    .max_decimals(2),
+            );
+            ui.end_row();
+            ui.label("Поле слева, мм:");
+            ui.add(
+                egui::DragValue::new(&mut app.calibration.left_mm)
+                    .speed(0.1)
+                    .range(0.0..=60.0)
+                    .max_decimals(2),
+            );
+            ui.end_row();
+            ui.label("Поле справа, мм:");
+            ui.add(
+                egui::DragValue::new(&mut app.calibration.right_mm)
+                    .speed(0.1)
+                    .range(0.0..=60.0)
+                    .max_decimals(2),
+            );
+            ui.end_row();
+            ui.label("Безопасный отступ, мм:");
+            ui.add(
+                egui::DragValue::new(&mut app.calibration.safety_mm)
+                    .speed(0.1)
+                    .range(0.0..=10.0)
+                    .max_decimals(2),
+            )
+            .on_hover_text("Пустая полоса, оставляемая с каждого края новой области печати");
+            ui.end_row();
+        });
+
+    let mismatch = app.margins_mismatch_mm();
+    if mismatch > 2.0 {
+        ui.colored_label(
+            Color32::from_rgb(255, 196, 70),
+            format!(
+                "! Замеры расходятся с шириной ленты на {mismatch:.1} мм — проверьте, \
+                 что поля измерены до внешнего края рамки"
+            ),
+        );
+    }
+
+    match app.computed_paper_calibration() {
+        Some(calibration) => {
+            let dpm = app.dots_per_mm();
+            ui.label(format!(
+                "Новая область: {:.1} мм ({} точек), смещение {:.1} мм ({} точек)",
+                calibration.width_mm,
+                (calibration.width_mm * dpm).round() as u32,
+                calibration.offset_mm,
+                (calibration.offset_mm * dpm).round() as u32,
+            ));
+            let printed = app.calibration.printed_current_stage();
+            if !printed {
+                ui.label(
+                    RichText::new("Сначала напечатайте образец — иначе ширина не проверена.")
+                        .small()
+                        .weak(),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(printed, egui::Button::new("Применить поля"))
+                    .clicked()
+                {
+                    app.apply_paper_calibration();
+                }
+                let calibrated = app.profile.calibration.paper(&app.paper.id).is_some();
+                if calibrated && ui.button("Сбросить калибровку полей").clicked()
+                {
+                    app.reset_paper_calibration();
+                }
+            });
+        }
+        None => {
+            ui.colored_label(
+                Color32::from_rgb(255, 196, 70),
+                "Проверьте замеры: поля не помещаются в ширину ленты",
+            );
+        }
+    }
+}
+
+fn calibration_feed(app: &mut App, ui: &mut egui::Ui) {
+    ui.label(format!(
+        "Образец — вертикальная линейка {:.0} мм. Измерьте расстояние между серединами \
+         двух жирных полос и введите его. Образец всегда печатается без поправки подачи.",
+        cprint_config::FEED_TEST_LENGTH_MM
+    ));
+    calibration_print_controls(app, ui);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Измерено между полосами, мм:");
+        ui.add(
+            egui::DragValue::new(&mut app.calibration.measured_feed_mm)
+                .speed(0.1)
+                .range(50.0..=150.0)
+                .max_decimals(2),
+        );
+    });
+    match cprint_config::feed_scale_from_measurement(
+        cprint_config::FEED_TEST_LENGTH_MM,
+        app.calibration.measured_feed_mm,
+    ) {
+        Some(scale) => {
+            ui.label(format!(
+                "Поправка подачи: {:+.2} % строк (коэффициент {:.4})",
+                (scale - 1.0) * 100.0,
+                scale
+            ));
+            let printed = app.calibration.printed_current_stage();
+            if !printed {
+                ui.label(
+                    RichText::new("Сначала напечатайте линейку и измерьте её.")
+                        .small()
+                        .weak(),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(printed, egui::Button::new("Применить поправку"))
+                    .clicked()
+                {
+                    app.apply_feed_calibration();
+                }
+                let saved = app.profile.calibration.feed_scale();
+                if (saved - 1.0).abs() > 1e-4 && ui.button("Сбросить поправку").clicked()
+                {
+                    app.reset_feed_calibration();
+                }
+            });
+        }
+        None => {
+            ui.colored_label(
+                Color32::from_rgb(255, 196, 70),
+                "Длина вне допустимого диапазона — проверьте измерение",
+            );
+        }
+    }
+    let saved = app.profile.calibration.feed_scale();
+    ui.label(
+        RichText::new(format!(
+            "Сохранено: {:+.2} % (строк ×{:.4})",
+            (saved - 1.0) * 100.0,
+            saved
+        ))
+        .small()
+        .weak(),
+    );
+}
+
+fn calibration_stagger(app: &mut App, ui: &mut egui::Ui) {
+    ui.label(
+        "Головка печатает чётные и нечётные столбцы с вертикальным смещением в половину \
+         точки: вертикальная линия остаётся ровной, горизонтальная становится волнистой. \
+         Каждая линия образца состоит только из одной чётности столбцов, поэтому она \
+         остаётся прямой. В верхней паре сверху идут нечётные столбцы (1,3,5…), в \
+         нижней — чётные (2,4,6…).",
+    );
+    calibration_print_controls(app, ui);
+    ui.separator();
+    ui.label(
+        "Рассмотрите отпечаток под лупой или на макрофотографии и сравните зазоры между \
+         линиями в парах. Если верхний зазор меньше — выше нечётные столбцы; если \
+         нижний — чётные.",
+    );
+    ui.radio_value(
+        &mut app.calibration.stagger,
+        StaggerPhase::None,
+        "Зазоры одинаковые — смещения нет",
+    );
+    ui.radio_value(
+        &mut app.calibration.stagger,
+        StaggerPhase::OddHigher,
+        "Нечётные столбцы (1,3,5…) выше",
+    );
+    ui.radio_value(
+        &mut app.calibration.stagger,
+        StaggerPhase::EvenHigher,
+        "Чётные столбцы (2,4,6…) выше",
+    );
+    let printed = app.calibration.printed_current_stage();
+    if !printed {
+        ui.label(RichText::new("Сначала напечатайте образец.").small().weak());
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(printed, egui::Button::new("Сохранить смещение"))
+            .clicked()
+        {
+            app.apply_stagger();
+        }
+        if app.profile.calibration.stagger != StaggerPhase::Unknown
+            && ui.button("Сбросить").clicked()
+        {
+            app.reset_stagger();
+        }
+    });
+    ui.label(
+        RichText::new(format!(
+            "Сохранено: {}",
+            match app.profile.calibration.stagger {
+                StaggerPhase::Unknown => "не определено",
+                StaggerPhase::None => "смещения нет",
+                StaggerPhase::OddHigher => "нечётные столбцы выше",
+                StaggerPhase::EvenHigher => "чётные столбцы выше",
+            }
+        ))
+        .small()
+        .weak(),
+    );
+    ui.label(
+        RichText::new(
+            "Фаза сохраняется в профиле и понадобится для предпросмотра с учётом \
+             чересстрочной печати (отдельная задача беклога).",
+        )
+        .small()
+        .weak(),
+    );
 }
 
 fn format_warning(w: &RenderWarning) -> String {
@@ -557,6 +911,22 @@ fn paper_tab(app: &mut App, ui: &mut egui::Ui) {
         .small()
         .weak(),
     );
+    if let Some(calibration) = app.profile.calibration.paper(&app.paper.id) {
+        ui.separator();
+        ui.label(
+            RichText::new(format!(
+                "Калибровка профиля «{}» для этого пресета переопределяет область: \
+                 {:.1} мм со смещением {:.1} мм.",
+                app.profile.name, calibration.width_mm, calibration.offset_mm
+            ))
+            .small()
+            .weak(),
+        );
+        if ui.button("Сбросить калибровку для этого пресета").clicked()
+        {
+            app.reset_paper_calibration();
+        }
+    }
     ui.horizontal(|ui| {
         if ui.button("Сохранить бумагу").clicked() {
             paper.builtin = false;

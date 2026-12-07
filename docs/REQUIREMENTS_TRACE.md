@@ -28,7 +28,7 @@
 | R-17 | M | `.cprint` ZIP, автосохранение, восстановление | готово | `cprint-doc::project`, `app.rs::autosave_tick`, `dialogs::recovery_banner` |
 | R-18 | M | Валидатор: height=0, ширина, пустой растр; чанки/паузы из профиля | готово | `cprint-printer::{proto,service}`, тесты |
 | R-19 | M | Wayland: clipboard (текст/картинки), DnD, порталы, HiDPI | готово (ручная приёмка) | `arboard` (wayland-data-control), `rfd` (xdg-portal), `handle_dnd`, egui clipboard |
-| R-20 | M | WYSIWYG: печать ровно из кэша «Печать», проверка профиля | готово | `App::rendered_packed` + generation-check в `request_print`, `schedule_render` |
+| R-20 | M | WYSIWYG: печать из кэша «Печать» без пересчёта содержимого; единственная поправка — калибровка подачи (число строк), проверка профиля | готово | `App::rendered_packed` + generation-check в `request_print`, `schedule_render`; `cprint_printer::resample_rows` перед отправкой |
 | R-21 | S | Инкрементальный рендер тайлов | не сделано (v1.1) | полный пересчёт с generation/дебаунсом — допустимый дефолт §5 |
 | R-22 | S | Экспорт PNG и сырого `.bin` | готово | `app.rs::export_png/export_bin` |
 | R-23 | S | `.desktop` и ассоциация `.cprint` | готово | `packaging/catprint-studio.desktop`, `packaging/application-x-cprint.xml` |
@@ -37,6 +37,7 @@
 | R-26 | F | GrayEncoder `1D 78` + flush + `##CLEN`, выключен по caps | задел | `cprint-printer::encoder::GrayEncoder` + байтовые тесты; UI блокирует при `gray_1d78=false` |
 | R-27 | F | Переопределение PrinterCaps вручную | задел | чекбоксы caps/override в настройках профиля, сохраняются в TOML |
 | R-28 | F | BLE-транспорт | не сделано (вне v1) | сознательно исключено §1.3 |
+| R-29 | S | Калибровка: поля/ширина, пропорция подачи, фаза вертикального смещения чётных/нечётных столбцов | готово (ручная приёмка) | `cprint-config::calibration`, `cprint-render::calibration`, `cprint-printer::calibration`, диалог `dialogs::calibration_dialog`; юнит-тесты формул, паттернов, ресемплинга, сохранения; замеры — по чек-листу 10.2 п.10 |
 
 ## Приёмка на живом принтере (§10.2)
 
@@ -55,6 +56,10 @@
    предпросмотре.
 9. Батарея: при известном напряжении ячейки оценка SoC ±10 %, пороги
    срабатывают.
+10. Калибровка: после «Полей и ширины» новая рамка стоит ровно на ленте;
+    после «Прокрутки» 100-мм линейка физически равна 100 мм; на образце
+    «Смещения столбцов» меньший зазор соответствует физически более высоким
+    столбцам.
 
 ## Осознанные отклонения/упрощения
 

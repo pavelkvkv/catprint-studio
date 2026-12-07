@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cprint_config::{
-    default_device_profile, default_paper_profile, match_device, soc_percent, BatteryLevel,
-    ConfigStore, DeviceIdentity, DeviceProfile, MatchSource, PaperProfile, ProfileMatch,
+    default_device_profile, default_paper_profile, match_device, paper_geometry, soc_percent,
+    BatteryLevel, ConfigStore, DeviceIdentity, DeviceProfile, MatchSource, PaperGeometry,
+    PaperProfile, ProfileMatch,
 };
 use cprint_doc::{CoalesceKey, Document, EditorHistory, ObjectId, ObjectKind, PackedRaster};
 use cprint_printer::{
@@ -79,6 +80,7 @@ pub enum Dialog {
     None,
     Print,
     Settings,
+    Calibration,
     ConfirmDiscard,
     ConfirmQuit,
     About,
@@ -211,6 +213,15 @@ pub struct App {
     pub print_progress: Option<(u32, u32)>,
     pub print_cancellable: bool,
     pub last_job_summary: Option<String>,
+    /// Logical page rows; the physical length is derived from this, because
+    /// corrected rows are printed at the mechanism's real row pitch.
+    pub print_design_rows: u32,
+    pub print_is_calibration: bool,
+    /// Stage whose calibration sample is in flight; marked as printed only
+    /// after the job completes successfully.
+    pub pending_calibration_stage: Option<usize>,
+    pub calibration: crate::calibration::CalibrationWizard,
+    pub calibration_tex: Option<TextureHandle>,
 
     pub exit_after_save: bool,
     pub window_size_applied: bool,
@@ -386,6 +397,11 @@ impl App {
             print_progress: None,
             print_cancellable: false,
             last_job_summary: None,
+            print_design_rows: 0,
+            print_is_calibration: false,
+            pending_calibration_stage: None,
+            calibration: crate::calibration::CalibrationWizard::default(),
+            calibration_tex: None,
             exit_after_save: false,
             window_size_applied: false,
             tick_logged: false,
@@ -443,20 +459,23 @@ impl App {
         self.profile.head.width_dots.max(8) & !7
     }
 
+    /// Effective printable strip: a measured per-device calibration wins over
+    /// the generic paper preset.
+    pub fn paper_geometry(&self) -> PaperGeometry {
+        paper_geometry(
+            &self.profile.calibration,
+            &self.paper,
+            self.head_width_dots(),
+            self.dpi(),
+        )
+    }
+
     pub fn paper_width_dots(&self) -> u32 {
-        self.paper
-            .print_area_dots
-            .min(self.head_width_dots())
-            .max(8)
+        self.paper_geometry().width_dots
     }
 
     pub fn paper_offset_dots(&self) -> u32 {
-        let w = self.paper_width_dots();
-        let head = self.head_width_dots();
-        match self.paper.offset_dots {
-            Some(off) => (off.max(0) as u32).min(head.saturating_sub(w)),
-            None => (head.saturating_sub(w)) / 2,
-        }
+        self.paper_geometry().offset_dots
     }
 
     pub fn paper_width_mm(&self) -> f32 {
@@ -732,7 +751,7 @@ impl App {
         };
         let profiles = self.config.all_profiles();
         if let Some(ProfileMatch { profile_id, .. }) = match_device(&profiles, &identity) {
-            if profile_id != self.profile.id {
+            if profile_id != self.profile.id && !matches!(self.dialog, Dialog::Calibration) {
                 self.switch_profile(&profile_id);
             }
         }
@@ -877,25 +896,72 @@ impl App {
             self.toast("Предпросмотр ещё пересчитывается, подождите", false);
             return false;
         }
-        if let Some(svc) = &self.printer {
-            svc.send(cprint_printer::PrinterCommand::QueryStatus);
-            self.last_activity = Instant::now();
-            self.last_job_summary = None;
-            let opts = cprint_printer::JobOptions {
-                density: self.config.config.print.density,
-                feed_lines: self.config.config.print.feed_lines,
-                chunk_bytes: self.profile.transport.chunk_bytes,
-                chunk_pause: Duration::from_millis(self.profile.transport.chunk_pause_ms),
-                width_dots: self.head_width_dots(),
-                disconnect_after: self.config.config.print.disconnect_after_job,
-            };
-            svc.send(cprint_printer::PrinterCommand::Print { raster, opts });
-            self.print_progress = Some((0, self.doc.canvas_height_dots));
-            self.print_cancellable = true;
-            true
-        } else {
-            false
+        let raster = self.calibrated_raster(&raster);
+        self.send_raster(raster, false)
+    }
+
+    pub(crate) fn job_options(&self, disconnect_after: bool) -> cprint_printer::JobOptions {
+        cprint_printer::JobOptions {
+            density: self.config.config.print.density,
+            feed_lines: self.config.config.print.feed_lines,
+            chunk_bytes: self.profile.transport.chunk_bytes,
+            chunk_pause: Duration::from_millis(self.profile.transport.chunk_pause_ms),
+            width_dots: self.head_width_dots(),
+            disconnect_after,
         }
+    }
+
+    /// Applies the measured feed correction. The preview stays in nominal
+    /// printer dots; the correction only compensates the mechanism's physical
+    /// row pitch when bytes are produced.
+    pub(crate) fn calibrated_raster(&self, raster: &PackedRaster) -> PackedRaster {
+        let corrected =
+            cprint_printer::resample_rows(raster, self.profile.calibration.feed_scale());
+        match corrected {
+            Some(corrected) if corrected.is_empty() && !raster.is_empty() => {
+                // A pathological downscale must not turn a printable page into
+                // an empty raster (the validator would refuse it).
+                raster.clone()
+            }
+            Some(corrected) => corrected,
+            None => raster.clone(),
+        }
+    }
+
+    /// Sends an already validated raster. Callers own the semantic checks
+    /// (temperature, device error, an empty document); this only enforces a
+    /// connected, ready printer and reports progress against the real rows.
+    pub(crate) fn send_raster(&mut self, raster: PackedRaster, calibration: bool) -> bool {
+        if !matches!(self.printer_state, PrinterState::Ready) {
+            self.toast("Принтер не готов к печати", true);
+            return false;
+        }
+        let Some(service) = self.printer.as_ref() else {
+            return false;
+        };
+        let disconnect_after = if calibration {
+            false
+        } else {
+            self.config.config.print.disconnect_after_job
+        };
+        let opts = self.job_options(disconnect_after);
+        let rows = raster.height_rows as u32;
+        service.send(cprint_printer::PrinterCommand::QueryStatus);
+        service.send(cprint_printer::PrinterCommand::Print { raster, opts });
+        self.last_activity = Instant::now();
+        self.last_job_summary = None;
+        self.print_design_rows = if calibration {
+            rows
+        } else {
+            self.doc.canvas_height_dots
+        };
+        self.print_is_calibration = calibration;
+        if !calibration {
+            self.pending_calibration_stage = None;
+        }
+        self.print_progress = Some((0, rows));
+        self.print_cancellable = true;
+        true
     }
 
     /// Object ids currently clipped by the paper area, honouring the editor
@@ -1060,7 +1126,9 @@ impl App {
                     if let Some(ProfileMatch { profile_id, .. }) =
                         match_device(&profiles, &identity)
                     {
-                        if profile_id != self.profile.id {
+                        if profile_id != self.profile.id
+                            && !matches!(self.dialog, Dialog::Calibration)
+                        {
                             self.switch_profile(&profile_id);
                             self.profile_auto = Some(MatchSource::Mac);
                             self.toast(
@@ -1082,7 +1150,8 @@ impl App {
                 };
                 let profiles = self.config.all_profiles();
                 if let Some(ProfileMatch { profile_id, .. }) = match_device(&profiles, &identity) {
-                    if profile_id != self.profile.id {
+                    if profile_id != self.profile.id && !matches!(self.dialog, Dialog::Calibration)
+                    {
                         self.switch_profile(&profile_id);
                     }
                 }
@@ -1097,14 +1166,34 @@ impl App {
                 self.last_activity = Instant::now();
                 self.print_progress = None;
                 self.print_cancellable = false;
+                let calibration_stage = self.pending_calibration_stage.take();
                 match outcome {
                     cprint_printer::JobOutcome::Completed => {
-                        self.last_job_summary = Some(format!(
-                            "Напечатано: {:.1} см",
-                            crate::util::tape_length_mm(self.doc.canvas_height_dots, self.dpi())
-                                / 10.0
-                        ));
-                        self.toast(self.last_job_summary.clone().unwrap_or_default(), false);
+                        if self.print_is_calibration {
+                            if let Some(index) = calibration_stage {
+                                if let Some(flag) = self.calibration.printed.get_mut(index) {
+                                    *flag = true;
+                                }
+                            }
+                        }
+                        let rows = if self.print_design_rows > 0 {
+                            self.print_design_rows
+                        } else {
+                            self.doc.canvas_height_dots
+                        };
+                        let summary = if self.print_is_calibration {
+                            // Calibration cards print without the feed
+                            // correction, so their nominal millimetres would be
+                            // misleading.
+                            "Образец отпечатан".to_string()
+                        } else {
+                            format!(
+                                "Напечатано: {:.1} см",
+                                crate::util::tape_length_mm(rows, self.dpi()) / 10.0
+                            )
+                        };
+                        self.last_job_summary = Some(summary.clone());
+                        self.toast(summary, false);
                     }
                     cprint_printer::JobOutcome::Cancelled => {
                         self.toast("Печать отменена", false);
