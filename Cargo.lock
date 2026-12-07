@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "catprint-studio"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "cprint-config",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "cprint-config"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "serde",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "cprint-doc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "cprint-printer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cprint-config",
  "cprint-doc",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "cprint-render"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cprint-doc",
  "fontdb",

@@ -114,6 +114,8 @@ pub struct App {
     pub zoom: f32,
     pub pan: egui::Vec2,
     pub fit_pending: bool,
+    /// Height (dots) for which the viewport was last clamped; ephemeral UI state.
+    pub viewport_height_dots: u32,
     pub units: Units,
 
     pub config: ConfigStore,
@@ -127,6 +129,8 @@ pub struct App {
     pub rendered: Option<RenderOutput>,
     pub rendered_generation: u64,
     pub rendered_packed: Option<PackedRaster>,
+    /// Paper height in dots for the installed texture pair; 0 = none yet.
+    pub rendered_height_dots: u32,
     pub render_dirty: bool,
     pub render_busy: bool,
     pub last_change: Instant,
@@ -290,6 +294,7 @@ impl App {
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             fit_pending: true,
+            viewport_height_dots: 0,
             units,
             config,
             profile,
@@ -301,6 +306,7 @@ impl App {
             rendered: None,
             rendered_generation: 0,
             rendered_packed: None,
+            rendered_height_dots: 0,
             render_dirty: true,
             render_busy: false,
             last_change: Instant::now() - RENDER_DEBOUNCE,
@@ -462,6 +468,25 @@ impl App {
     // ------------------------------------------------------------------
     // Mutations / history
     // ------------------------------------------------------------------
+    /// Single owner of interactive canvas-height changes: keeps the paper's
+    /// top edge visually fixed while zoom and the rest of the viewport stay
+    /// unchanged. Refit paths (`fit_pending`) keep their own reset behaviour.
+    pub fn set_canvas_height(&mut self, dots: u32) -> u32 {
+        let old_h = self.doc.canvas_height_dots;
+        let new_h = self.doc.set_canvas_height(dots);
+        self.reconcile_viewport_height(old_h);
+        new_h
+    }
+
+    /// Re-anchor the paper top after any height change that bypassed
+    /// `set_canvas_height` (undo/redo, loading a project).
+    pub fn reconcile_viewport_height(&mut self, old_h: u32) {
+        let new_h = self.doc.canvas_height_dots;
+        if new_h != old_h && !self.fit_pending {
+            self.pan.y = crate::canvas::pan_y_keep_top(old_h, new_h, self.pan.y, self.zoom);
+        }
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
         self.render_dirty = true;
@@ -854,18 +879,18 @@ impl App {
     /// Object ids currently clipped by the paper area, honouring the editor
     /// setting (real ink pixels vs bounding box).
     pub fn clipped_object_ids(&self) -> Vec<ObjectId> {
-        if self.config.config.editor.clip_check_ink {
-            if self.rendered_generation == self.render_generation {
-                if let Some(rendered) = &self.rendered {
-                    return rendered
-                        .warnings
-                        .iter()
-                        .filter_map(|w| match w {
-                            cprint_render::RenderWarning::ObjectClipped { id, .. } => Some(*id),
-                            _ => None,
-                        })
-                        .collect();
-                }
+        if self.config.config.editor.clip_check_ink
+            && self.rendered_generation == self.render_generation
+        {
+            if let Some(rendered) = &self.rendered {
+                return rendered
+                    .warnings
+                    .iter()
+                    .filter_map(|w| match w {
+                        cprint_render::RenderWarning::ObjectClipped { id, .. } => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
             }
         }
         self.doc.objects_outside(
@@ -911,11 +936,7 @@ impl App {
 
     /// Drains printer events; called once per frame.
     pub fn handle_printer_events(&mut self, ctx: &egui::Context) {
-        loop {
-            let event = match self.printer.as_ref().and_then(|s| s.try_recv()) {
-                Some(e) => e,
-                None => break,
-            };
+        while let Some(event) = self.printer.as_ref().and_then(|s| s.try_recv()) {
             self.apply_printer_event(event);
             ctx.request_repaint();
         }
@@ -1169,6 +1190,17 @@ impl App {
     pub fn set_project(&mut self, doc: Document, path: Option<PathBuf>) {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.clipboard.clear();
+        // Drop the previous document's preview and invalidate any in-flight
+        // render: its response must not be installed over the new document.
+        self.render_generation = self.render_generation.wrapping_add(1);
+        self.rendered_generation = self.render_generation;
+        self.rendered = None;
+        self.rendered_packed = None;
+        self.rendered_height_dots = 0;
+        self.original_tex = None;
+        self.print_tex = None;
+        self.render_error = None;
+        self.last_render_sig = None;
         self.doc = doc;
         self.adopt_paper_from_doc();
         self.history = EditorHistory::new(self.doc.clone());

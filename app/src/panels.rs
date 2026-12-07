@@ -802,7 +802,8 @@ fn tools_tab(app: &mut App, ui: &mut Ui) {
     ui.label("• верхняя ручка — поворот; Shift — шаг 15°");
     ui.label("• Ctrl при перемещении — только по одной оси");
     ui.label("• Alt — временно отключить привязки");
-    ui.label("• СКМ / Space+ЛКМ — панорама, Ctrl+колесо — зум");
+    ui.label("• СКМ / Space+ЛКМ — панорама; колесо — панорама по X/Y (Shift — по X)");
+    ui.label("• Ctrl+колесо — зум вокруг курсора");
 }
 
 fn paper_properties(app: &mut App, ui: &mut Ui) {
@@ -828,7 +829,7 @@ fn paper_properties(app: &mut App, ui: &mut Ui) {
                 let max_dots = (max_mm * app.dots_per_mm()).round() as u32;
                 dots = dots.min(max_dots.max(cprint_doc::MIN_CANVAS_HEIGHT_DOTS));
             }
-            app.doc.set_canvas_height(dots);
+            app.set_canvas_height(dots);
             app.record_edit(Some(CoalesceKey::document("canvas-height")));
         }
     });
@@ -1013,12 +1014,10 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         } => {
             let asset_id = *asset_id;
             let mut s = *scale;
-            if !paint.is_empty() {
-                if ui.button("Очистить мазки").clicked() {
-                    paint.clear();
-                    edited = true;
-                    edit_key = Some(CoalesceKey::new(Some(id), "paint-clear"));
-                }
+            if !paint.is_empty() && ui.button("Очистить мазки").clicked() {
+                paint.clear();
+                edited = true;
+                edit_key = Some(CoalesceKey::new(Some(id), "paint-clear"));
             }
             ui.label(RichText::new("Pix-to-pix (1 px = 1 точка)").strong());
             ui.horizontal(|ui| {
@@ -1378,6 +1377,12 @@ fn effects_sliders(ui: &mut Ui, fx: &mut EffectStack) -> bool {
     changed
 }
 
+// Параметры — cohesion по одной правке текста; обёртка из struct только
+// добавит косвенности, выигрыша для читаемости не даст.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cohesive text-edit parameters, single call site"
+)]
 fn text_properties(
     app: &mut App,
     ui: &mut Ui,

@@ -264,6 +264,7 @@ impl App {
                     self.original_tex_step = orig_step;
                     self.print_tex_step = print_step;
                     self.rendered_packed = Some(out.packed.clone());
+                    self.rendered_height_dots = out.rows;
                     self.rendered = Some(out);
                     self.rendered_generation = resp.generation;
                     self.render_error = None;
@@ -653,9 +654,11 @@ impl App {
     }
 
     pub fn undo(&mut self) {
+        let old_h = self.doc.canvas_height_dots;
         if self.history.undo(&mut self.doc) {
             self.selection.retain(|id| self.doc.object(*id).is_some());
             self.adopt_doc_context();
+            self.reconcile_viewport_height(old_h);
             self.dirty = self.saved_fingerprint != Some(crate::state::fingerprint(&self.doc));
             self.render_dirty = true;
             self.last_change = Instant::now();
@@ -663,9 +666,11 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        let old_h = self.doc.canvas_height_dots;
         if self.history.redo(&mut self.doc) {
             self.selection.retain(|id| self.doc.object(*id).is_some());
             self.adopt_doc_context();
+            self.reconcile_viewport_height(old_h);
             self.dirty = self.saved_fingerprint != Some(crate::state::fingerprint(&self.doc));
             self.render_dirty = true;
             self.last_change = Instant::now();
@@ -1036,12 +1041,96 @@ mod tests {
     }
 
     fn run_frame(ctx: &egui::Context, app: &mut App) {
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1280.0, 820.0),
-        ));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
         let _ = ctx.run(input, |ctx| app.tick(ctx));
+    }
+
+    fn run_input_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.tick(ctx));
+    }
+
+    #[test]
+    fn wheel_over_canvas_pans_without_zooming() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0))],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -4.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!((app.pan.y + 4.0).abs() < 1e-3, "pan.y = {}", app.pan.y);
+        assert!(app.pan.x.abs() < 1e-3);
+        assert_eq!(app.zoom, 1.0);
+
+        app.pan = egui::Vec2::ZERO;
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0))],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-4.0, 0.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!((app.pan.x + 4.0).abs() < 1e-3, "pan.x = {}", app.pan.x);
+    }
+
+    #[test]
+    fn wheel_over_side_panel_does_not_pan_canvas() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(100.0, 400.0))],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -4.0),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.pan, egui::Vec2::ZERO);
     }
 
     #[test]
@@ -1124,16 +1213,76 @@ mod tests {
     }
 
     #[test]
+    fn canvas_height_change_anchors_the_paper_top() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+        let old_h = app.doc.canvas_height_dots;
+        app.set_canvas_height(old_h + 200);
+        assert_eq!(app.doc.canvas_height_dots, old_h + 200);
+        assert_eq!(app.pan.y, 100.0);
+
+        let pan = app.pan;
+        app.fit_pending = true;
+        app.set_canvas_height(old_h + 400);
+        assert_eq!(app.pan, pan, "refit paths keep their own viewport reset");
+    }
+
+    #[test]
+    fn undo_redo_keeps_the_paper_top_anchored() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+        let old_h = app.doc.canvas_height_dots;
+        app.set_canvas_height(old_h + 200);
+        app.record_edit(None);
+        assert_eq!(app.pan.y, 100.0);
+
+        app.undo();
+        assert_eq!(app.doc.canvas_height_dots, old_h);
+        assert_eq!(app.pan.y, 0.0, "undo restores the anchored top edge");
+        app.redo();
+        assert_eq!(app.doc.canvas_height_dots, old_h + 200);
+        assert_eq!(app.pan.y, 100.0);
+    }
+
+    #[test]
+    fn set_project_invalidates_stale_preview_and_inflight_renders() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.rendered_height_dots = 1234;
+        app.rendered_generation = 7;
+        app.render_generation = 7;
+        app.set_project(Document::new(), None);
+        assert_eq!(app.rendered_height_dots, 0);
+        assert!(app.rendered.is_none());
+        assert!(app.rendered_packed.is_none());
+        assert!(app.original_tex.is_none());
+        assert!(app.print_tex.is_none());
+        assert_eq!(app.rendered_generation, app.render_generation);
+        assert!(app.render_generation > 7, "old responses must be rejected");
+    }
+
+    #[test]
     fn tab_toggles_without_focus_navigation() {
         use_temp_xdg();
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx);
         for expected in [ViewMode::Print, ViewMode::Original] {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1280.0, 820.0),
-            ));
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 820.0),
+                )),
+                ..Default::default()
+            };
             input.events.push(egui::Event::Key {
                 key: egui::Key::Tab,
                 physical_key: None,

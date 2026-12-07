@@ -970,6 +970,56 @@ mod catprinter_render_golden {
         let expected = unhex("010000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000002810000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000025");
         assert_eq!(out.packed.data, expected);
     }
+
+    #[test]
+    fn area_resize_reaches_the_full_render_pipeline() {
+        // 4×4 ramp → 3×3 object with Area sampling. The per-pixel weights
+        // must survive resize, transform, effects and packing; a regression
+        // in any of those links changes the golden bytes below.
+        let mut img = GrayImage::new_white(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                img.set(x, y, (60 * x + 20 * y) as u8);
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(img.to_luma())
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut doc = Document::new();
+        let asset = doc.add_asset("ramp", "ramp.png", 4, 4, png);
+        doc.add_object(SceneObject::new(
+            1,
+            "ramp",
+            Transform::new(0.0, 0.0, 3.0, 3.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: EffectStack::default(),
+                quant: QuantSettings::Threshold { threshold: 124 },
+                nearest: false,
+                paint: Vec::new(),
+            },
+        ));
+        let params = RenderParams {
+            head_width_dots: 8,
+            paper_offset_dots: 0,
+            paper_width_dots: 8,
+            height_dots: 3,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
+        };
+        let out = Renderer::new().render(&doc, &params).unwrap();
+        let rows: Vec<Vec<u8>> = (0..3)
+            .map(|y| (0..3).map(|x| out.original.get(x, y)).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![vec![20, 95, 170], vec![45, 120, 195], vec![70, 145, 220]]
+        );
+        assert_eq!(out.packed.data, vec![0x01, 0x03, 0x03]);
+    }
 }
 
 #[cfg(test)]

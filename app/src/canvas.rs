@@ -234,6 +234,93 @@ fn best_snap(value: f32, targets: &[f32], threshold: f32) -> Option<f32> {
         })
 }
 
+/// Pan-y that keeps the paper's top edge at the same screen y when its
+/// height changes. Heights are dots; zoom is screen px per dot. `i64` avoids
+/// wrapping when the new height is much smaller than the old one.
+pub fn pan_y_keep_top(old_h: u32, new_h: u32, pan_y: f32, zoom: f32) -> f32 {
+    let delta = (new_h as i64 - old_h as i64) as f32;
+    pan_y + delta * 0.5 * zoom
+}
+
+/// Keep at least `overlap_px` of the paper inside the viewport on both axes.
+/// Centring on `view.center() + pan` is the canvas convention (see `show`).
+pub fn clamp_pan_to_keep_paper_visible(view: Rect, pan: Vec2, size: Vec2, overlap_px: f32) -> Vec2 {
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return pan;
+    }
+    let mut centre = view.center() + pan;
+    for axis in 0..2 {
+        let (span, min, max, limit) = if axis == 0 {
+            (
+                size.x,
+                view.left(),
+                view.right(),
+                overlap_px.min(size.x * 0.5),
+            )
+        } else {
+            (
+                size.y,
+                view.top(),
+                view.bottom(),
+                overlap_px.min(size.y * 0.5),
+            )
+        };
+        let coord = if axis == 0 { centre.x } else { centre.y };
+        let clamped = coord.clamp(min + limit - span * 0.5, max - limit + span * 0.5);
+        if axis == 0 {
+            centre.x = clamped;
+        } else {
+            centre.y = clamped;
+        }
+    }
+    centre - view.center()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewPlacement {
+    pub rect: Rect,
+    pub uv: Rect,
+}
+
+/// Place a texture rendered for `rendered_h` dots inside a paper rect for
+/// `current_h` dots without changing the on-screen size of one dot. V=0 is the
+/// logical top (`upload_gray` writes top-down, `upload_packed` un-rotates the
+/// printer's 180° raster). Grow: old ink stays 1:1 at the top and the new
+/// bottom is blank. Shrink: crop old bottom rows. Never rescale.
+pub fn preview_placement(
+    paper_rect: Rect,
+    zoom: f32,
+    rendered_h: u32,
+    current_h: u32,
+    base_uv: Rect,
+) -> Option<PreviewPlacement> {
+    if rendered_h == 0 || current_h == 0 || zoom <= 0.0 {
+        return None; // no metadata: hide rather than guess
+    }
+    if rendered_h == current_h {
+        return Some(PreviewPlacement {
+            rect: paper_rect,
+            uv: base_uv,
+        });
+    }
+    if current_h > rendered_h {
+        let h = (rendered_h as f32 * zoom).min(paper_rect.height());
+        let rect = Rect::from_min_size(paper_rect.min, Vec2::new(paper_rect.width(), h));
+        return Some(PreviewPlacement { rect, uv: base_uv });
+    }
+    let uv = Rect::from_min_max(
+        Pos2::new(base_uv.min.x, 0.0),
+        Pos2::new(
+            base_uv.max.x,
+            (current_h as f32 / rendered_h as f32).clamp(0.0, 1.0),
+        ),
+    );
+    Some(PreviewPlacement {
+        rect: paper_rect,
+        uv,
+    })
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let full = ui.available_rect_before_wrap();
     if full.width() < 40.0 || full.height() < 40.0 {
@@ -263,25 +350,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let size = Vec2::new(cw * app.zoom, ch * app.zoom);
     let origin = view.center() + app.pan - size * 0.5;
 
-    // ---------------- zoom ----------------
+    // ---------------- wheel: pan on X/Y, zoom with Ctrl/Cmd ----------------
     if resp.hovered() {
-        let (scroll, zoom_delta, pointer) =
-            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
-        if zoom_delta != 1.0 {
-            let p = pointer.unwrap_or(view.center());
-            zoom_around(app, &view, &origin, p, zoom_delta, cw, ch);
-        } else if scroll.y.abs() > 0.0 {
-            let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            if ctrl {
+        let (scroll, zoom_delta, pointer, zoom_key) = ui.input(|i| {
+            (
+                i.smooth_scroll_delta,
+                i.zoom_delta(),
+                i.pointer.hover_pos(),
+                i.modifiers.ctrl || i.modifiers.command || i.modifiers.mac_cmd,
+            )
+        });
+        match wheel_pan_delta(scroll.x, scroll.y, zoom_delta, zoom_key) {
+            Some((dx, dy)) => app.pan += Vec2::new(dx, dy),
+            None if zoom_delta != 1.0 => {
                 let p = pointer.unwrap_or(view.center());
-                let factor = (scroll.y * 0.0015).exp();
-                zoom_around(app, &view, &origin, p, factor, cw, ch);
+                zoom_around(app, &view, &origin, p, zoom_delta, cw, ch);
             }
+            None => {}
         }
     }
-    // Recompute after zoom.
+    // Recompute after zoom. When only the paper height changed, pull the
+    // viewport back so a previously off-centre paper cannot leave the view.
     let zoom = app.zoom;
     let size = Vec2::new(cw * zoom, ch * zoom);
+    if app.viewport_height_dots != app.doc.canvas_height_dots {
+        if !matches!(app.canvas_drag, Some(CanvasDrag::CanvasHeight { .. })) {
+            app.pan = clamp_pan_to_keep_paper_visible(view, app.pan, size, 24.0);
+        }
+        app.viewport_height_dots = app.doc.canvas_height_dots;
+    }
     let mut origin = view.center() + app.pan - size * 0.5;
     if let Some(CanvasDrag::CanvasHeight { top, .. }) = &app.canvas_drag {
         origin.y = *top;
@@ -590,7 +687,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         let max_dots = (max_mm * app.dots_per_mm()).round() as i64;
                         h = h.min(max_dots.max(cprint_doc::MIN_CANVAS_HEIGHT_DOTS as i64));
                     }
-                    app.doc.canvas_height_dots = h as u32;
+                    app.set_canvas_height(h as u32);
                     *changed = true;
                     app.render_dirty = true;
                     app.last_change = std::time::Instant::now();
@@ -669,6 +766,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 CanvasDrag::CanvasHeight { changed, .. } => {
                     if changed {
+                        // The drag frames pinned the paper top and skipped the
+                        // clamp; re-check visibility once the drag is released.
+                        app.pan = clamp_pan_to_keep_paper_visible(view, app.pan, size, 24.0);
                         app.record_edit(Some(CoalesceKey::document("canvas-height")));
                     }
                 }
@@ -788,7 +888,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ViewMode::Print => app.print_tex.as_ref(),
     };
     if let Some(tex) = tex {
-        let uv = match app.mode {
+        let base_uv = match app.mode {
             ViewMode::Original => Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             ViewMode::Print => {
                 let head = app.head_width_dots() as f32;
@@ -797,7 +897,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Rect::from_min_max(Pos2::new(off / head, 0.0), Pos2::new((off + w) / head, 1.0))
             }
         };
-        painter.image(tex.id(), paper_rect, uv, Color32::WHITE);
+        if let Some(placement) = preview_placement(
+            paper_rect,
+            zoom,
+            app.rendered_height_dots,
+            app.doc.canvas_height_dots,
+            base_uv,
+        ) {
+            painter.image(tex.id(), placement.rect, placement.uv, Color32::WHITE);
+        }
+        // Otherwise the paper stays white: a texture rendered for a different
+        // height must never be stretched over the new paper geometry.
     }
 
     // Dot grid (auto in print mode at >=400%).
@@ -968,6 +1078,33 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         egui::FontId::monospace(11.0),
         Color32::from_gray(140),
     );
+}
+
+/// Decide what a wheel event does on the canvas, without egui.
+///
+/// `scroll_x`/`scroll_y` are egui's `smooth_scroll_delta` in screen pixels
+/// (Shift+wheel and horizontal trackpad scrolling arrive in `x`);
+/// `zoom_delta` is `InputState::zoom_delta()` (Ctrl/Cmd+wheel or pinch);
+/// `zoom_key` says whether Ctrl/Cmd is held. egui diverts Ctrl/Cmd wheel
+/// into `zoom_delta` and leaves `smooth_scroll_delta` at zero, so a manual
+/// `exp()` zoom branch is neither needed nor reachable.
+///
+/// The returned delta is added to `app.pan` unchanged: egui defines the sign
+/// of `smooth_scroll_delta` as the direction the viewed content should move,
+/// and `app.pan` is exactly that content offset. Do not negate it.
+fn wheel_pan_delta(
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom_delta: f32,
+    zoom_key: bool,
+) -> Option<(f32, f32)> {
+    if zoom_key || zoom_delta != 1.0 {
+        return None; // zoom wins: never pan while zooming
+    }
+    if scroll_x == 0.0 && scroll_y == 0.0 {
+        return None;
+    }
+    Some((scroll_x, scroll_y))
 }
 
 fn zoom_around(
@@ -1286,6 +1423,142 @@ mod tests {
         let res = resize_transform(&orig, Handle::E, Vec2::new(30.0, 0.0), true, 12.0, false);
         assert!((res.transform.w - 130.0).abs() < 0.01);
         assert!((res.transform.h - 20.0).abs() < 0.01);
+    }
+
+    fn assert_delta(got: Option<(f32, f32)>, want: (f32, f32)) {
+        let got = got.expect("expected a pan delta");
+        assert!((got.0 - want.0).abs() < 1e-6, "x: {} != {}", got.0, want.0);
+        assert!((got.1 - want.1).abs() < 1e-6, "y: {} != {}", got.1, want.1);
+    }
+
+    #[test]
+    fn plain_vertical_wheel_pans_both_signs() {
+        assert_delta(wheel_pan_delta(0.0, -40.0, 1.0, false), (0.0, -40.0));
+        assert_delta(wheel_pan_delta(0.0, 40.0, 1.0, false), (0.0, 40.0));
+    }
+
+    #[test]
+    fn horizontal_scroll_pans_x() {
+        assert_delta(wheel_pan_delta(-24.0, 0.0, 1.0, false), (-24.0, 0.0));
+        assert_delta(wheel_pan_delta(12.0, -8.0, 1.0, false), (12.0, -8.0));
+    }
+
+    #[test]
+    fn ctrl_or_cmd_wheel_never_pans() {
+        // Modifier guard works even with a stale non-zero smooth delta.
+        assert_eq!(wheel_pan_delta(0.0, -40.0, 1.0, true), None);
+        assert_eq!(wheel_pan_delta(0.0, -40.0, 1.005, true), None);
+    }
+
+    #[test]
+    fn pinch_zoom_never_pans() {
+        assert_eq!(wheel_pan_delta(0.0, -40.0, 1.1, false), None);
+        assert_eq!(wheel_pan_delta(0.0, -40.0, 0.9, false), None);
+    }
+
+    #[test]
+    fn no_scroll_is_noop() {
+        assert_eq!(wheel_pan_delta(0.0, 0.0, 1.0, false), None);
+    }
+
+    fn paper_top(view_center_y: f32, pan_y: f32, height: f32, zoom: f32) -> f32 {
+        view_center_y + pan_y - height * zoom * 0.5
+    }
+
+    #[test]
+    fn height_change_keeps_paper_top_when_growing_or_shrinking() {
+        let (center, zoom, old_h) = (500.0, 1.0, 1000u32);
+        let top_before = paper_top(center, 0.0, old_h as f32, zoom);
+        let pan = pan_y_keep_top(old_h, 1200, 0.0, zoom);
+        assert_eq!(pan, 100.0);
+        assert!((paper_top(center, pan, 1200.0, zoom) - top_before).abs() < 1e-3);
+        let pan = pan_y_keep_top(old_h, 800, 0.0, zoom);
+        assert_eq!(pan, -100.0);
+        assert!((paper_top(center, pan, 800.0, zoom) - top_before).abs() < 1e-3);
+    }
+
+    #[test]
+    fn height_pan_compensation_scales_with_zoom() {
+        assert_eq!(pan_y_keep_top(1000, 1200, 0.0, 2.0), 200.0);
+        assert_eq!(pan_y_keep_top(1000, 1000, 47.0, 2.0), 47.0);
+    }
+
+    #[test]
+    fn clamp_keeps_shrunk_paper_in_view() {
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 600.0));
+        let pan = Vec2::new(0.0, -2600.0);
+        let old = Rect::from_center_size(view.center() + pan, Vec2::new(384.0, 4000.0));
+        assert!(old.bottom() < view.top()); // fully above the viewport
+
+        let size = Vec2::new(384.0, 1000.0);
+        let clamped = clamp_pan_to_keep_paper_visible(view, pan, size, 24.0);
+        let paper = Rect::from_center_size(view.center() + clamped, size);
+        assert!(paper.bottom() > view.top() + 23.0);
+        assert!(paper.top() < view.bottom() - 23.0);
+    }
+
+    #[test]
+    fn clamp_leaves_a_visible_paper_untouched() {
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 600.0));
+        let size = Vec2::new(384.0, 500.0);
+        let pan = Vec2::new(100.0, -50.0);
+        assert_eq!(clamp_pan_to_keep_paper_visible(view, pan, size, 24.0), pan);
+    }
+
+    #[test]
+    fn preview_grow_keeps_one_dot_per_pixel() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(384.0, 1200.0));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let p = preview_placement(rect, 1.0, 1000, 1200, uv).unwrap();
+        assert!((p.rect.height() - 1000.0).abs() < 1e-3);
+        assert_eq!(p.rect.min, rect.min);
+        assert_eq!(p.uv, uv);
+    }
+
+    #[test]
+    fn preview_shrink_crops_the_old_bottom_without_flipping() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(384.0, 1000.0));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let p = preview_placement(rect, 1.0, 1200, 1000, uv).unwrap();
+        assert_eq!(p.rect, rect);
+        assert_eq!(p.uv.min.y, 0.0);
+        assert!((p.uv.max.y - 1000.0 / 1200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preview_grow_respects_zoom_and_shrink_preserves_print_u_range() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(384.0, 2400.0));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let p = preview_placement(rect, 2.0, 1000, 1200, uv).unwrap();
+        assert_eq!(p.rect.min, rect.min);
+        assert!((p.rect.height() - 2000.0).abs() < 1e-3);
+        assert_eq!(p.uv, uv);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(384.0, 1000.0));
+        let print_uv = Rect::from_min_max(Pos2::new(0.1, 0.0), Pos2::new(0.9, 1.0));
+        let p = preview_placement(rect, 1.0, 1200, 1000, print_uv).unwrap();
+        assert_eq!(p.rect, rect);
+        assert_eq!(p.uv.min, Pos2::new(0.1, 0.0));
+        assert!((p.uv.max.x - 0.9).abs() < 1e-6);
+        assert!((p.uv.max.y - 1000.0 / 1200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preview_rejects_zero_zoom_or_zero_current_height() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(384.0, 1000.0));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        assert_eq!(preview_placement(rect, 0.0, 1000, 1200, uv), None);
+        assert_eq!(preview_placement(rect, 1.0, 1000, 0, uv), None);
+    }
+
+    #[test]
+    fn preview_matched_height_preserves_print_uv_and_missing_metadata_hides() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(384.0, 1000.0));
+        let print_uv = Rect::from_min_max(Pos2::new(0.1, 0.0), Pos2::new(0.9, 1.0));
+        let p = preview_placement(rect, 1.5, 1000, 1000, print_uv).unwrap();
+        assert_eq!(p.rect, rect);
+        assert_eq!(p.uv, print_uv);
+        assert_eq!(preview_placement(rect, 1.0, 0, 1000, print_uv), None);
     }
 
     #[test]
