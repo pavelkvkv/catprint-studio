@@ -1248,6 +1248,132 @@ mod tests {
     }
 
     #[test]
+    fn guide_pull_move_and_drop_into_ruler() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+
+        let press = egui::pos2(400.0, 112.0); // top ruler strip
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(press)]);
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(410.0, 300.0))],
+        );
+        assert_eq!(app.doc.guides.len(), 1);
+        assert_eq!(app.doc.guides[0].axis, cprint_doc::GuideAxis::Vertical);
+        assert!(matches!(
+            app.canvas_drag,
+            Some(crate::canvas::CanvasDrag::Guide { .. })
+        ));
+        let coord = app.doc.guides[0].coord;
+
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(410.0, 300.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(app.canvas_drag.is_none());
+        assert_eq!(app.doc.guides.len(), 1);
+
+        // Grab the line in the view and drop it back into the ruler: removed.
+        let on_line = egui::pos2(410.0, 300.0);
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(on_line)]);
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: on_line,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(410.0, 112.0))],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(410.0, 112.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            app.doc.guides.is_empty(),
+            "guide dropped into ruler must be removed"
+        );
+        assert!(coord.is_finite());
+    }
+
+    #[test]
+    fn horizontal_guide_pull_is_recorded_for_undo() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+
+        let press = egui::pos2(240.0, 300.0); // left ruler gutter
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(press)]);
+        let undo0 = app.history.undo_len();
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let release = egui::pos2(500.0, 300.0); // straight horizontal drag into paper
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(release)]);
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: release,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.doc.guides.len(), 1, "guide created and kept");
+        assert_eq!(app.doc.guides[0].axis, cprint_doc::GuideAxis::Horizontal);
+        assert!(app.dirty, "creating a guide must mark the document dirty");
+        assert_eq!(
+            app.history.undo_len(),
+            undo0 + 1,
+            "creating a guide must be undoable"
+        );
+    }
+
+    #[test]
     fn wheel_over_canvas_pans_without_zooming() {
         use_temp_xdg();
         let ctx = egui::Context::default();
@@ -1611,10 +1737,6 @@ mod tests {
         assert!(!app.render_busy, "worker finished");
         assert_eq!(app.rendered_generation, app.render_generation);
         assert!(!app.render_dirty, "no further render was scheduled");
-        eprintln!(
-            "OLD height={old_h}, NEW height={new_h}, rendered height={}",
-            app.rendered_height_dots
-        );
         assert_eq!(
             app.rendered_height_dots, new_h,
             "raster must reflect the same-frame edit"

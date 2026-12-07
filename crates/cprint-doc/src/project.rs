@@ -86,6 +86,8 @@ fn migrate(doc: &mut Document) {
     if doc.next_asset_id == 0 {
         doc.next_asset_id = doc.assets.keys().copied().max().unwrap_or(0) + 1;
     }
+    // Guides are additive; just discard corrupt coordinates from hand-edited files.
+    doc.sanitize_guides();
 }
 
 pub fn load_project(path: &Path) -> Result<Document, ProjectError> {
@@ -128,7 +130,7 @@ fn temp_path_for(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ObjectKind, SceneObject, TextObject, Transform};
+    use crate::types::{Guide, GuideAxis, ObjectKind, SceneObject, TextObject, Transform};
 
     #[test]
     fn roundtrip_in_memory() {
@@ -154,6 +156,39 @@ mod tests {
         let asset = loaded.assets.values().next().unwrap();
         assert_eq!(asset.data.as_slice(), &[1, 2, 3, 4]);
         assert_eq!(asset.name, "photo");
+    }
+
+    #[test]
+    fn guides_survive_project_roundtrip() {
+        let mut doc = Document::new();
+        doc.add_guide(GuideAxis::Vertical, 123.5);
+        doc.add_guide(GuideAxis::Horizontal, 48.25);
+
+        let loaded = project_from_bytes(&project_to_bytes(&doc).unwrap()).unwrap();
+        assert_eq!(
+            loaded.guides,
+            vec![
+                Guide {
+                    id: 1,
+                    axis: GuideAxis::Vertical,
+                    coord: 123.5
+                },
+                Guide {
+                    id: 2,
+                    axis: GuideAxis::Horizontal,
+                    coord: 48.25
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn old_project_json_without_guides_still_loads() {
+        let doc: Document = serde_json::from_str(
+            r#"{"format_version":1,"paper_profile_id":"paper-57","canvas_height_dots":960,"assets":{},"objects":[],"next_object_id":1,"next_asset_id":1}"#,
+        )
+        .unwrap();
+        assert!(doc.guides.is_empty());
     }
 
     #[test]

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    AssetId, ObjectId, ObjectKind, OutputMode, PackedRaster, SceneObject, Transform,
+    AssetId, Guide, GuideAxis, ObjectId, ObjectKind, OutputMode, PackedRaster, SceneObject,
+    Transform,
 };
 
 /// Current `.cprint` JSON format version.
@@ -83,6 +84,12 @@ pub struct Document {
     pub printer_width_dots: Option<u32>,
     #[serde(default)]
     pub output_mode: OutputMode,
+    /// Ruler guides in printer dots. Additive field: old projects load with
+    /// an empty list; guides do not affect the printed raster.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<Guide>,
+    #[serde(default)]
+    pub next_guide_id: u64,
 }
 
 impl Default for Document {
@@ -99,6 +106,8 @@ impl Default for Document {
             printer_dpi: None,
             printer_width_dots: None,
             output_mode: OutputMode::Bw,
+            guides: Vec::new(),
+            next_guide_id: 1,
         }
     }
 }
@@ -106,6 +115,65 @@ impl Default for Document {
 impl Document {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // ------------------------------------------------------------------
+    // Guides (editor-only overlay, persisted so they survive save/undo)
+    // ------------------------------------------------------------------
+    pub fn add_guide(&mut self, axis: GuideAxis, coord: f32) -> Option<u64> {
+        if !coord.is_finite() {
+            return None;
+        }
+        let id = self.next_guide_id;
+        self.next_guide_id = self.next_guide_id.saturating_add(1);
+        self.guides.push(Guide { id, axis, coord });
+        Some(id)
+    }
+
+    pub fn guide_index(&self, id: u64) -> Option<usize> {
+        self.guides.iter().position(|g| g.id == id)
+    }
+
+    pub fn guides_on_axis(&self, axis: GuideAxis) -> impl Iterator<Item = (usize, &Guide)> + '_ {
+        self.guides
+            .iter()
+            .enumerate()
+            .filter(move |(_, g)| g.axis == axis)
+    }
+
+    /// Returns `false` for a missing id, axis change or non-finite coordinate,
+    /// so a drag cannot corrupt an unrelated guide after undo/redo.
+    pub fn move_guide(&mut self, id: u64, axis: GuideAxis, coord: f32) -> bool {
+        if !coord.is_finite() {
+            return false;
+        }
+        match self.guides.iter_mut().find(|g| g.id == id) {
+            Some(g) if g.axis == axis => {
+                g.coord = coord;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn remove_guide(&mut self, id: u64) -> Option<Guide> {
+        self.guide_index(id).map(|i| self.guides.remove(i))
+    }
+
+    /// Keep physical millimetre positions when the printer DPI changes.
+    pub fn scale_guides(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            for g in &mut self.guides {
+                g.coord *= scale;
+            }
+        }
+    }
+
+    /// Idempotent cleanup for hand-edited project.json files.
+    pub fn sanitize_guides(&mut self) {
+        self.guides.retain(|g| g.coord.is_finite());
+        let max_id = self.guides.iter().map(|g| g.id).max().unwrap_or(0);
+        self.next_guide_id = self.next_guide_id.max(max_id + 1);
     }
 
     // ------------------------------------------------------------------
@@ -358,5 +426,32 @@ impl Document {
     pub fn clamp_transform(t: &mut Transform) {
         t.w = t.w.max(1.0);
         t.h = t.h.max(1.0);
+    }
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+
+    #[test]
+    fn guide_ids_are_stable_when_the_list_is_reordered() {
+        let mut doc = Document::new();
+        let a = doc.add_guide(GuideAxis::Vertical, 10.0).unwrap();
+        let b = doc.add_guide(GuideAxis::Horizontal, 20.0).unwrap();
+        assert!(doc.remove_guide(a).is_some());
+        let c = doc.add_guide(GuideAxis::Vertical, 30.0).unwrap();
+        assert_ne!(c, a);
+        assert_ne!(c, b);
+
+        assert!(doc.move_guide(b, GuideAxis::Horizontal, 21.0));
+        assert!(
+            !doc.move_guide(a, GuideAxis::Vertical, 99.0),
+            "removed id stays invalid"
+        );
+        assert!(
+            !doc.move_guide(c, GuideAxis::Horizontal, 31.0),
+            "axis is checked"
+        );
+        assert_eq!(doc.guide_index(c), Some(1));
     }
 }

@@ -76,6 +76,24 @@ impl Transform {
     }
 }
 
+/// Axis of a ruler guide. A vertical guide fixes `x`, a horizontal one `y`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Non-printing guide pulled out of a ruler. `coord` is in printer dots along
+/// the axis and may be fractional; it can lie outside the paper until dropped.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Guide {
+    /// Stable identity: a drag keeps working even if undo replaces the list.
+    pub id: u64,
+    pub axis: GuideAxis,
+    pub coord: f32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Align {

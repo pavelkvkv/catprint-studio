@@ -514,6 +514,13 @@ impl App {
         self.last_change = Instant::now();
     }
 
+    /// Guides are an editor overlay: they enter undo/autosave but must not
+    /// invalidate the raster, which is byte-identical with or without them.
+    pub fn record_guide_edit(&mut self, key: Option<CoalesceKey>) {
+        self.history.record(&self.doc, key);
+        self.dirty = true;
+    }
+
     pub fn object(&self, id: ObjectId) -> Option<&cprint_doc::SceneObject> {
         self.doc.object(id)
     }
@@ -613,6 +620,7 @@ impl App {
                     }
                 }
             }
+            self.doc.scale_guides(scale);
             self.doc.canvas_height_dots =
                 (self.doc.canvas_height_dots as f32 * scale).round().clamp(
                     cprint_doc::MIN_CANVAS_HEIGHT_DOTS as f32,

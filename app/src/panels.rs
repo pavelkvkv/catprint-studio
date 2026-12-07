@@ -787,8 +787,18 @@ fn tools_tab(app: &mut App, ui: &mut Ui) {
     ui.label(RichText::new("Привязки").strong());
     ui.checkbox(
         &mut app.snap_enabled,
-        "Привязки к объектам и краям (Alt — отключить)",
+        "Привязки к объектам, краям и направляющим (Alt — отключить)",
     );
+    ui.label(
+        RichText::new("Направляющие тянутся из линеек; удалить — в линейку или за бумагу.")
+            .small()
+            .weak(),
+    );
+    if !app.doc.guides.is_empty() && ui.button("Очистить направляющие").clicked()
+    {
+        app.doc.guides.clear();
+        app.record_guide_edit(Some(CoalesceKey::document("guides-clear")));
+    }
     ui.checkbox(&mut app.snap_to_dots, "Привязка позиции к сетке точек");
     ui.checkbox(&mut app.show_grid, "Показывать сетку точек");
     ui.horizontal(|ui| {

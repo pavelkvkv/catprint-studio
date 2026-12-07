@@ -2,11 +2,12 @@
 //! snapping, dot grid and canvas-height handle.
 
 use cprint_doc::{
-    CoalesceKey, ObjectId, ObjectKind, PaintPoint, PaintStroke, SceneObject, Transform,
+    CoalesceKey, Guide, GuideAxis, ObjectId, ObjectKind, PaintPoint, PaintStroke, SceneObject,
+    Transform,
 };
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
-use crate::state::{App, DrawTool, ViewMode};
+use crate::state::{App, DrawTool, Units, ViewMode};
 use crate::util;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +64,14 @@ pub enum CanvasDrag {
         stroke_index: usize,
         start: (f32, f32),
         erase: bool,
+    },
+    Guide {
+        id: u64,
+        axis: GuideAxis,
+        coord: f32,
+        last: Pos2,
+        moved: bool,
+        created: bool,
     },
 }
 
@@ -209,8 +218,19 @@ fn draw_target(app: &App, press: Pos2) -> Option<(ObjectId, (f32, f32, f32))> {
 fn snap_targets(app: &App, exclude: &[ObjectId]) -> (Vec<f32>, Vec<f32>) {
     let w = app.paper_width_dots() as f32;
     let h = app.doc.canvas_height_dots as f32;
-    let mut xs = vec![0.0, w * 0.5, w];
-    let mut ys = vec![0.0, h * 0.5, h];
+    // Guides come first so they win ties against paper/object edges.
+    let mut xs: Vec<f32> = app
+        .doc
+        .guides_on_axis(GuideAxis::Vertical)
+        .map(|(_, g)| g.coord)
+        .collect();
+    let mut ys: Vec<f32> = app
+        .doc
+        .guides_on_axis(GuideAxis::Horizontal)
+        .map(|(_, g)| g.coord)
+        .collect();
+    xs.extend([0.0, w * 0.5, w]);
+    ys.extend([0.0, h * 0.5, h]);
     for obj in &app.doc.objects {
         if exclude.contains(&obj.id) || !obj.visible {
             continue;
@@ -232,6 +252,130 @@ fn best_snap(value: f32, targets: &[f32], threshold: f32) -> Option<f32> {
                 .partial_cmp(&b.abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
+}
+
+pub const GUIDE_HIT_PX: f32 = 6.0;
+
+/// Ruler gutters in screen space. The top strip owns the top-left corner,
+/// matching `draw_rulers`, which paints it last.
+pub fn ruler_gutter(p: Pos2, full: Rect, view: Rect) -> Option<GuideAxis> {
+    if p.x < full.left() || p.x > full.right() || p.y < full.top() || p.y > full.bottom() {
+        return None;
+    }
+    if p.y < view.top() {
+        return Some(GuideAxis::Vertical);
+    }
+    if p.x < view.left() {
+        return Some(GuideAxis::Horizontal);
+    }
+    None
+}
+
+/// Coordinate of a new guide pulled out of a ruler. The screen strip decides
+/// the axis even when a zoomed paper lies underneath it.
+pub fn guide_from_gutter(
+    p: Pos2,
+    full: Rect,
+    view: Rect,
+    origin: Pos2,
+    zoom: f32,
+) -> Option<Guide> {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let axis = ruler_gutter(p, full, view)?;
+    let coord = match axis {
+        GuideAxis::Vertical => (p.x - origin.x) / zoom,
+        GuideAxis::Horizontal => (p.y - origin.y) / zoom,
+    };
+    if !coord.is_finite() {
+        return None;
+    }
+    // `id` is assigned by Document::add_guide; 0 here is a temporary value.
+    Some(Guide { id: 0, axis, coord })
+}
+
+/// Nearest guide line to a screen point within `tol` pixels.
+pub fn hit_guide(p: Pos2, guides: &[Guide], origin: Pos2, zoom: f32, tol: f32) -> Option<usize> {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let mut best: Option<(f32, usize)> = None;
+    for (i, g) in guides.iter().enumerate() {
+        let d = match g.axis {
+            GuideAxis::Vertical => (p.x - (origin.x + g.coord * zoom)).abs(),
+            GuideAxis::Horizontal => (p.y - (origin.y + g.coord * zoom)).abs(),
+        };
+        if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+/// Grabbing an existing marker in a ruler strip must not create a duplicate.
+pub fn hit_guide_marker(
+    p: Pos2,
+    guides: &[Guide],
+    full: Rect,
+    view: Rect,
+    origin: Pos2,
+    zoom: f32,
+    tol: f32,
+) -> Option<usize> {
+    if !full.contains(p) {
+        return None;
+    }
+    // Test both marker bands before ruler_gutter's axis ownership: the
+    // top strip owns the corner for drawing, but a horizontal marker can
+    // still live in the left strip above `view.top()`.
+    let axis = if (view.top() - 9.0..view.top() + 3.0).contains(&p.y) {
+        GuideAxis::Vertical
+    } else if (view.left() - 9.0..view.left() + 3.0).contains(&p.x) {
+        GuideAxis::Horizontal
+    } else {
+        return None;
+    };
+    hit_guide(p, guides, origin, zoom, tol).filter(|&i| guides[i].axis == axis)
+}
+
+/// A guide is removed when dropped in a ruler strip (even if the paper is
+/// underneath it) or outside the printable paper area.
+pub fn guide_drop_removes(p: Pos2, full: Rect, view: Rect, paper_rect: Rect) -> bool {
+    ruler_gutter(p, full, view).is_some() || !paper_rect.contains(p)
+}
+
+pub fn guide_segment(g: Guide, view: Rect, origin: Pos2, zoom: f32) -> (Pos2, Pos2) {
+    match g.axis {
+        GuideAxis::Vertical => {
+            let x = origin.x + g.coord * zoom;
+            (Pos2::new(x, view.top()), Pos2::new(x, view.bottom()))
+        }
+        GuideAxis::Horizontal => {
+            let y = origin.y + g.coord * zoom;
+            (Pos2::new(view.left(), y), Pos2::new(view.right(), y))
+        }
+    }
+}
+
+/// Fractional value for the live drag label; `format_length` in panels.rs
+/// rounds too aggressively for a guide being positioned by hand.
+pub fn format_guide_value(dots: f32, units: Units, dpi: f32) -> String {
+    match units {
+        Units::Mm => format!("{:.2} мм", util::dots_to_mm(dots, dpi)),
+        Units::Dots => format!("{dots:.1} px"),
+    }
+}
+
+pub fn guide_label_anchor(p: Pos2, full: Rect, size: Vec2) -> Pos2 {
+    Pos2::new(
+        (p.x + 14.0)
+            .min(full.right() - size.x - 2.0)
+            .max(full.left() + 2.0),
+        (p.y + 14.0)
+            .min(full.bottom() - size.y - 2.0)
+            .max(full.top() + 2.0),
+    )
 }
 
 /// Pan-y that keeps the paper's top edge at the same screen y when its
@@ -401,9 +545,44 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if resp.drag_started() {
         app.selection.retain(|id| app.doc.object(*id).is_some());
     }
+    // Ruler markers and lines are grabbable, but an explicit paint or pan
+    // intent always wins over a guide crossing the sheet.
+    if resp.drag_started() && app.canvas_drag.is_none() && !middle && !space {
+        let marker = hit_guide_marker(press, &app.doc.guides, full, view, origin, zoom, 8.0);
+        let captured = if let Some(i) = marker {
+            Some((app.doc.guides[i], false))
+        } else if let Some(g) = guide_from_gutter(press, full, view, origin, zoom) {
+            app.doc
+                .add_guide(g.axis, g.coord)
+                .map(|id| (Guide { id, ..g }, true))
+        } else if view.contains(press) && app.tool == DrawTool::Select {
+            hit_guide(press, &app.doc.guides, origin, zoom, GUIDE_HIT_PX)
+                .map(|i| (app.doc.guides[i], false))
+        } else {
+            None
+        };
+        if let Some((g, created)) = captured {
+            app.canvas_drag = Some(CanvasDrag::Guide {
+                id: g.id,
+                axis: g.axis,
+                coord: g.coord,
+                last: press,
+                moved: false,
+                created,
+            });
+        }
+    }
     // The ruler gutters are not part of the sheet: do not start an invisible
     // paint/selection there just because the paper is panned underneath them.
-    if resp.drag_started() && view.contains(press) {
+    let guide_blocks_sheet = app.tool == DrawTool::Select
+        && !space
+        && !middle
+        && hit_guide(press, &app.doc.guides, origin, zoom, GUIDE_HIT_PX).is_some();
+    if resp.drag_started()
+        && view.contains(press)
+        && app.canvas_drag.is_none()
+        && !guide_blocks_sheet
+    {
         // egui reports `drag_started` only after the pointer has already moved.
         // Hit-test the *press* position, otherwise a fast drag off a handle is
         // interpreted as a drag of the object underneath (wrong layer/action).
@@ -607,8 +786,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         min_text_height(app),
                         shift,
                     );
+                    // Resize keeps its own anchor-preserving local-axis math;
+                    // snapping is applied to moves, where rotated bounds are
+                    // available and cannot corrupt the preserved edge.
+                    let t = res.transform;
                     if let Some(obj) = app.doc.object_mut(*id) {
-                        let t = res.transform;
                         if *is_text && res.clamped_min {
                             app.min_text_warn_until = Some(
                                 std::time::Instant::now() + std::time::Duration::from_millis(450),
@@ -743,6 +925,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.render_dirty = true;
                     app.last_change = std::time::Instant::now();
                 }
+                CanvasDrag::Guide {
+                    id,
+                    axis,
+                    coord,
+                    last,
+                    moved,
+                    ..
+                } => {
+                    *last = p;
+                    let cur = to_canvas(p);
+                    let value = match axis {
+                        GuideAxis::Vertical => cur.x,
+                        GuideAxis::Horizontal => cur.y,
+                    };
+                    if app.doc.move_guide(*id, *axis, value) {
+                        *coord = value;
+                        *moved = true;
+                    }
+                    // Guides do not affect the raster: no render invalidation.
+                }
                 CanvasDrag::Marquee { current, .. } => {
                     *current = to_canvas(p);
                 }
@@ -798,14 +1000,43 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                CanvasDrag::Guide {
+                    id,
+                    axis,
+                    last,
+                    moved,
+                    created,
+                    ..
+                } => {
+                    let p = resp.interact_pointer_pos().unwrap_or(last);
+                    let removed = guide_drop_removes(p, full, view, paper_rect)
+                        && app.doc.remove_guide(id).is_some();
+                    if !removed && app.doc.guide_index(id).is_some() {
+                        let cur = to_canvas(p);
+                        let value = match axis {
+                            GuideAxis::Vertical => cur.x,
+                            GuideAxis::Horizontal => cur.y,
+                        };
+                        app.doc.move_guide(id, axis, value);
+                    }
+                    // `move_guide` is intentionally idempotent, so rely on the
+                    // drag flags rather than its return value for history.
+                    if removed || ((created || moved) && app.doc.guide_index(id).is_some()) {
+                        app.record_guide_edit(Some(CoalesceKey::document("guide")));
+                    }
+                }
                 _ => {}
             }
             app.history.break_coalescing();
         }
     }
 
+    // A plain click on a guide must not change selection underneath it.
+    let guide_click = hit_guide(press, &app.doc.guides, origin, zoom, GUIDE_HIT_PX).is_some()
+        || hit_guide_marker(press, &app.doc.guides, full, view, origin, zoom, 8.0).is_some();
+
     // ---------------- click (no drag) ----------------
-    if resp.clicked() && view.contains(press) {
+    if resp.clicked() && view.contains(press) && !guide_click {
         if let Some(p) = resp.interact_pointer_pos() {
             let canvas_p = to_canvas(p);
             let alt = ui.input(|i| i.modifiers.alt);
@@ -837,7 +1068,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    if resp.double_clicked() && view.contains(press) {
+    if resp.double_clicked() && view.contains(press) && !guide_click {
         if let Some(id) = app.primary_selection() {
             if let Some(obj) = app.doc.object(id) {
                 if matches!(obj.kind, ObjectKind::Text(_)) {
@@ -849,8 +1080,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // Cursor feedback for the current hover target.
-    if let Some(p) = resp.hover_pos().filter(|p| view.contains(*p)) {
-        if app.tool != DrawTool::Select && draw_target(app, to_canvas(p)).is_some() {
+    if let Some(p) = resp.hover_pos() {
+        let guide_axis = hit_guide_marker(p, &app.doc.guides, full, view, origin, zoom, 8.0)
+            .map(|i| app.doc.guides[i].axis)
+            .or_else(|| ruler_gutter(p, full, view))
+            .or_else(|| {
+                hit_guide(p, &app.doc.guides, origin, zoom, GUIDE_HIT_PX)
+                    .map(|i| app.doc.guides[i].axis)
+            });
+        if let Some(axis) = guide_axis {
+            ui.ctx().set_cursor_icon(match axis {
+                GuideAxis::Vertical => egui::CursorIcon::ResizeHorizontal,
+                GuideAxis::Horizontal => egui::CursorIcon::ResizeVertical,
+            });
+        } else if !view.contains(p) {
+            // Ruler gutters are chrome, not a sheet interaction target.
+        } else if app.tool != DrawTool::Select && draw_target(app, to_canvas(p)).is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         } else if space || middle {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -1041,6 +1286,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     }
 
+    // Permanent ruler guides (clipped to the view like the rest of the sheet).
+    let guide_color = Color32::from_rgb(90, 200, 255);
+    for guide in &app.doc.guides {
+        let (a, b) = guide_segment(*guide, view, origin, zoom);
+        painter.line_segment([a, b], Stroke::new(1.0_f32, guide_color));
+    }
+
     // Snap guides.
     for (a, b) in snap_guides {
         painter.line_segment(
@@ -1051,7 +1303,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // Canvas height handle indicator on hover.
     if let Some(p) = resp.hover_pos().filter(|p| view.contains(*p)) {
-        if (p.y - paper_rect.bottom()).abs() <= 8.0
+        if hit_guide(p, &app.doc.guides, origin, zoom, GUIDE_HIT_PX).is_none()
+            && (p.y - paper_rect.bottom()).abs() <= 8.0
             && p.x >= paper_rect.left()
             && p.x <= paper_rect.right()
         {
@@ -1087,6 +1340,51 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
 
     draw_rulers(&root_painter, full, view, origin, app.zoom, app.dpi());
+
+    // Markers and the live coordinate label sit above the ruler background.
+    for guide in &app.doc.guides {
+        match guide.axis {
+            GuideAxis::Vertical => {
+                let x = origin.x + guide.coord * zoom;
+                if (full.left()..=full.right()).contains(&x) {
+                    root_painter.rect_filled(
+                        Rect::from_center_size(Pos2::new(x, view.top() - 3.0), Vec2::new(7.0, 6.0)),
+                        1.0,
+                        guide_color,
+                    );
+                }
+            }
+            GuideAxis::Horizontal => {
+                let y = origin.y + guide.coord * zoom;
+                if (full.top()..=full.bottom()).contains(&y) {
+                    root_painter.rect_filled(
+                        Rect::from_center_size(
+                            Pos2::new(view.left() - 3.0, y),
+                            Vec2::new(6.0, 7.0),
+                        ),
+                        1.0,
+                        guide_color,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(CanvasDrag::Guide { coord, last, .. }) = &app.canvas_drag {
+        let size = Vec2::new(96.0, 20.0);
+        let at = guide_label_anchor(*last, full, size);
+        root_painter.rect_filled(
+            Rect::from_min_size(at, size),
+            3.0,
+            Color32::from_rgba_unmultiplied(18, 19, 22, 230),
+        );
+        root_painter.text(
+            at + Vec2::new(6.0, 3.0),
+            egui::Align2::LEFT_TOP,
+            format_guide_value(*coord, app.units, app.dpi()),
+            egui::FontId::monospace(11.0),
+            Color32::WHITE,
+        );
+    }
 }
 
 /// Decide what a wheel event does on the canvas, without egui.
@@ -1602,6 +1900,157 @@ mod tests {
         ] {
             assert!(range.0 > range.1, "expected an empty range, got {range:?}");
         }
+    }
+
+    #[test]
+    fn ruler_gutter_owns_the_top_left_corner() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0));
+        let view = Rect::from_min_max(Pos2::new(28.0, 22.0), Pos2::new(600.0, 400.0));
+        assert_eq!(
+            ruler_gutter(Pos2::new(10.0, 10.0), full, view),
+            Some(GuideAxis::Vertical)
+        );
+        assert_eq!(
+            ruler_gutter(Pos2::new(10.0, 150.0), full, view),
+            Some(GuideAxis::Horizontal)
+        );
+        assert_eq!(ruler_gutter(Pos2::new(28.0, 22.0), full, view), None);
+        assert_eq!(ruler_gutter(Pos2::new(-1.0, 10.0), full, view), None);
+    }
+
+    #[test]
+    fn guide_from_gutter_uses_screen_strip_even_over_paper() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0));
+        let view = Rect::from_min_max(Pos2::new(28.0, 22.0), Pos2::new(600.0, 400.0));
+        let origin = Pos2::new(100.0, 100.0);
+        let v = guide_from_gutter(Pos2::new(300.0, 10.0), full, view, origin, 2.0).unwrap();
+        assert_eq!(v.axis, GuideAxis::Vertical);
+        assert_eq!(v.coord, 100.0);
+        let h = guide_from_gutter(Pos2::new(10.0, 150.0), full, view, origin, 2.0).unwrap();
+        assert_eq!(h.axis, GuideAxis::Horizontal);
+        assert_eq!(h.coord, 25.0);
+
+        // A zoomed paper may lie under the ruler; the strip still wins.
+        let g = guide_from_gutter(
+            Pos2::new(10.0, 10.0),
+            full,
+            view,
+            Pos2::new(-40.0, -20.0),
+            4.0,
+        )
+        .unwrap();
+        assert_eq!(g.axis, GuideAxis::Vertical);
+        assert!((g.coord - 12.5).abs() < 1e-6);
+        assert!(guide_from_gutter(Pos2::new(300.0, 100.0), full, view, origin, 2.0).is_none());
+    }
+
+    #[test]
+    fn guide_hit_tests_pick_the_nearest_axis_and_marker_band() {
+        let guides = [
+            Guide {
+                id: 1,
+                axis: GuideAxis::Vertical,
+                coord: 100.0,
+            },
+            Guide {
+                id: 2,
+                axis: GuideAxis::Vertical,
+                coord: 106.0,
+            },
+            Guide {
+                id: 3,
+                axis: GuideAxis::Horizontal,
+                coord: 50.0,
+            },
+        ];
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0));
+        let view = Rect::from_min_max(Pos2::new(28.0, 22.0), Pos2::new(600.0, 400.0));
+        let origin = Pos2::ZERO;
+        assert_eq!(
+            hit_guide(Pos2::new(203.0, 50.0), &guides, origin, 2.0, 8.0),
+            Some(0)
+        );
+        assert_eq!(
+            hit_guide(Pos2::new(208.0, 50.0), &guides, origin, 2.0, 8.0),
+            Some(1)
+        );
+        assert_eq!(
+            hit_guide(Pos2::new(230.0, 50.0), &guides, origin, 2.0, 8.0),
+            None
+        );
+        assert_eq!(
+            hit_guide(Pos2::new(500.0, 100.0), &guides, origin, 2.0, 8.0),
+            Some(2)
+        );
+        assert_eq!(
+            hit_guide(Pos2::new(100.0, 300.0), &guides, origin, 2.0, 8.0),
+            None
+        );
+        assert_eq!(
+            hit_guide_marker(
+                Pos2::new(206.0, 20.0),
+                &guides,
+                full,
+                view,
+                origin,
+                2.0,
+                8.0
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            hit_guide_marker(
+                Pos2::new(203.0, 100.0),
+                &guides,
+                full,
+                view,
+                origin,
+                2.0,
+                8.0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn guide_removal_prefers_ruler_strip_over_paper() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0));
+        let view = Rect::from_min_max(Pos2::new(28.0, 22.0), Pos2::new(600.0, 400.0));
+        let paper = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0));
+        assert!(guide_drop_removes(
+            Pos2::new(300.0, 10.0),
+            full,
+            view,
+            paper
+        ));
+        assert!(guide_drop_removes(
+            Pos2::new(10.0, 100.0),
+            full,
+            view,
+            paper
+        ));
+        assert!(!guide_drop_removes(
+            Pos2::new(300.0, 100.0),
+            full,
+            view,
+            paper
+        ));
+        assert!(guide_drop_removes(
+            Pos2::new(700.0, 100.0),
+            full,
+            view,
+            paper
+        ));
+    }
+
+    #[test]
+    fn guide_label_is_fractional_and_screen_safe() {
+        let dots = util::mm_to_dots(10.0, 203.0);
+        assert_eq!(format_guide_value(dots, Units::Mm, 203.0), "10.00 мм");
+        assert_eq!(format_guide_value(12.26, Units::Dots, 203.0), "12.3 px");
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(50.0, 30.0));
+        let at = guide_label_anchor(Pos2::new(45.0, 25.0), full, Vec2::new(96.0, 20.0));
+        assert!(at.x >= full.left() && at.y >= full.top());
     }
 
     #[test]
