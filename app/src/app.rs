@@ -1274,7 +1274,7 @@ mod tests {
             vec![egui::Event::PointerMoved(egui::pos2(410.0, 300.0))],
         );
         assert_eq!(app.doc.guides.len(), 1);
-        assert_eq!(app.doc.guides[0].axis, cprint_doc::GuideAxis::Vertical);
+        assert_eq!(app.doc.guides[0].axis, cprint_doc::GuideAxis::Horizontal);
         assert!(matches!(
             app.canvas_drag,
             Some(crate::canvas::CanvasDrag::Guide { .. })
@@ -1364,7 +1364,7 @@ mod tests {
             }],
         );
         assert_eq!(app.doc.guides.len(), 1, "guide created and kept");
-        assert_eq!(app.doc.guides[0].axis, cprint_doc::GuideAxis::Horizontal);
+        assert_eq!(app.doc.guides[0].axis, cprint_doc::GuideAxis::Vertical);
         assert!(app.dirty, "creating a guide must mark the document dirty");
         assert_eq!(
             app.history.undo_len(),

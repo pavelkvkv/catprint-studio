@@ -263,10 +263,12 @@ pub fn ruler_gutter(p: Pos2, full: Rect, view: Rect) -> Option<GuideAxis> {
         return None;
     }
     if p.y < view.top() {
-        return Some(GuideAxis::Vertical);
+        // Horizontal ruler runs along x and produces a horizontal guide y=const.
+        return Some(GuideAxis::Horizontal);
     }
     if p.x < view.left() {
-        return Some(GuideAxis::Horizontal);
+        // Vertical ruler runs along y and produces a vertical guide x=const.
+        return Some(GuideAxis::Vertical);
     }
     None
 }
@@ -327,12 +329,12 @@ pub fn hit_guide_marker(
         return None;
     }
     // Test both marker bands before ruler_gutter's axis ownership: the
-    // top strip owns the corner for drawing, but a horizontal marker can
+    // top strip owns the corner for drawing, but a vertical marker can
     // still live in the left strip above `view.top()`.
     let axis = if (view.top() - 9.0..view.top() + 3.0).contains(&p.y) {
-        GuideAxis::Vertical
-    } else if (view.left() - 9.0..view.left() + 3.0).contains(&p.x) {
         GuideAxis::Horizontal
+    } else if (view.left() - 9.0..view.left() + 3.0).contains(&p.x) {
+        GuideAxis::Vertical
     } else {
         return None;
     };
@@ -1344,7 +1346,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Markers and the live coordinate label sit above the ruler background.
     for guide in &app.doc.guides {
         match guide.axis {
-            GuideAxis::Vertical => {
+            GuideAxis::Horizontal => {
                 let x = origin.x + guide.coord * zoom;
                 if (full.left()..=full.right()).contains(&x) {
                     root_painter.rect_filled(
@@ -1354,7 +1356,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     );
                 }
             }
-            GuideAxis::Horizontal => {
+            GuideAxis::Vertical => {
                 let y = origin.y + guide.coord * zoom;
                 if (full.top()..=full.bottom()).contains(&y) {
                     root_painter.rect_filled(
@@ -1908,11 +1910,11 @@ mod tests {
         let view = Rect::from_min_max(Pos2::new(28.0, 22.0), Pos2::new(600.0, 400.0));
         assert_eq!(
             ruler_gutter(Pos2::new(10.0, 10.0), full, view),
-            Some(GuideAxis::Vertical)
+            Some(GuideAxis::Horizontal)
         );
         assert_eq!(
             ruler_gutter(Pos2::new(10.0, 150.0), full, view),
-            Some(GuideAxis::Horizontal)
+            Some(GuideAxis::Vertical)
         );
         assert_eq!(ruler_gutter(Pos2::new(28.0, 22.0), full, view), None);
         assert_eq!(ruler_gutter(Pos2::new(-1.0, 10.0), full, view), None);
@@ -1923,12 +1925,12 @@ mod tests {
         let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0));
         let view = Rect::from_min_max(Pos2::new(28.0, 22.0), Pos2::new(600.0, 400.0));
         let origin = Pos2::new(100.0, 100.0);
-        let v = guide_from_gutter(Pos2::new(300.0, 10.0), full, view, origin, 2.0).unwrap();
-        assert_eq!(v.axis, GuideAxis::Vertical);
-        assert_eq!(v.coord, 100.0);
-        let h = guide_from_gutter(Pos2::new(10.0, 150.0), full, view, origin, 2.0).unwrap();
+        let h = guide_from_gutter(Pos2::new(300.0, 10.0), full, view, origin, 2.0).unwrap();
         assert_eq!(h.axis, GuideAxis::Horizontal);
-        assert_eq!(h.coord, 25.0);
+        assert_eq!(h.coord, -45.0);
+        let v = guide_from_gutter(Pos2::new(10.0, 150.0), full, view, origin, 2.0).unwrap();
+        assert_eq!(v.axis, GuideAxis::Vertical);
+        assert_eq!(v.coord, -45.0);
 
         // A zoomed paper may lie under the ruler; the strip still wins.
         let g = guide_from_gutter(
@@ -1939,8 +1941,8 @@ mod tests {
             4.0,
         )
         .unwrap();
-        assert_eq!(g.axis, GuideAxis::Vertical);
-        assert!((g.coord - 12.5).abs() < 1e-6);
+        assert_eq!(g.axis, GuideAxis::Horizontal);
+        assert!((g.coord - 7.5).abs() < 1e-6);
         assert!(guide_from_gutter(Pos2::new(300.0, 100.0), full, view, origin, 2.0).is_none());
     }
 
@@ -1961,6 +1963,16 @@ mod tests {
                 id: 3,
                 axis: GuideAxis::Horizontal,
                 coord: 50.0,
+            },
+            Guide {
+                id: 4,
+                axis: GuideAxis::Horizontal,
+                coord: 10.0,
+            },
+            Guide {
+                id: 5,
+                axis: GuideAxis::Vertical,
+                coord: 12.5,
             },
         ];
         let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0));
@@ -1996,7 +2008,19 @@ mod tests {
                 2.0,
                 8.0
             ),
-            Some(0)
+            Some(3)
+        );
+        assert_eq!(
+            hit_guide_marker(
+                Pos2::new(25.0, 150.0),
+                &guides,
+                full,
+                view,
+                origin,
+                2.0,
+                8.0
+            ),
+            Some(4)
         );
         assert_eq!(
             hit_guide_marker(
