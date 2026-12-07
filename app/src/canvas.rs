@@ -394,15 +394,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let middle = ui.input(|i| i.pointer.middle_down());
 
     // ---------------- drag start ----------------
+    let press = ui
+        .input(|i| i.pointer.press_origin())
+        .or(pointer)
+        .unwrap_or(view.center());
     if resp.drag_started() {
         app.selection.retain(|id| app.doc.object(*id).is_some());
+    }
+    // The ruler gutters are not part of the sheet: do not start an invisible
+    // paint/selection there just because the paper is panned underneath them.
+    if resp.drag_started() && view.contains(press) {
         // egui reports `drag_started` only after the pointer has already moved.
         // Hit-test the *press* position, otherwise a fast drag off a handle is
         // interpreted as a drag of the object underneath (wrong layer/action).
-        let press = ui
-            .input(|i| i.pointer.press_origin())
-            .or(pointer)
-            .unwrap_or(view.center());
         let paint_target = draw_target(app, to_canvas(press));
         if let Some((id, (sx, sy, scale))) = paint_target {
             let erase = app.tool == DrawTool::Eraser;
@@ -801,7 +805,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // ---------------- click (no drag) ----------------
-    if resp.clicked() {
+    if resp.clicked() && view.contains(press) {
         if let Some(p) = resp.interact_pointer_pos() {
             let canvas_p = to_canvas(p);
             let alt = ui.input(|i| i.modifiers.alt);
@@ -833,7 +837,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    if resp.double_clicked() {
+    if resp.double_clicked() && view.contains(press) {
         if let Some(id) = app.primary_selection() {
             if let Some(obj) = app.doc.object(id) {
                 if matches!(obj.kind, ObjectKind::Text(_)) {
@@ -845,7 +849,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // Cursor feedback for the current hover target.
-    if let Some(p) = resp.hover_pos() {
+    if let Some(p) = resp.hover_pos().filter(|p| view.contains(*p)) {
         if app.tool != DrawTool::Select && draw_target(app, to_canvas(p)).is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         } else if space || middle {
@@ -865,7 +869,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // ---------------- painting ----------------
     painter.rect_filled(full, 0.0, Color32::from_rgb(18, 19, 22));
-    draw_rulers(&painter, full, view, origin, app.zoom, app.dpi());
+    // The ruler gutters are chrome: keep them on the root painter and draw
+    // them last, while everything belonging to the sheet is clipped to view.
+    let root_painter = painter.clone();
+    let painter = painter.with_clip_rect(view);
 
     // Physical paper strip (wider than the printable area).
     let paper_mm = app.paper.paper_width_mm.max(0.0);
@@ -1043,7 +1050,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // Canvas height handle indicator on hover.
-    if let Some(p) = resp.hover_pos() {
+    if let Some(p) = resp.hover_pos().filter(|p| view.contains(*p)) {
         if (p.y - paper_rect.bottom()).abs() <= 8.0
             && p.x >= paper_rect.left()
             && p.x <= paper_rect.right()
@@ -1078,6 +1085,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         egui::FontId::monospace(11.0),
         Color32::from_gray(140),
     );
+
+    draw_rulers(&root_painter, full, view, origin, app.zoom, app.dpi());
 }
 
 /// Decide what a wheel event does on the canvas, without egui.
@@ -1134,6 +1143,18 @@ fn zoom_around(
     app.zoom = new_zoom;
 }
 
+/// Inclusive mm range of ticks visible in `[lo, hi]` on screen. `origin` is
+/// the screen coordinate of canvas zero, `dpm` pixels per mm. Invalid scales
+/// return an empty range so the caller's `while` loop stops immediately.
+fn ruler_mm_range(origin: f32, dpm: f32, lo: f32, hi: f32, step_mm: f32) -> (f32, f32) {
+    if !dpm.is_finite() || dpm <= 0.0 || !step_mm.is_finite() || step_mm <= 0.0 || hi < lo {
+        return (f32::INFINITY, f32::NEG_INFINITY);
+    }
+    let first = ((lo - origin) / dpm / step_mm).floor() * step_mm;
+    let last = (hi - origin) / dpm;
+    (first, last)
+}
+
 fn draw_rulers(painter: &egui::Painter, full: Rect, view: Rect, origin: Pos2, zoom: f32, dpi: f32) {
     let bg = Color32::from_rgb(28, 29, 33);
     painter.rect_filled(
@@ -1158,8 +1179,7 @@ fn draw_rulers(painter: &egui::Painter, full: Rect, view: Rect, origin: Pos2, zo
     let text_color = Color32::from_gray(150);
 
     // Top ruler ticks (x axis in canvas dots -> mm).
-    let mut mm = 0.0f32;
-    let max_mm = (full.right() - origin.x) / dpm;
+    let (mut mm, max_mm) = ruler_mm_range(origin.x, dpm, view.left(), view.right(), step_mm);
     while mm <= max_mm {
         let x = origin.x + mm * dpm;
         if x >= view.left() && x <= view.right() {
@@ -1178,8 +1198,7 @@ fn draw_rulers(painter: &egui::Painter, full: Rect, view: Rect, origin: Pos2, zo
         mm += step_mm;
     }
     // Left ruler ticks (y axis).
-    let mut mm = 0.0f32;
-    let max_mm = (full.bottom() - origin.y) / dpm;
+    let (mut mm, max_mm) = ruler_mm_range(origin.y, dpm, view.top(), view.bottom(), step_mm);
     while mm <= max_mm {
         let y = origin.y + mm * dpm;
         if y >= view.top() && y <= view.bottom() {
@@ -1559,6 +1578,30 @@ mod tests {
         assert_eq!(p.rect, rect);
         assert_eq!(p.uv, print_uv);
         assert_eq!(preview_placement(rect, 1.0, 0, 1000, print_uv), None);
+    }
+
+    #[test]
+    fn ruler_range_starts_at_the_first_visible_mark() {
+        assert_eq!(ruler_mm_range(0.0, 4.0, 100.0, 300.0, 10.0), (20.0, 75.0));
+        assert_eq!(
+            ruler_mm_range(500.0, 4.0, 100.0, 300.0, 10.0),
+            (-100.0, -50.0)
+        );
+        assert_eq!(
+            ruler_mm_range(-1000.0, 4.0, 100.0, 300.0, 10.0),
+            (270.0, 325.0)
+        );
+    }
+
+    #[test]
+    fn ruler_range_is_empty_for_invalid_scale() {
+        for range in [
+            ruler_mm_range(0.0, 0.0, 0.0, 100.0, 10.0),
+            ruler_mm_range(0.0, 4.0, 0.0, 100.0, 0.0),
+            ruler_mm_range(0.0, 4.0, 100.0, 50.0, 10.0),
+        ] {
+            assert!(range.0 > range.1, "expected an empty range, got {range:?}");
+        }
     }
 
     #[test]

@@ -10,9 +10,8 @@ fn clamp_u8(value: f32) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }
 
-/// Applies one pixel of the effect stack. Exposed for tests and reuse.
-pub fn apply_pixel(value: u8, fx: &EffectStack) -> u8 {
-    let fx = fx.sanitized();
+/// Applies one pixel of an already sanitized effect stack.
+fn apply_pixel_raw(value: u8, fx: &EffectStack) -> u8 {
     let mut v = value as f32 + fx.brightness * 255.0;
     let factor = 1.0 + fx.contrast;
     v = (v - 127.5) * factor + 127.5;
@@ -27,15 +26,23 @@ pub fn apply_pixel(value: u8, fx: &EffectStack) -> u8 {
     clamp_u8(v)
 }
 
+/// Applies one pixel of the effect stack. Exposed for tests and reuse.
+pub fn apply_pixel(value: u8, fx: &EffectStack) -> u8 {
+    apply_pixel_raw(value, &fx.sanitized())
+}
+
 /// Applies the effect stack to every pixel of `img` in place.
 pub fn apply_effects(img: &mut GrayImage, fx: &EffectStack) {
     if fx.is_neutral() {
         return;
     }
     let fx = fx.sanitized();
+    // The transform is per-byte, so a 256-entry table replaces hundreds of
+    // thousands of `powf` calls on a full-size canvas without changing values.
+    let lut: [u8; 256] = std::array::from_fn(|i| apply_pixel_raw(i as u8, &fx));
     img.data
         .par_chunks_mut(4096)
-        .for_each(|chunk| chunk.iter_mut().for_each(|v| *v = apply_pixel(*v, &fx)));
+        .for_each(|chunk| chunk.iter_mut().for_each(|v| *v = lut[*v as usize]));
 }
 
 #[cfg(test)]
@@ -83,6 +90,22 @@ mod tests {
         let mut second = GrayImage::from_raw(1, 1, vec![64]).unwrap();
         apply_effects(&mut second, &stack(0.2, 0.0, 1.0, true));
         assert_eq!(second.data, vec![140]);
+    }
+
+    #[test]
+    fn palette_lookup_matches_per_pixel_application() {
+        for fx in [
+            stack(0.13, -0.4, 2.2, false),
+            stack(-0.2, 0.35, 0.6, true),
+            stack(0.0, 0.0, 1.0, true),
+        ] {
+            let mut via_lut =
+                GrayImage::from_raw(16, 16, (0..256).map(|i| i as u8).collect()).unwrap();
+            apply_effects(&mut via_lut, &fx);
+            for (i, got) in via_lut.data.iter().enumerate() {
+                assert_eq!(*got, apply_pixel(i as u8, &fx), "value {i}");
+            }
+        }
     }
 
     #[test]

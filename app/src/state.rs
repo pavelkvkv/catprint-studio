@@ -21,6 +21,8 @@ use crate::render_worker::RenderWorker;
 pub const ZOOM_MIN: f32 = 0.05;
 pub const ZOOM_MAX: f32 = 16.0;
 pub const RENDER_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Upper bound between two renders while the user keeps editing (drag/slider).
+pub const RENDER_LIVE_INTERVAL: Duration = Duration::from_millis(80);
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +136,12 @@ pub struct App {
     pub render_dirty: bool,
     pub render_busy: bool,
     pub last_change: Instant,
+    /// Last time a render was actually dispatched (live-input cadence).
+    pub last_dispatch: Instant,
+    /// `last_change` observed on the previous frame; detects ongoing edits.
+    pub last_seen_change: Instant,
+    /// Newest state to render as soon as the worker finishes the current job.
+    pub queued_render: Option<(Document, RenderParams)>,
     pub last_render_sig: Option<(u32, u32, u32, u32, u32)>,
     pub original_tex: Option<TextureHandle>,
     pub print_tex: Option<TextureHandle>,
@@ -286,6 +294,7 @@ impl App {
             ))
         });
 
+        let render_start = Instant::now() - RENDER_DEBOUNCE;
         let mut app = Self {
             doc,
             history,
@@ -309,7 +318,12 @@ impl App {
             rendered_height_dots: 0,
             render_dirty: true,
             render_busy: false,
-            last_change: Instant::now() - RENDER_DEBOUNCE,
+            last_change: render_start,
+            last_dispatch: render_start
+                .checked_sub(RENDER_LIVE_INTERVAL)
+                .unwrap_or(render_start),
+            last_seen_change: render_start,
+            queued_render: None,
             last_render_sig: None,
             original_tex: None,
             print_tex: None,
@@ -1197,6 +1211,7 @@ impl App {
         self.rendered = None;
         self.rendered_packed = None;
         self.rendered_height_dots = 0;
+        self.queued_render = None;
         self.original_tex = None;
         self.print_tex = None;
         self.render_error = None;

@@ -8,6 +8,7 @@ use cprint_doc::{
     CoalesceKey, Document, ObjectKind, QuantSettings, SceneObject, ShapeObject, TextObject,
     Transform,
 };
+use cprint_render::RenderParams;
 use eframe::egui;
 use egui::{Key, Modifiers};
 
@@ -15,7 +16,7 @@ use crate::canvas;
 use crate::dialogs;
 use crate::panels;
 use crate::render_worker::RenderRequest;
-use crate::state::{App, Dialog, PendingAction, ViewMode, RENDER_DEBOUNCE};
+use crate::state::{App, Dialog, PendingAction, ViewMode, RENDER_DEBOUNCE, RENDER_LIVE_INTERVAL};
 use crate::util;
 
 impl eframe::App for App {
@@ -278,7 +279,22 @@ impl App {
         }
     }
 
+    fn dispatch_render(&mut self, doc: Document, params: RenderParams) {
+        self.render_generation += 1;
+        self.renderer.request(RenderRequest {
+            generation: self.render_generation,
+            doc_epoch: self.doc_epoch,
+            doc,
+            params,
+        });
+        self.render_busy = true;
+        self.render_dirty = false;
+        self.last_dispatch = Instant::now();
+        tracing::debug!(generation = self.render_generation, "render requested");
+    }
+
     fn schedule_render(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
         let params = self.render_params();
         let sig = (
             params.head_width_dots,
@@ -292,32 +308,56 @@ impl App {
             // Only a *change* of parameters restarts the debounce window; the
             // initial signature (None) must not delay the first preview.
             if self.last_render_sig.is_some() {
-                self.last_change = Instant::now();
+                self.last_change = now;
             }
             self.last_render_sig = Some(sig);
         }
-        if self.render_dirty && !self.render_busy {
-            let elapsed = self.last_change.elapsed();
-            if elapsed >= RENDER_DEBOUNCE {
-                self.render_generation += 1;
-                self.last_render_sig = Some(sig);
-                self.renderer.request(RenderRequest {
-                    generation: self.render_generation,
-                    doc_epoch: self.doc_epoch,
-                    doc: self.doc.clone(),
-                    params,
-                });
-                self.render_busy = true;
-                self.render_dirty = false;
-                tracing::debug!(generation = self.render_generation, "render requested");
+        // A fresh `last_change` means the user is still editing. That is the
+        // shared signal for sliders, paper-size drags and paint strokes: keep
+        // a trailing debounce when idle, but refresh at a live cadence while
+        // input continues instead of waiting for the gesture to end.
+        let editing_now = self.last_change != self.last_seen_change;
+        self.last_seen_change = self.last_change;
+
+        if self.render_busy {
+            if self.render_dirty {
+                // At most one pending snapshot, always the newest state.
+                self.queued_render = Some((self.doc.clone(), params));
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        if let Some((queued_doc, queued_params)) = self.queued_render.take() {
+            // An edit may have landed in the same frame the worker answered.
+            // Never submit a queued snapshot that is older than `render_dirty`.
+            if self.render_dirty {
+                let params = self.render_params();
+                self.dispatch_render(self.doc.clone(), params);
             } else {
-                // The debounce window has not elapsed yet: wake the UI for the
-                // actual request instead of waiting for an external event.
-                ctx.request_repaint_after(RENDER_DEBOUNCE - elapsed);
+                self.dispatch_render(queued_doc, queued_params);
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        if self.render_dirty {
+            let elapsed = now.duration_since(self.last_change);
+            let since_dispatch = now.duration_since(self.last_dispatch);
+            if elapsed >= RENDER_DEBOUNCE || (editing_now && since_dispatch >= RENDER_LIVE_INTERVAL)
+            {
+                let doc = self.doc.clone();
+                self.dispatch_render(doc, params);
+            } else {
+                let quiet = RENDER_DEBOUNCE.saturating_sub(elapsed);
+                let live = if editing_now {
+                    RENDER_LIVE_INTERVAL.saturating_sub(since_dispatch)
+                } else {
+                    Duration::MAX
+                };
+                ctx.request_repaint_after(quiet.min(live));
             }
         }
         if self.render_busy {
-            ctx.request_repaint_after(Duration::from_millis(60));
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -1064,6 +1104,150 @@ mod tests {
     }
 
     #[test]
+    fn continuous_edit_dispatches_a_live_render_before_the_debounce_expires() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.render_busy = false;
+        app.render_dirty = true;
+        app.last_change = Instant::now();
+        app.last_seen_change = app.last_change - Duration::from_millis(1);
+        app.last_dispatch = Instant::now() - RENDER_LIVE_INTERVAL * 2;
+        let before = app.render_generation;
+        run_frame(&ctx, &mut app);
+        assert!(
+            app.render_generation > before,
+            "live input must not wait 100 ms"
+        );
+        assert!(app.render_busy);
+    }
+
+    #[test]
+    fn newest_edit_is_queued_while_the_worker_is_busy() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.render_busy = true;
+        app.render_dirty = true;
+        run_frame(&ctx, &mut app);
+        assert!(app.queued_render.is_some());
+
+        // The worker answered; the queued state must go out immediately.
+        app.render_busy = false;
+        let before = app.render_generation;
+        run_frame(&ctx, &mut app);
+        assert!(app.queued_render.is_none());
+        assert!(app.render_generation > before);
+    }
+
+    #[test]
+    fn queued_render_uses_the_newest_state_when_an_edit_lands_with_the_response() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.render_busy = true;
+        app.render_dirty = true;
+        run_frame(&ctx, &mut app);
+        let queued_h = app.queued_render.as_ref().unwrap().0.canvas_height_dots;
+
+        // The worker answered and a new edit landed before schedule_render.
+        app.render_busy = false;
+        let target_h = queued_h + 137;
+        app.set_canvas_height(target_h);
+        let generation = app.render_generation;
+        run_frame(&ctx, &mut app);
+        assert!(app.queued_render.is_none());
+        assert!(app.render_generation > generation);
+
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(20));
+            run_frame(&ctx, &mut app);
+            if app.rendered_generation >= app.render_generation {
+                break;
+            }
+        }
+        assert_eq!(
+            app.rendered_height_dots, target_h,
+            "preview must contain the last edit, not the queued snapshot"
+        );
+    }
+
+    #[test]
+    fn pencil_drag_repaints_before_the_button_is_released() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let img = image::GrayImage::from_pixel(24, 24, image::Luma([128]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        app.add_image_bytes(png, "paint.png".into(), false);
+        app.tool = crate::state::DrawTool::Pencil;
+        for _ in 0..12 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(40));
+            if !app.render_busy && app.rendered.is_some() {
+                break;
+            }
+        }
+        assert!(app.rendered.is_some());
+        app.pan.y += 120.0; // bring the object comfortably into the viewport
+        let zoom = app.zoom;
+        let paper_h = app.doc.canvas_height_dots as f32;
+        // Headless layout with a selected object: view [258,124]-[796.9,794],
+        // centre (527.5, 459). The 24×24 object is centred at dot (192,52).
+        let at = egui::pos2(527.5, 459.0 + 120.0 + (52.0 - paper_h * 0.5) * zoom);
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(at + egui::vec2(6.0, 4.0))],
+        );
+        assert!(
+            matches!(
+                app.canvas_drag,
+                Some(crate::canvas::CanvasDrag::Paint { .. })
+            ),
+            "pencil drag must start on the object"
+        );
+        let generation = app.render_generation;
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(at + egui::vec2(2.0, 1.0))],
+        );
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(35));
+            run_frame(&ctx, &mut app);
+            if app.render_generation > generation {
+                break;
+            }
+        }
+        assert!(
+            app.render_generation > generation,
+            "stroke must repaint while LMB is still down"
+        );
+        assert!(matches!(
+            app.canvas_drag,
+            Some(crate::canvas::CanvasDrag::Paint { .. })
+        ));
+    }
+
+    #[test]
     fn wheel_over_canvas_pans_without_zooming() {
         use_temp_xdg();
         let ctx = egui::Context::default();
@@ -1260,12 +1444,14 @@ mod tests {
         app.rendered_height_dots = 1234;
         app.rendered_generation = 7;
         app.render_generation = 7;
+        app.queued_render = Some((app.doc.clone(), app.render_params()));
         app.set_project(Document::new(), None);
         assert_eq!(app.rendered_height_dots, 0);
         assert!(app.rendered.is_none());
         assert!(app.rendered_packed.is_none());
         assert!(app.original_tex.is_none());
         assert!(app.print_tex.is_none());
+        assert!(app.queued_render.is_none());
         assert_eq!(app.rendered_generation, app.render_generation);
         assert!(app.render_generation > 7, "old responses must be rejected");
     }
@@ -1383,5 +1569,55 @@ mod tests {
         app.dialog = Dialog::About;
         run_frame(&ctx, &mut app);
         app.dialog = Dialog::None;
+    }
+
+    #[test]
+    fn repro_queued_snapshot_drops_change_in_response_frame() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        // Frame N-1: worker busy; newest snapshot queued = document BEFORE the edit.
+        let old_h = app.doc.canvas_height_dots;
+        let old_params = app.render_params();
+        app.queued_render = Some((app.doc.clone(), old_params));
+        app.render_busy = true;
+        app.render_dirty = true;
+        // Frame N: worker response arrives (poll_render clears busy), then an edit
+        // is applied in the same frame via canvas::show / panels.
+        app.render_busy = false;
+        let new_h = app.set_canvas_height(old_h + 200);
+        app.record_edit(None);
+        let generation_before = app.render_generation;
+        run_frame(&ctx, &mut app);
+        assert!(
+            app.render_generation > generation_before,
+            "queued render dispatched"
+        );
+        assert!(
+            !app.render_dirty,
+            "dirty flag was cleared by the stale dispatch"
+        );
+        assert!(app.queued_render.is_none(), "no newer snapshot was queued");
+        // Wait for the stale worker response and poll it.
+        for _ in 0..100 {
+            if !app.render_busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            run_frame(&ctx, &mut app);
+        }
+        run_frame(&ctx, &mut app);
+        assert!(!app.render_busy, "worker finished");
+        assert_eq!(app.rendered_generation, app.render_generation);
+        assert!(!app.render_dirty, "no further render was scheduled");
+        eprintln!(
+            "OLD height={old_h}, NEW height={new_h}, rendered height={}",
+            app.rendered_height_dots
+        );
+        assert_eq!(
+            app.rendered_height_dots, new_h,
+            "raster must reflect the same-frame edit"
+        );
     }
 }
