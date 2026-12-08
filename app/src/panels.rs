@@ -1515,8 +1515,15 @@ fn qr_option_items(
         .collect()
 }
 
-/// Only implemented symbologies are shown. `Code128`/`Aztec` stay in the
-/// model for additive `.cprint` support, not in the properties panel.
+/// Code 128 needs a ten-module quiet zone; every other symbology keeps the
+/// editor's one-module default. Only implemented symbologies are shown.
+fn default_quiet_zone(symbology: CodeSymbology) -> u32 {
+    match symbology {
+        CodeSymbology::Code128 => 10,
+        _ => 1,
+    }
+}
+
 fn symbology_items() -> Vec<(CodeSymbology, &'static str, bool, &'static str)> {
     [
         CodeSymbology::DataMatrix,
@@ -1524,6 +1531,8 @@ fn symbology_items() -> Vec<(CodeSymbology, &'static str, bool, &'static str)> {
         CodeSymbology::MicroQr,
         CodeSymbology::Pdf417,
         CodeSymbology::MicroPdf417,
+        CodeSymbology::Code128,
+        CodeSymbology::Aztec,
     ]
     .into_iter()
     .map(|value| (value, value.label(), value.implemented(), ""))
@@ -1581,7 +1590,12 @@ fn code_properties(
         Some(code.symbology),
     ) {
         if value != code.symbology {
+            let previous_default = default_quiet_zone(code.symbology);
             code.symbology = value;
+            // Follow the standard's quiet zone unless the user customised it.
+            if code.quiet_zone_modules == previous_default {
+                code.quiet_zone_modules = default_quiet_zone(value);
+            }
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "code-symbology"));
         }
@@ -2714,7 +2728,7 @@ mod tests {
     }
 
     #[test]
-    fn symbology_row_shows_pdf417_and_hides_reserved_types() {
+    fn symbology_row_shows_every_implemented_type() {
         let items = symbology_items();
         let shown: Vec<CodeSymbology> = items.iter().map(|item| item.0).collect();
         assert_eq!(
@@ -2725,11 +2739,13 @@ mod tests {
                 CodeSymbology::MicroQr,
                 CodeSymbology::Pdf417,
                 CodeSymbology::MicroPdf417,
+                CodeSymbology::Code128,
+                CodeSymbology::Aztec,
             ]
         );
         assert!(items.iter().all(|item| item.2));
-        assert!(!shown.contains(&CodeSymbology::Code128));
-        assert!(!shown.contains(&CodeSymbology::Aztec));
+        assert_eq!(default_quiet_zone(CodeSymbology::Code128), 10);
+        assert_eq!(default_quiet_zone(CodeSymbology::Qr), 1);
     }
 
     #[test]

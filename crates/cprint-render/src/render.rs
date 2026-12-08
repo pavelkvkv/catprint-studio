@@ -1545,8 +1545,26 @@ mod code_render_tests {
     }
 
     #[test]
-    fn reserved_symbologies_warn_without_panicking() {
-        let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+    fn code128_and_aztec_reach_the_shared_packaging_pipeline() {
+        for symbology in [CodeSymbology::Code128, CodeSymbology::Aztec] {
+            let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+            if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+                code.symbology = symbology;
+            }
+            let out = Renderer::new().render(&doc, &params()).unwrap();
+            assert!(!out.packed.is_empty(), "{symbology:?} must produce ink");
+            assert!(raster_is_valid(&out.packed, 384, 256));
+            assert!(!out
+                .warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+        }
+    }
+
+    #[test]
+    fn non_ascii_code128_warns_without_panicking() {
+        let payload = "тест";
+        let mut doc = doc_with_code(payload, payload.as_bytes().to_vec(), 2);
         if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
             code.symbology = CodeSymbology::Code128;
         }

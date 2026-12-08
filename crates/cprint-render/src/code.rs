@@ -4,8 +4,13 @@
 //! converted into one private `cols × rows` module bitmap, then expanded into
 //! blocks of printer dots plus a quiet zone. Values are strictly 0/255:
 //! preview antialiasing, dithering and tonal effects must never touch a code.
-//! Code 128 / Aztec are reserved for a later stage.
+//! Code 128 is rendered as a one-dimensional module row; Aztec uses the same
+//! two-dimensional pipeline as the matrix symbologies.
 
+use barcodes::common::traits::BarcodeEncoder;
+use barcodes::common::types::Encoded;
+use barcodes::linear::code128::Code128;
+use barcodes::twod::aztec::Aztec;
 use cprint_doc::{CodeSymbology, DataMatrixSymbol, MicroQrVersion, ModuleGrid, QrEcLevel};
 use datamatrix::{DataMatrix, SymbolList, SymbolSize};
 use pdf417::{pdf417_height, pdf417_width, MicroPDF417, PDF417Encoder, PDF417};
@@ -23,9 +28,12 @@ use crate::gray::GrayImage;
 /// partly outside the paper and will be clipped by the render pipeline.
 pub const MAX_CODE_SIDE_DOTS: u32 = 4096;
 
-/// White margin around a symbol. The standard asks for at least four
-/// modules; eight is the editor's documented maximum.
-pub const MAX_QUIET_ZONE_MODULES: u32 = 8;
+/// White margin around a symbol. Matrix standards ask for at least four
+/// modules, Code 128 asks for ten; ten is the editor's documented maximum.
+pub const MAX_QUIET_ZONE_MODULES: u32 = 10;
+
+/// Display height of a Code 128 bar in modules (the encoder's recommendation).
+const CODE128_BAR_ROWS: u32 = 50;
 
 /// Module grid, row-major. `true` is a dark (ink) module.
 struct ModuleBitmap {
@@ -278,11 +286,53 @@ fn bitmap_for(
         CodeSymbology::MicroQr => micro_qr_bitmap(bytes, micro_version, level),
         CodeSymbology::Pdf417 => pdf417_bitmap(bytes),
         CodeSymbology::MicroPdf417 => micro_pdf417_bitmap(bytes),
-        CodeSymbology::Code128 | CodeSymbology::Aztec => Err(RenderError::Code(format!(
-            "{} пока не поддерживается",
-            symbology.label()
-        ))),
+        CodeSymbology::Code128 => code128_bitmap(bytes),
+        CodeSymbology::Aztec => aztec_bitmap(bytes),
     }
+}
+
+/// Code 128 is one row of modules stretched to a readable bar height. The
+/// quiet zone is applied horizontally only by [`rasterize_code_rect`].
+fn code128_bitmap(bytes: &[u8]) -> Result<ModuleBitmap, RenderError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| RenderError::Code("Code 128: данные должны быть в ASCII".into()))?;
+    if text.is_empty() {
+        return Err(RenderError::Code("Code 128: нет данных".into()));
+    }
+    if !text.is_ascii() {
+        return Err(RenderError::Code(
+            "Code 128: поддерживается только ASCII".into(),
+        ));
+    }
+    // Worst case is 11 modules per input byte plus start/check/stop and the
+    // encoder's internal limit is 512 data bytes.
+    let mut buf = vec![false; 8192];
+    let encoded = Code128::encode_into(text, &mut buf)
+        .map_err(|err| RenderError::Code(format!("Code 128: {err}")))?;
+    let Encoded::Linear { len, .. } = encoded else {
+        return Err(RenderError::Code("Code 128: кодировщик вернул 2D".into()));
+    };
+    let mut dark = Vec::with_capacity(len * CODE128_BAR_ROWS as usize);
+    for _ in 0..CODE128_BAR_ROWS {
+        dark.extend_from_slice(&buf[..len]);
+    }
+    ModuleBitmap::new(len, CODE128_BAR_ROWS as usize, dark)
+}
+
+fn aztec_bitmap(bytes: &[u8]) -> Result<ModuleBitmap, RenderError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| RenderError::Code("Aztec: данные должны быть UTF-8".into()))?;
+    if text.is_empty() {
+        return Err(RenderError::Code("Aztec: нет данных".into()));
+    }
+    // The encoder supports up to 151×151 modules.
+    let mut buf = vec![false; 151 * 151];
+    let encoded = Aztec::encode_into(text, &mut buf)
+        .map_err(|err| RenderError::Code(format!("Aztec: {err}")))?;
+    let Encoded::Matrix { width, height } = encoded else {
+        return Err(RenderError::Code("Aztec: кодировщик вернул 1D".into()));
+    };
+    ModuleBitmap::new(width, height, buf[..width * height].to_vec())
 }
 
 /// Module grid for the symbol encoded with these settings.
@@ -331,27 +381,32 @@ fn rasterize_modules(
     bitmap: &ModuleBitmap,
     module_dots_x: u32,
     module_dots_y: u32,
-    quiet_zone_modules: u32,
+    quiet_x_modules: u32,
+    quiet_y_modules: u32,
 ) -> Result<GrayImage, RenderError> {
     if module_dots_x == 0 || module_dots_y == 0 {
         return Err(RenderError::BadParams(
             "модуль должен быть не менее 1 точки".into(),
         ));
     }
-    if quiet_zone_modules > MAX_QUIET_ZONE_MODULES {
-        return Err(RenderError::BadParams("тихая зона более 8 модулей".into()));
+    if quiet_x_modules > MAX_QUIET_ZONE_MODULES || quiet_y_modules > MAX_QUIET_ZONE_MODULES {
+        return Err(RenderError::BadParams(format!(
+            "тихая зона более {MAX_QUIET_ZONE_MODULES} модулей"
+        )));
     }
-    let quiet = quiet_zone_modules;
-    let extra = quiet
+    let extra_x = quiet_x_modules
+        .checked_mul(2)
+        .ok_or_else(|| RenderError::BadParams("переполнение стороны в модулях".into()))?;
+    let extra_y = quiet_y_modules
         .checked_mul(2)
         .ok_or_else(|| RenderError::BadParams("переполнение стороны в модулях".into()))?;
     let width_modules = bitmap
         .cols
-        .checked_add(extra)
+        .checked_add(extra_x)
         .ok_or_else(|| RenderError::BadParams("переполнение стороны в модулях".into()))?;
     let height_modules = bitmap
         .rows
-        .checked_add(extra)
+        .checked_add(extra_y)
         .ok_or_else(|| RenderError::BadParams("переполнение стороны в модулях".into()))?;
     let width_dots = width_modules
         .checked_mul(module_dots_x)
@@ -372,8 +427,8 @@ fn rasterize_modules(
     let mut img = GrayImage::new_white(width_dots, height_dots);
     let scale_x = module_dots_x as usize;
     let scale_y = module_dots_y as usize;
-    let off_x = quiet as usize * scale_x;
-    let off_y = quiet as usize * scale_y;
+    let off_x = quiet_x_modules as usize * scale_x;
+    let off_y = quiet_y_modules as usize * scale_y;
     for (i, &dark) in bitmap.dark.iter().enumerate() {
         if !dark {
             continue;
@@ -423,7 +478,19 @@ pub fn rasterize_code_rect(
     data_matrix_symbol: DataMatrixSymbol,
 ) -> Result<GrayImage, RenderError> {
     let bitmap = bitmap_for(symbology, bytes, level, micro_version, data_matrix_symbol)?;
-    rasterize_modules(&bitmap, module_dots_x, module_dots_y, quiet_zone_modules)
+    // A 1D symbol needs the quiet zone beside the bars, not above and below.
+    let quiet_y = if matches!(symbology, CodeSymbology::Code128) {
+        0
+    } else {
+        quiet_zone_modules
+    };
+    rasterize_modules(
+        &bitmap,
+        module_dots_x,
+        module_dots_y,
+        quiet_zone_modules,
+        quiet_y,
+    )
 }
 
 /// Square-symbol wrapper kept for existing callers and frozen goldens.
@@ -681,13 +748,16 @@ mod tests {
             MicroQrVersion::Auto
         )
         .is_err());
-        assert!(code_modules(
-            CodeSymbology::Code128,
-            bytes,
-            QrEcLevel::M,
-            MicroQrVersion::Auto
-        )
-        .is_err());
+        assert!(
+            code_modules(
+                CodeSymbology::Code128,
+                bytes,
+                QrEcLevel::M,
+                MicroQrVersion::Auto
+            )
+            .unwrap()
+                > 0
+        );
     }
 
     #[test]

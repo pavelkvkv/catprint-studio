@@ -4,8 +4,7 @@
 //! last successfully decoded `bytes`. Invalid drafts stay editable and survive
 //! `.cprint` round-trips; the renderer uses `bytes` when `resolve()` fails.
 //! Implemented: DataMatrix ECC-200 (square or one of six standard rectangles),
-//! QR, Micro QR, PDF417 and MicroPDF417. `Code128`/`Aztec` are reserved
-//! enumeration values for the next stage.
+//! QR, Micro QR, PDF417, MicroPDF417, Code 128 and Aztec.
 
 use std::collections::BTreeMap;
 
@@ -44,7 +43,13 @@ impl CodeSymbology {
     pub const fn implemented(self) -> bool {
         matches!(
             self,
-            Self::DataMatrix | Self::Qr | Self::MicroQr | Self::Pdf417 | Self::MicroPdf417
+            Self::DataMatrix
+                | Self::Qr
+                | Self::MicroQr
+                | Self::Pdf417
+                | Self::MicroPdf417
+                | Self::Code128
+                | Self::Aztec
         )
     }
 }
@@ -537,9 +542,6 @@ impl CodeObject {
     /// ignored by other symbologies, so old projects never gain a false error.
     pub fn settings_error(&self) -> Option<CodeInputError> {
         match self.symbology {
-            CodeSymbology::Code128 | CodeSymbology::Aztec => {
-                Some(CodeInputError::UnsupportedSymbology(self.symbology.label()))
-            }
             CodeSymbology::MicroQr => {
                 if let Some(level) =
                     micro_qr_incompatible_ec(self.micro_qr_version, self.qr_ec_level)
@@ -554,7 +556,9 @@ impl CodeObject {
             CodeSymbology::DataMatrix
             | CodeSymbology::Qr
             | CodeSymbology::Pdf417
-            | CodeSymbology::MicroPdf417 => None,
+            | CodeSymbology::MicroPdf417
+            | CodeSymbology::Code128
+            | CodeSymbology::Aztec => None,
         }
     }
 
@@ -1196,8 +1200,8 @@ mod tests {
             };
             assert_eq!(code.settings_error(), None);
         }
-        assert!(!CodeSymbology::Code128.implemented());
-        assert!(!CodeSymbology::Aztec.implemented());
+        assert!(CodeSymbology::Code128.implemented());
+        assert!(CodeSymbology::Aztec.implemented());
     }
 
     #[test]
@@ -1242,14 +1246,11 @@ mod tests {
             Some(CodeInputError::MicroQrNumericOnly)
         );
 
-        let reserved = CodeObject {
+        let aztec = CodeObject {
             symbology: CodeSymbology::Aztec,
             ..base
         };
-        assert_eq!(
-            reserved.settings_error(),
-            Some(CodeInputError::UnsupportedSymbology("Aztec"))
-        );
+        assert_eq!(aztec.settings_error(), None);
     }
 
     #[test]
