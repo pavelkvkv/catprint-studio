@@ -591,7 +591,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // egui reports `drag_started` only after the pointer has already moved.
         // Hit-test the *press* position, otherwise a fast drag off a handle is
         // interpreted as a drag of the object underneath (wrong layer/action).
-        let paint_target = draw_target(app, to_canvas(press));
+        // Middle-click and space-drag are pan gestures, never paint: without
+        // this guard the paint branch below runs first and a middle drag over
+        // the selected image draws with the pencil/eraser.
+        let paint_target = if middle || space {
+            None
+        } else {
+            draw_target(app, to_canvas(press))
+        };
         if let Some((id, (sx, sy, scale))) = paint_target {
             let erase = app.tool == DrawTool::Eraser;
             let size = (app.brush_dots / scale).max(1.0);

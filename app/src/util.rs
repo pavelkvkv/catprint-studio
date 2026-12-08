@@ -23,6 +23,28 @@ pub fn max_code_module_dots(units_x: u32, units_y: u32, cap: u32) -> u32 {
 }
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
+/// Numeric field that accepts both `.` and `,` as the decimal separator.
+///
+/// egui's default parser only understands `.`, so typing `12,5` on a Russian
+/// keyboard silently dropped the fractional part. The parser keeps egui's
+/// tolerance for spaces and the typographic minus (U+2212).
+pub fn number_drag<'a, N: egui::emath::Numeric>(value: &'a mut N) -> egui::DragValue<'a> {
+    egui::DragValue::new(value).custom_parser(parse_localized_number)
+}
+
+fn parse_localized_number(text: &str) -> Option<f64> {
+    let normalized: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            ',' => '.',
+            '\u{2212}' => '-',
+            other => other,
+        })
+        .collect();
+    normalized.parse().ok()
+}
+
 pub fn dots_per_mm(dpi: f32) -> f32 {
     if dpi > 1.0 {
         dpi / 25.4
@@ -164,6 +186,16 @@ mod tests {
         assert_eq!(max_code_module_dots(64, 32, cap), 64);
         assert_eq!(max_code_module_dots(5000, 1, cap), 1);
         assert_eq!(max_code_module_dots(0, 0, cap), cap);
+    }
+
+    #[test]
+    fn localized_number_parser_accepts_comma_and_dot() {
+        assert_eq!(parse_localized_number("12,5"), Some(12.5));
+        assert_eq!(parse_localized_number("12.5"), Some(12.5));
+        assert_eq!(parse_localized_number(" 1 234,25 "), Some(1234.25));
+        assert_eq!(parse_localized_number("\u{2212}3,5"), Some(-3.5));
+        assert_eq!(parse_localized_number("12,5,1"), None);
+        assert_eq!(parse_localized_number(""), None);
     }
 
     #[test]

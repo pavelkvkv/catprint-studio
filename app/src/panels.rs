@@ -441,7 +441,7 @@ pub fn view_toolbar(app: &mut App, ctx: &egui::Context) {
                 ui.separator();
                 let mut zoom_pct = app.zoom * 100.0;
                 let resp = ui.add(
-                    egui::DragValue::new(&mut zoom_pct)
+                    util::number_drag(&mut zoom_pct)
                         .speed(5.0)
                         .suffix(" %")
                         .range(5.0..=1600.0),
@@ -1073,11 +1073,7 @@ fn paper_properties(app: &mut App, ui: &mut Ui) {
         ui.label("Отступ сверху/снизу, мм:");
         let mut margin = app.config.config.editor.canvas_fit_margin_mm;
         if ui
-            .add(
-                egui::DragValue::new(&mut margin)
-                    .speed(0.1)
-                    .range(0.0..=20.0),
-            )
+            .add(util::number_drag(&mut margin).speed(0.1).range(0.0..=20.0))
             .changed()
         {
             app.config.config.editor.canvas_fit_margin_mm = margin.max(0.0);
@@ -1189,7 +1185,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         let mut rot = obj.transform.rotation_deg;
         if ui
             .add(
-                egui::DragValue::new(&mut rot)
+                util::number_drag(&mut rot)
                     .speed(1.0)
                     .suffix("°")
                     .range(0.0..=360.0),
@@ -1259,7 +1255,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 ui.label("Масштаб:");
                 if ui
                     .add(
-                        egui::DragValue::new(&mut s)
+                        util::number_drag(&mut s)
                             .speed(1.0)
                             .range(1..=16)
                             .suffix("×"),
@@ -1735,11 +1731,7 @@ fn code_properties(
         ui.label("Модуль, точек:");
         let mut dots = code.module_dots.max(1);
         if ui
-            .add(
-                egui::DragValue::new(&mut dots)
-                    .speed(1.0)
-                    .range(1..=max_dots),
-            )
+            .add(util::number_drag(&mut dots).speed(1.0).range(1..=max_dots))
             .changed()
         {
             code.module_dots = dots;
@@ -1752,7 +1744,7 @@ fn code_properties(
         let mut quiet = code.quiet_zone_modules;
         if ui
             .add(
-                egui::DragValue::new(&mut quiet)
+                util::number_drag(&mut quiet)
                     .speed(1.0)
                     .range(0..=cprint_render::MAX_QUIET_ZONE_MODULES),
             )
@@ -2037,31 +2029,23 @@ fn image_properties(
     if let Some(c) = crop {
         egui::Grid::new("crop_grid").num_columns(2).show(ui, |ui| {
             ui.label("X px:");
-            if ui.add(egui::DragValue::new(&mut c.x).speed(1.0)).changed() {
+            if ui.add(util::number_drag(&mut c.x).speed(1.0)).changed() {
                 *edited = true;
             }
             ui.label("Y px:");
-            if ui.add(egui::DragValue::new(&mut c.y).speed(1.0)).changed() {
+            if ui.add(util::number_drag(&mut c.y).speed(1.0)).changed() {
                 *edited = true;
             }
             ui.label("Ш px:");
             if ui
-                .add(
-                    egui::DragValue::new(&mut c.w)
-                        .speed(1.0)
-                        .range(1.0..=20000.0),
-                )
+                .add(util::number_drag(&mut c.w).speed(1.0).range(1.0..=20000.0))
                 .changed()
             {
                 *edited = true;
             }
             ui.label("В px:");
             if ui
-                .add(
-                    egui::DragValue::new(&mut c.h)
-                        .speed(1.0)
-                        .range(1.0..=20000.0),
-                )
+                .add(util::number_drag(&mut c.h).speed(1.0).range(1.0..=20000.0))
                 .changed()
             {
                 *edited = true;
@@ -2167,7 +2151,7 @@ fn text_properties(
         ui.label("Высота строки:");
         let mut h_mm = util::dots_to_mm(text.height_dots, dpi);
         let r = ui.add(
-            egui::DragValue::new(&mut h_mm)
+            util::number_drag(&mut h_mm)
                 .speed(0.05)
                 .suffix(" мм")
                 .range(0.2..=200.0),
@@ -2234,7 +2218,7 @@ fn text_properties(
             .on_hover_text("Перенос строк по ширине блока");
         if ui
             .add(
-                egui::DragValue::new(&mut text.line_spacing)
+                util::number_drag(&mut text.line_spacing)
                     .speed(0.02)
                     .range(0.6..=3.0)
                     .prefix("межстрочный ×"),
@@ -2301,7 +2285,7 @@ fn length_drag(ui: &mut Ui, dots: &mut f32, dpi: f32, units: Units, speed_mm: f3
         Units::Mm => {
             let mut mm = util::dots_to_mm(*dots, dpi);
             let r = ui.add(
-                egui::DragValue::new(&mut mm)
+                util::number_drag(&mut mm)
                     .speed(speed_mm)
                     .suffix(" мм")
                     .max_decimals(2),
@@ -2316,7 +2300,7 @@ fn length_drag(ui: &mut Ui, dots: &mut f32, dpi: f32, units: Units, speed_mm: f3
         Units::Dots => {
             let mut px = *dots;
             let r = ui.add(
-                egui::DragValue::new(&mut px)
+                util::number_drag(&mut px)
                     .speed(1.0)
                     .suffix(" px")
                     .max_decimals(1),

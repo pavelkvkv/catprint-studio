@@ -278,7 +278,7 @@ fn calibration_margins(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label("Ширина ленты, мм:");
             ui.add(
-                egui::DragValue::new(&mut app.calibration.paper_width_mm)
+                util::number_drag(&mut app.calibration.paper_width_mm)
                     .speed(0.1)
                     .range(5.0..=120.0)
                     .max_decimals(2),
@@ -286,7 +286,7 @@ fn calibration_margins(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             ui.label("Поле слева, мм:");
             ui.add(
-                egui::DragValue::new(&mut app.calibration.left_mm)
+                util::number_drag(&mut app.calibration.left_mm)
                     .speed(0.1)
                     .range(0.0..=60.0)
                     .max_decimals(2),
@@ -294,7 +294,7 @@ fn calibration_margins(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             ui.label("Поле справа, мм:");
             ui.add(
-                egui::DragValue::new(&mut app.calibration.right_mm)
+                util::number_drag(&mut app.calibration.right_mm)
                     .speed(0.1)
                     .range(0.0..=60.0)
                     .max_decimals(2),
@@ -302,7 +302,7 @@ fn calibration_margins(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             ui.label("Безопасный отступ, мм:");
             ui.add(
-                egui::DragValue::new(&mut app.calibration.safety_mm)
+                util::number_drag(&mut app.calibration.safety_mm)
                     .speed(0.1)
                     .range(0.0..=10.0)
                     .max_decimals(2),
@@ -374,7 +374,7 @@ fn calibration_feed(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label("Измерено между полосами, мм:");
         ui.add(
-            egui::DragValue::new(&mut app.calibration.measured_feed_mm)
+            util::number_drag(&mut app.calibration.measured_feed_mm)
                 .speed(0.1)
                 .range(50.0..=150.0)
                 .max_decimals(2),
@@ -608,39 +608,39 @@ fn printers_tab(app: &mut App, ui: &mut egui::Ui) {
             ui.text_edit_singleline(&mut profile.name);
             ui.end_row();
             ui.label("RFCOMM канал:");
-            ui.add(egui::DragValue::new(&mut profile.transport.rfcomm_channel).range(1..=30));
+            ui.add(util::number_drag(&mut profile.transport.rfcomm_channel).range(1..=30));
             ui.end_row();
             ui.label("DPI:");
             ui.add(
-                egui::DragValue::new(&mut profile.head.dpi)
+                util::number_drag(&mut profile.head.dpi)
                     .speed(1.0)
                     .range(50.0..=600.0),
             );
             ui.end_row();
             ui.label("Ширина головки, точек:");
-            ui.add(egui::DragValue::new(&mut profile.head.width_dots).range(8..=2048));
+            ui.add(util::number_drag(&mut profile.head.width_dots).range(8..=2048));
             ui.end_row();
             ui.label("Чанк, байт:");
-            ui.add(egui::DragValue::new(&mut profile.transport.chunk_bytes).range(64..=4096));
+            ui.add(util::number_drag(&mut profile.transport.chunk_bytes).range(64..=4096));
             ui.end_row();
             ui.label("Пауза между чанками, мс:");
-            ui.add(egui::DragValue::new(&mut profile.transport.chunk_pause_ms).range(0..=2000));
+            ui.add(util::number_drag(&mut profile.transport.chunk_pause_ms).range(0..=2000));
             ui.end_row();
             ui.label("Ячеек батареи:");
-            ui.add(egui::DragValue::new(&mut profile.battery.cells).range(1..=4));
+            ui.add(util::number_drag(&mut profile.battery.cells).range(1..=4));
             ui.end_row();
             ui.label("Множитель напряжения:");
             ui.add(
-                egui::DragValue::new(&mut profile.battery.volt_scale)
+                util::number_drag(&mut profile.battery.volt_scale)
                     .speed(0.01)
                     .range(0.1..=4.0),
             );
             ui.end_row();
             ui.label("Предупреждение, В:");
-            ui.add(egui::DragValue::new(&mut profile.battery.warn_v).speed(0.01));
+            ui.add(util::number_drag(&mut profile.battery.warn_v).speed(0.01));
             ui.end_row();
             ui.label("Критический порог, В:");
-            ui.add(egui::DragValue::new(&mut profile.battery.crit_v).speed(0.01));
+            ui.add(util::number_drag(&mut profile.battery.crit_v).speed(0.01));
             ui.end_row();
         });
     let raw = app.status.as_ref().and_then(|s| s.volt_mv).unwrap_or(0);
@@ -877,12 +877,10 @@ fn paper_tab(app: &mut App, ui: &mut egui::Ui) {
             ui.text_edit_singleline(&mut paper.name);
             ui.end_row();
             ui.label("Ширина бумаги, мм:");
-            ui.add(egui::DragValue::new(&mut paper.paper_width_mm).range(10.0..=120.0));
+            ui.add(util::number_drag(&mut paper.paper_width_mm).range(10.0..=120.0));
             ui.end_row();
             ui.label("Печатаемая область, точек:");
-            ui.add(
-                egui::DragValue::new(&mut paper.print_area_dots).range(8..=app.head_width_dots()),
-            );
+            ui.add(util::number_drag(&mut paper.print_area_dots).range(8..=app.head_width_dots()));
             ui.end_row();
             ui.label("Смещение, точек:");
             let mut centered = paper.offset_dots.is_none();
@@ -891,14 +889,14 @@ fn paper_tab(app: &mut App, ui: &mut egui::Ui) {
                     paper.offset_dots = if centered { None } else { Some(0) };
                 }
                 if let Some(off) = &mut paper.offset_dots {
-                    ui.add(egui::DragValue::new(off).range(0..=app.head_width_dots() as i32));
+                    ui.add(util::number_drag(off).range(0..=app.head_width_dots() as i32));
                 }
             });
             ui.end_row();
             ui.label("Макс. длина, мм:");
             let mut max_len = paper.max_length_mm.unwrap_or(0.0);
             ui.add(
-                egui::DragValue::new(&mut max_len)
+                util::number_drag(&mut max_len)
                     .speed(1.0)
                     .range(0.0..=10_000.0),
             );
@@ -996,7 +994,7 @@ fn printing_tab(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.separator();
     ui.add(
-        egui::DragValue::new(&mut app.config.config.print.feed_lines)
+        util::number_drag(&mut app.config.config.print.feed_lines)
             .range(0..=20)
             .prefix("Подача после печати: ")
             .suffix(" строк"),
@@ -1007,7 +1005,7 @@ fn printing_tab(app: &mut App, ui: &mut egui::Ui) {
     );
     ui.add_enabled_ui(app.profile.caps.speed_cmd, |ui| {
         ui.add(
-            egui::DragValue::new(&mut app.config.config.print.speed)
+            util::number_drag(&mut app.config.config.print.speed)
                 .range(0..=5)
                 .prefix("Скорость (advanced): "),
         );
@@ -1089,7 +1087,7 @@ fn editor_tab(app: &mut App, ui: &mut egui::Ui) {
             let mut mm = util::dots_to_mm(app.config.config.editor.min_text_height_dots, app.dpi());
             if ui
                 .add(
-                    egui::DragValue::new(&mut mm)
+                    util::number_drag(&mut mm)
                         .speed(0.05)
                         .suffix(" мм")
                         .range(0.3..=20.0),
@@ -1100,9 +1098,7 @@ fn editor_tab(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.end_row();
             ui.label("Автосохранение, с:");
-            ui.add(
-                egui::DragValue::new(&mut app.config.config.editor.autosave_secs).range(5..=600),
-            );
+            ui.add(util::number_drag(&mut app.config.config.editor.autosave_secs).range(5..=600));
             ui.end_row();
         });
     ui.separator();
