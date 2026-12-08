@@ -266,7 +266,6 @@ impl Renderer {
                         &bytes,
                         code.module_dots.max(1),
                         code.quiet_zone_modules,
-                        head.min(height),
                         code.qr_ec_level,
                         code.micro_qr_version,
                         code.data_matrix_symbol,
@@ -1298,6 +1297,27 @@ mod code_render_tests {
     }
 
     #[test]
+    fn code_larger_than_the_paper_is_clipped_not_rejected() {
+        // 12 modules + two quiet modules × 40 dots = 560 dots per side,
+        // beyond both the 384-dot head and the 256-dot page.
+        let doc = doc_with_code("HELLO", b"HELLO".to_vec(), 40);
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(!out.packed.is_empty());
+        assert!(raster_is_valid(&out.packed, 384, 256));
+        assert!(!out
+            .warnings
+            .iter()
+            .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::ObjectClipped { .. })),
+            "the user must be told the code is partly outside the paper"
+        );
+        assert!(out.original.data.contains(&0));
+    }
+
+    #[test]
     fn rectangular_data_matrix_reaches_the_shared_packaging_pipeline() {
         let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
         if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
@@ -1315,7 +1335,6 @@ mod code_render_tests {
             b"HELLO",
             2,
             1,
-            384,
             cprint_doc::QrEcLevel::M,
             cprint_doc::MicroQrVersion::Auto,
             cprint_doc::DataMatrixSymbol::Rect8x18,

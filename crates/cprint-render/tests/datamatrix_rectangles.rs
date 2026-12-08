@@ -40,13 +40,14 @@ fn all_standard_rectangles_roundtrip_through_the_renderer_and_decoder() {
         )
         .unwrap();
         assert_eq!((grid.cols, grid.rows), (cols, rows));
-        for (dot, quiet) in [(1, 1), (3, 0), (2, 2)] {
+        // 20 dots per module and 8 quiet modules put Rect16x48 well beyond
+        // the 384-dot head and the 256-dot sample page; it must still encode.
+        for (dot, quiet) in [(1, 1), (3, 0), (2, 2), (20, 8)] {
             let img = rasterize_code_with_symbol(
                 CodeSymbology::DataMatrix,
                 bytes,
                 dot,
                 quiet,
-                384,
                 QrEcLevel::M,
                 MicroQrVersion::Auto,
                 symbol,

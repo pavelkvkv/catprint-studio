@@ -1714,27 +1714,22 @@ fn code_properties(
         });
     }
 
-    // The renderer rejects a code wider than the head or the page. Keep the
-    // numeric field inside that range so an oversized code cannot silently
-    // disappear from the printout.
-    let limit = app.head_width_dots().min(app.doc.canvas_height_dots);
+    // Only the renderer's technical raster cap bounds the module size. A code
+    // larger than the paper is allowed: the render layer clips it and warns.
     let pre_grid = code
         .resolve()
         .ok()
         .and_then(|bytes| util::code_grid(code, &bytes).ok());
-    // Both axes must fit the head and the page, so the longer unit span wins.
     let max_dots = pre_grid
         .map(|grid| {
             let extra = code.quiet_zone_modules.saturating_mul(2);
-            let span = grid
-                .cols
-                .saturating_add(extra)
-                .max(grid.rows.saturating_add(extra))
-                .max(1);
-            limit / span
+            util::max_code_module_dots(
+                grid.cols.saturating_add(extra),
+                grid.rows.saturating_add(extra),
+                cprint_render::MAX_CODE_SIDE_DOTS,
+            )
         })
-        .unwrap_or(4096)
-        .clamp(1, 4096);
+        .unwrap_or(cprint_render::MAX_CODE_SIDE_DOTS);
     ui.horizontal(|ui| {
         ui.label("Модуль, точек:");
         let mut dots = code.module_dots.max(1);
@@ -1755,7 +1750,11 @@ fn code_properties(
         ui.label("Тихая зона, модулей:");
         let mut quiet = code.quiet_zone_modules;
         if ui
-            .add(egui::DragValue::new(&mut quiet).speed(1.0).range(0..=8))
+            .add(
+                egui::DragValue::new(&mut quiet)
+                    .speed(1.0)
+                    .range(0..=cprint_render::MAX_QUIET_ZONE_MODULES),
+            )
             .changed()
         {
             code.quiet_zone_modules = quiet;
@@ -1778,21 +1777,21 @@ fn code_properties(
                     &bytes,
                     code.module_dots.max(1),
                     code.quiet_zone_modules,
-                    limit,
                     code.qr_ec_level,
                     code.micro_qr_version,
                     code.data_matrix_symbol,
                 );
                 match raster {
                     Ok(raster) => {
-                        // Only bytes that actually fit and encode become the
-                        // fallback; oversized data must not poison it.
+                        // Only bytes that actually encode become the fallback;
+                        // a code larger than the page is still printable in
+                        // its visible part, so it is a valid fallback too.
                         code.bytes = bytes;
                         transform.w = raster.width as f32;
                         transform.h = raster.height as f32;
                         ui.label(
                             RichText::new(format!(
-                                "{}×{} модулей, растр {}×{} точек; тихая зона {} модуль(ей); максимум {max_dots} точек на модуль",
+                                "{}×{} модулей, растр {}×{} точек; тихая зона {} модуль(ей); максимум {max_dots} точек на модуль (предел растра, не бумаги)",
                                 grid.cols, grid.rows, raster.width, raster.height,
                                 code.quiet_zone_modules
                             ))

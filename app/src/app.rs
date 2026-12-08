@@ -2316,6 +2316,29 @@ mod tests {
     }
 
     #[test]
+    fn a_code_may_be_taller_than_the_sheet_and_drive_canvas_growth() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_code();
+        let id = app.primary_selection().unwrap();
+        app.doc.canvas_height_dots = 256;
+        if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+            code.module_dots = 40;
+        }
+        app.sync_code_bounds(id);
+        let obj = app.doc.object(id).unwrap();
+        assert!((obj.transform.w - 560.0).abs() < 0.01);
+        assert!((obj.transform.h - 560.0).abs() < 0.01);
+
+        crate::panels::grow_canvas_to_objects(&mut app);
+        assert!(
+            app.doc.canvas_height_dots >= 600,
+            "the canvas must be able to grow to hold the code"
+        );
+    }
+
+    #[test]
     fn paper_fit_buttons_warn_on_empty_sheet() {
         use_temp_xdg();
         let ctx = egui::Context::default();

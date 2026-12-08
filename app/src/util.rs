@@ -14,6 +14,13 @@ pub fn code_grid(code: &CodeObject, bytes: &[u8]) -> Result<ModuleGrid, RenderEr
         code.data_matrix_symbol,
     )
 }
+
+/// Largest whole-dot module size that keeps both axes under the renderer's
+/// technical raster cap. `units_x/y` already include the quiet zone. The
+/// paper size is deliberately absent: printing outside it is allowed.
+pub fn max_code_module_dots(units_x: u32, units_y: u32, cap: u32) -> u32 {
+    (cap / units_x.max(units_y).max(1)).clamp(1, cap)
+}
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
 pub fn dots_per_mm(dpi: f32) -> f32 {
@@ -147,6 +154,17 @@ pub fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_cap_uses_only_the_technical_raster_limit() {
+        let cap = cprint_render::MAX_CODE_SIDE_DOTS;
+        // 12 square modules + two quiet modules: 4096 / 14 = 292.
+        assert_eq!(max_code_module_dots(14, 14, cap), 292);
+        // Rect16x48 with 8 quiet modules: the longer 64-unit axis wins.
+        assert_eq!(max_code_module_dots(64, 32, cap), 64);
+        assert_eq!(max_code_module_dots(5000, 1, cap), 1);
+        assert_eq!(max_code_module_dots(0, 0, cap), cap);
+    }
 
     #[test]
     fn progress_maps_physical_rows_back_to_design_rows() {

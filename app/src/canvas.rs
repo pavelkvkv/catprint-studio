@@ -652,7 +652,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                         // Invalid draft: keep the last known
                                         // grid instead of unlocking the aspect.
                                         let dots = code.module_dots.max(1) as f32;
-                                        let quiet = code.quiet_zone_modules.min(8);
+                                        let quiet = code
+                                            .quiet_zone_modules
+                                            .min(cprint_render::MAX_QUIET_ZONE_MODULES);
                                         let units =
                                             |span: f32| (span / dots).round().max(1.0) as u32;
                                         Some(ModuleGrid {
@@ -823,10 +825,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     // snapping is applied to moves, where rotated bounds are
                     // available and cannot corrupt the preserved edge.
                     let mut t = res.transform;
-                    // Mouse resize must respect the same page/head limit as
-                    // the numeric field; otherwise the code silently vanishes
-                    // from the printed raster.
-                    let code_limit = app.head_width_dots().min(app.doc.canvas_height_dots);
                     if let Some(obj) = app.doc.object_mut(*id) {
                         if *is_text && res.clamped_min {
                             app.min_text_warn_until = Some(
@@ -862,10 +860,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                         if let Some(grid) = code_grid {
                             if let ObjectKind::Code(code) = &mut obj.kind {
-                                let extra = code.quiet_zone_modules.min(8).saturating_mul(2);
+                                let extra = code
+                                    .quiet_zone_modules
+                                    .min(cprint_render::MAX_QUIET_ZONE_MODULES)
+                                    .saturating_mul(2);
                                 let units_x = grid.cols.saturating_add(extra).max(1);
                                 let units_y = grid.rows.saturating_add(extra).max(1);
-                                let max_dots = (code_limit / units_x.max(units_y)).max(1);
+                                let max_dots = util::max_code_module_dots(
+                                    units_x,
+                                    units_y,
+                                    cprint_render::MAX_CODE_SIDE_DOTS,
+                                );
                                 // Take the step from the axis the user dragged;
                                 // the other axis already follows the aspect.
                                 let step = match *handle {

@@ -17,9 +17,15 @@ use qrcode_generator::micro::{
 use crate::error::RenderError;
 use crate::gray::GrayImage;
 
-/// Upper bound on a code side in printer dots. Larger values are rejected
-/// before allocation: `GrayImage::new_white` has no overflow guard.
-const MAX_CODE_SIDE_DOTS: u32 = 4096;
+/// Absolute technical upper bound on a code raster side in printer dots.
+/// This protects allocation (`GrayImage::new_white` has no overflow guard);
+/// it is NOT the head width or the paper height. A code may be printed
+/// partly outside the paper and will be clipped by the render pipeline.
+pub const MAX_CODE_SIDE_DOTS: u32 = 4096;
+
+/// White margin around a symbol. The standard asks for at least four
+/// modules; eight is the editor's documented maximum.
+pub const MAX_QUIET_ZONE_MODULES: u32 = 8;
 
 /// Module grid, row-major. `true` is a dark (ink) module.
 struct ModuleBitmap {
@@ -220,19 +226,20 @@ pub fn data_matrix_modules(bytes: &[u8]) -> Result<u32, RenderError> {
 }
 
 /// Expands a module grid into printer dots, including `quiet_zone_modules`
-/// white modules on every side. `max_side_dots` is usually `min(head, height)`.
+/// white modules on every side. The code is not limited by the head or the
+/// page here: only allocation safety limits its size. Clipping happens later
+/// in the shared render pipeline, as an advisory `ObjectClipped` warning.
 fn rasterize_modules(
     bitmap: &ModuleBitmap,
     module_dots: u32,
     quiet_zone_modules: u32,
-    max_side_dots: u32,
 ) -> Result<GrayImage, RenderError> {
     if module_dots == 0 {
         return Err(RenderError::BadParams(
             "модуль должен быть не менее 1 точки".into(),
         ));
     }
-    if quiet_zone_modules > 8 {
+    if quiet_zone_modules > MAX_QUIET_ZONE_MODULES {
         return Err(RenderError::BadParams("тихая зона более 8 модулей".into()));
     }
     let quiet = quiet_zone_modules;
@@ -253,10 +260,9 @@ fn rasterize_modules(
     let height_dots = height_modules
         .checked_mul(module_dots)
         .ok_or_else(|| RenderError::BadParams("переполнение стороны в точках".into()))?;
-    let limit = max_side_dots.min(MAX_CODE_SIDE_DOTS);
-    if width_dots == 0 || height_dots == 0 || width_dots.max(height_dots) > limit {
+    if width_dots == 0 || height_dots == 0 || width_dots.max(height_dots) > MAX_CODE_SIDE_DOTS {
         return Err(RenderError::BadParams(format!(
-            "размер кода {width_dots}×{height_dots} точек больше допустимых {limit}"
+            "размер кода {width_dots}×{height_dots} точек превышает технический предел растра {MAX_CODE_SIDE_DOTS}"
         )));
     }
     let stride = width_dots as usize;
@@ -282,29 +288,25 @@ fn rasterize_modules(
 }
 
 /// Encodes and rasterizes any supported symbology with the shared module grid.
-#[allow(clippy::too_many_arguments)]
 pub fn rasterize_code_with_symbol(
     symbology: CodeSymbology,
     bytes: &[u8],
     module_dots: u32,
     quiet_zone_modules: u32,
-    max_side_dots: u32,
     level: QrEcLevel,
     micro_version: MicroQrVersion,
     data_matrix_symbol: DataMatrixSymbol,
 ) -> Result<GrayImage, RenderError> {
     let bitmap = bitmap_for(symbology, bytes, level, micro_version, data_matrix_symbol)?;
-    rasterize_modules(&bitmap, module_dots, quiet_zone_modules, max_side_dots)
+    rasterize_modules(&bitmap, module_dots, quiet_zone_modules)
 }
 
 /// Square-symbol wrapper kept for existing callers and frozen goldens.
-#[allow(clippy::too_many_arguments)]
 pub fn rasterize_code(
     symbology: CodeSymbology,
     bytes: &[u8],
     module_dots: u32,
     quiet_zone_modules: u32,
-    max_side_dots: u32,
     level: QrEcLevel,
     micro_version: MicroQrVersion,
 ) -> Result<GrayImage, RenderError> {
@@ -313,7 +315,6 @@ pub fn rasterize_code(
         bytes,
         module_dots,
         quiet_zone_modules,
-        max_side_dots,
         level,
         micro_version,
         DataMatrixSymbol::Square,
@@ -325,14 +326,12 @@ pub fn rasterize_data_matrix(
     bytes: &[u8],
     module_dots: u32,
     quiet_zone_modules: u32,
-    max_side_dots: u32,
 ) -> Result<GrayImage, RenderError> {
     rasterize_code(
         CodeSymbology::DataMatrix,
         bytes,
         module_dots,
         quiet_zone_modules,
-        max_side_dots,
         QrEcLevel::M,
         MicroQrVersion::Auto,
     )
@@ -358,7 +357,7 @@ mod tests {
         let modules = data_matrix_modules(bytes).unwrap();
         let dot = 3u32;
         let quiet = 2u32;
-        let img = rasterize_data_matrix(bytes, dot, quiet, 512).unwrap();
+        let img = rasterize_data_matrix(bytes, dot, quiet).unwrap();
         let side = (modules + 2 * quiet) * dot;
         assert_eq!((img.width, img.height), (side, side));
         assert!(img.data.iter().all(|v| *v == 0 || *v == 255));
@@ -391,12 +390,16 @@ mod tests {
     }
 
     #[test]
-    fn oversized_module_dots_and_tiny_canvas_are_rejected() {
+    fn raster_limits_are_technical_not_paper_size() {
         let bytes = b"HELLO";
-        assert!(rasterize_data_matrix(bytes, 0, 1, 384).is_err());
-        assert!(rasterize_data_matrix(bytes, 3, 9, 384).is_err());
-        assert!(rasterize_data_matrix(bytes, 1000, 1, 384).is_err());
-        assert!(rasterize_data_matrix(bytes, 1, 1, 8).is_err());
+        assert!(rasterize_data_matrix(bytes, 0, 1).is_err());
+        assert!(rasterize_data_matrix(bytes, 3, MAX_QUIET_ZONE_MODULES + 1).is_err());
+        assert!(rasterize_data_matrix(bytes, 1000, 1).is_err());
+        assert!(rasterize_data_matrix(bytes, u32::MAX, 1).is_err());
+        // 12 square modules + two quiet modules at 40 dots each = 560 dots,
+        // larger than both the 384-dot head and any 256-dot sample page.
+        let img = rasterize_data_matrix(bytes, 40, 1).unwrap();
+        assert_eq!((img.width, img.height), (560, 560));
     }
 
     #[test]
@@ -439,7 +442,6 @@ mod tests {
                 bytes,
                 1,
                 1,
-                64,
                 QrEcLevel::M,
                 MicroQrVersion::Auto,
                 symbol,
@@ -465,19 +467,18 @@ mod tests {
     }
 
     #[test]
-    fn rectangular_code_uses_the_longest_side_for_the_limit() {
-        let err = rasterize_code_with_symbol(
+    fn rectangular_code_is_not_rejected_for_being_wider_than_the_head() {
+        let img = rasterize_code_with_symbol(
             CodeSymbology::DataMatrix,
             b"HELLO",
             1,
             1,
-            10,
             QrEcLevel::M,
             MicroQrVersion::Auto,
             DataMatrixSymbol::Rect16x48,
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("50"), "{err}");
+        .unwrap();
+        assert_eq!((img.width, img.height), (50, 18));
     }
 
     #[test]
@@ -537,7 +538,7 @@ mod tests {
             (CodeSymbology::Qr, QrEcLevel::M, MicroQrVersion::Auto),
             (CodeSymbology::MicroQr, QrEcLevel::L, MicroQrVersion::M3),
         ] {
-            let img = rasterize_code(symbology, b"HELLO", 2, 1, 256, level, version).unwrap();
+            let img = rasterize_code(symbology, b"HELLO", 2, 1, level, version).unwrap();
             assert_eq!(img.width, img.height);
             assert!(img.data.iter().all(|v| *v == 0 || *v == 255));
             let side = img.width as usize;
@@ -560,7 +561,7 @@ mod datamatrix_golden {
     /// A change here must be deliberate: it changes what the printer receives.
     #[test]
     fn known_payload_has_a_stable_raster() {
-        let img = rasterize_data_matrix(b"HELLO", 1, 1, 64).unwrap();
+        let img = rasterize_data_matrix(b"HELLO", 1, 1).unwrap();
         let hex: String = img.data.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(img.width, 14);
         assert_eq!(img.height, 14);
@@ -577,7 +578,6 @@ mod datamatrix_golden {
             b"HELLO",
             1,
             1,
-            64,
             QrEcLevel::M,
             MicroQrVersion::Auto,
             DataMatrixSymbol::Rect8x18,
@@ -598,7 +598,6 @@ mod datamatrix_golden {
             b"HELLO",
             1,
             1,
-            64,
             QrEcLevel::M,
             MicroQrVersion::Auto,
         )
@@ -608,7 +607,6 @@ mod datamatrix_golden {
             b"HELLO",
             1,
             1,
-            64,
             QrEcLevel::L,
             MicroQrVersion::M3,
         )

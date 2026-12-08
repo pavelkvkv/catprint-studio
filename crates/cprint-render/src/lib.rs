@@ -20,7 +20,7 @@ pub mod text;
 pub use calibration::{feed_pattern, margins_pattern, stagger_pattern, PatternGeometry};
 pub use code::{
     code_grid, code_modules, data_matrix_modules, rasterize_code, rasterize_code_with_symbol,
-    rasterize_data_matrix,
+    rasterize_data_matrix, MAX_CODE_SIDE_DOTS, MAX_QUIET_ZONE_MODULES,
 };
 pub use dither::{quantize, quantize_at};
 pub use effects::apply_effects;
