@@ -549,6 +549,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .unwrap_or(view.center());
     if resp.drag_started() {
         app.selection.retain(|id| app.doc.object(*id).is_some());
+        // A gesture that never saw `drag_stopped` (focus loss, a modal opening
+        // mid-drag) would otherwise make every later gesture think the canvas
+        // is still busy. A fresh drag start is authoritative.
+        app.canvas_drag = None;
     }
     // Ruler markers and lines are grabbable, but an explicit paint or pan
     // intent always wins over a guide crossing the sheet.
@@ -1046,6 +1050,55 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
+    // A release outside the window never reaches egui: `PointerGone` (and a
+    // focus loss) must finish the gesture, otherwise `canvas_drag` stays set
+    // and the next guide/object drag is silently blocked.
+    let interrupted = ui.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(event, egui::Event::PointerGone)
+                || matches!(event, egui::Event::WindowFocused(false))
+        })
+    });
+    if interrupted {
+        if let Some(drag) = app.canvas_drag.take() {
+            match drag {
+                CanvasDrag::Move { moved, .. } => {
+                    if moved {
+                        app.record_edit(Some(CoalesceKey::document("move")));
+                    }
+                }
+                CanvasDrag::Resize { id, .. } => {
+                    app.record_edit(Some(CoalesceKey::new(Some(id), "resize")));
+                }
+                CanvasDrag::Rotate { id, changed, .. } => {
+                    if changed {
+                        app.record_edit(Some(CoalesceKey::new(Some(id), "rotate")));
+                    }
+                }
+                CanvasDrag::CanvasHeight { changed, .. } => {
+                    if changed {
+                        app.pan = clamp_pan_to_keep_paper_visible(view, app.pan, size, 24.0);
+                        app.record_edit(Some(CoalesceKey::document("canvas-height")));
+                    }
+                }
+                CanvasDrag::Paint { id, .. } => {
+                    app.record_edit(Some(CoalesceKey::new(Some(id), "paint")));
+                }
+                CanvasDrag::Guide {
+                    id, created, moved, ..
+                } => {
+                    // Leaving the window must never delete a guide (that is
+                    // reserved for dropping it back into the ruler).
+                    if (created || moved) && app.doc.guide_index(id).is_some() {
+                        app.record_guide_edit(Some(CoalesceKey::document("guide")));
+                    }
+                }
+                CanvasDrag::Marquee { .. } | CanvasDrag::Pan { .. } => {}
+            }
+            app.history.break_coalescing();
+        }
+    }
+
     // ---------------- drag stop ----------------
     if resp.drag_stopped() {
         if let Some(drag) = app.canvas_drag.take() {
@@ -1123,7 +1176,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.history.break_coalescing();
         }
     }
-
     // A plain click on a guide must not change selection underneath it.
     let guide_click = hit_guide(press, &app.doc.guides, origin, zoom, GUIDE_HIT_PX).is_some()
         || hit_guide_marker(press, &app.doc.guides, full, view, origin, zoom, 8.0).is_some();

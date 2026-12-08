@@ -16,6 +16,7 @@ use cprint_printer::{
 use cprint_render::{FontBook, RenderOutput, RenderParams, StaggerPreview};
 use egui::TextureHandle;
 
+use crate::clipboard::{ClipboardAccess, OsClipboard};
 use crate::fonts::FontPreview;
 use crate::render_worker::RenderWorker;
 
@@ -37,6 +38,59 @@ impl ViewMode {
         match self {
             ViewMode::Original => "Оригинал",
             ViewMode::Print => "Печать",
+        }
+    }
+}
+
+/// Paper presence as reported by the printer.
+///
+/// `PossiblyOut` exists because the E19A either stays silent or returns a
+/// generic error when the tape is removed; it must not be shown as a healthy
+/// paper sensor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PaperState {
+    #[default]
+    Unknown,
+    Ok,
+    PossiblyOut,
+    Out,
+}
+
+impl PaperState {
+    pub fn label(self) -> &'static str {
+        match self {
+            PaperState::Unknown => "Бумага: ?",
+            PaperState::Ok => "Бумага: OK",
+            PaperState::PossiblyOut => "Бумага: возможно нет",
+            PaperState::Out => "Бумага: НЕТ",
+        }
+    }
+}
+
+/// Classify the answer to the error-status query.
+///
+/// An explicit "no error" reply means the paper is fine. Silence or an error
+/// text without a paper keyword is ambiguous on devices whose firmware cannot
+/// report paper-out; for those profiles it becomes [`PaperState::PossiblyOut`].
+pub fn classify_paper_reply(error: Option<&str>, replied: bool, ambiguous: bool) -> PaperState {
+    match (error, replied) {
+        (None, true) => PaperState::Ok,
+        (None, false) => {
+            if ambiguous {
+                PaperState::PossiblyOut
+            } else {
+                PaperState::Unknown
+            }
+        }
+        (Some(text), _) => {
+            let lower = text.to_lowercase();
+            if lower.contains("paper") || lower.contains("бумаг") {
+                PaperState::Out
+            } else if ambiguous {
+                PaperState::PossiblyOut
+            } else {
+                PaperState::Unknown
+            }
         }
     }
 }
@@ -167,7 +221,7 @@ pub struct App {
     pub product: Option<String>,
     pub temperature: Option<f32>,
     pub device_error: Option<String>,
-    pub paper_ok: Option<bool>,
+    pub paper_state: PaperState,
     pub last_activity: Instant,
     pub last_mac: Option<String>,
     pub discovered: Vec<DiscoveredDevice>,
@@ -200,6 +254,13 @@ pub struct App {
     pub text_book: FontBook,
 
     pub clipboard: Vec<cprint_doc::SceneObject>,
+    /// True when copying objects replaced the OS clipboard with an empty text
+    /// marker. If the OS clipboard later changes or is cleared, the internal
+    /// object clipboard is stale and must not be pasted.
+    pub clipboard_owned: bool,
+    /// OS clipboard backend. Tests replace it with a fake so no real clipboard
+    /// is read or overwritten.
+    pub clipboard_access: Box<dyn ClipboardAccess>,
     pub canvas_drag: Option<crate::canvas::CanvasDrag>,
     pub marquee: Option<(egui::Pos2, egui::Pos2)>,
     pub renaming: Option<ObjectId>,
@@ -360,7 +421,7 @@ impl App {
             product: None,
             temperature: None,
             device_error: None,
-            paper_ok: None,
+            paper_state: PaperState::Unknown,
             last_activity: Instant::now(),
             last_mac: persisted.last_mac.clone(),
             discovered: Vec::new(),
@@ -389,6 +450,8 @@ impl App {
             print_font_families: Vec::new(),
             text_book: FontBook::new(),
             clipboard: Vec::new(),
+            clipboard_owned: false,
+            clipboard_access: Box::new(OsClipboard::new()),
             canvas_drag: None,
             marquee: None,
             renaming: None,
@@ -1142,7 +1205,7 @@ impl App {
                     // Never block a fresh connection with stale error/thermal data.
                     self.device_error = None;
                     self.temperature = None;
-                    self.paper_ok = None;
+                    self.paper_state = PaperState::Unknown;
                     if let Some(mac) = self.connect_pending.clone() {
                         self.last_mac = Some(mac.clone());
                         self.persisted.last_mac = Some(mac);
@@ -1266,20 +1329,22 @@ impl App {
             PrinterEvent::Info(msg) => {
                 tracing::info!("{msg}");
             }
-            PrinterEvent::DeviceError(err) => {
-                if let Some(text) = &err {
-                    self.toast(format!("Ошибка принтера: {text}"), true);
-                }
-                self.paper_ok = Some(match &err {
-                    None => true,
-                    Some(text) => {
-                        let lower = text.to_lowercase();
-                        !(lower.contains("paper")
-                            || lower.contains("no paper")
-                            || lower.contains("бумаг"))
+            PrinterEvent::DeviceError { error, replied } => {
+                let ambiguous = self.profile.caps.paper_error_ambiguous;
+                let state = classify_paper_reply(error.as_deref(), replied, ambiguous);
+                self.paper_state = state;
+                match (&error, state) {
+                    // On an ambiguous profile a generic error is more useful as
+                    // "check the tape" than as a raw code; one toast, not two.
+                    (Some(_), PaperState::PossiblyOut) => {
+                        self.toast("Возможно, нет бумаги — проверьте ленту", true);
                     }
-                });
-                self.device_error = err;
+                    (Some(text), _) => {
+                        self.toast(format!("Ошибка принтера: {text}"), true);
+                    }
+                    _ => {}
+                }
+                self.device_error = error;
             }
             PrinterEvent::Temperature(t) => {
                 self.temperature = Some(t);
@@ -1357,6 +1422,8 @@ impl App {
     pub fn set_project(&mut self, doc: Document, path: Option<PathBuf>) {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.clipboard.clear();
+        self.clipboard_owned = false;
+        self.canvas_drag = None;
         // Drop the previous document's preview and invalidate any in-flight
         // render: its response must not be installed over the new document.
         self.render_generation = self.render_generation.wrapping_add(1);
@@ -1449,4 +1516,50 @@ pub fn fingerprint(doc: &Document) -> u64 {
         Err(_) => 0u64.hash(&mut hasher),
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+mod paper_tests {
+    use super::{classify_paper_reply, PaperState};
+
+    #[test]
+    fn explicit_answers_are_unambiguous() {
+        assert_eq!(classify_paper_reply(None, true, false), PaperState::Ok);
+        assert_eq!(
+            classify_paper_reply(Some("no paper"), true, false),
+            PaperState::Out
+        );
+        assert_eq!(
+            classify_paper_reply(Some("нет бумаги"), true, false),
+            PaperState::Out
+        );
+    }
+
+    #[test]
+    fn ambiguous_profiles_never_claim_ok_after_an_error_or_silence() {
+        // The E19A stops answering or returns a generic code when the tape is
+        // pulled out; both must read as "possibly no paper", not as OK.
+        assert_eq!(
+            classify_paper_reply(None, false, true),
+            PaperState::PossiblyOut
+        );
+        assert_eq!(
+            classify_paper_reply(Some("err:4"), true, true),
+            PaperState::PossiblyOut
+        );
+        // An explicit no-error reply still means the paper is present.
+        assert_eq!(classify_paper_reply(None, true, true), PaperState::Ok);
+    }
+
+    #[test]
+    fn strict_profiles_keep_unknown_instead_of_guessing_paper_out() {
+        assert_eq!(
+            classify_paper_reply(None, false, false),
+            PaperState::Unknown
+        );
+        assert_eq!(
+            classify_paper_reply(Some("overheat"), true, false),
+            PaperState::Unknown
+        );
+    }
 }

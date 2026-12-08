@@ -128,13 +128,19 @@ pub fn status_bar(app: &mut App, ctx: &egui::Context) {
                             },
                         );
                     }
-                    let (paper_text, paper_color) = match app.paper_ok {
-                        Some(true) => ("Бумага: OK", Color32::from_rgb(110, 210, 120)),
-                        Some(false) => ("Бумага: НЕТ", Color32::from_rgb(235, 100, 100)),
-                        None => ("Бумага: ?", Color32::from_gray(140)),
+                    let paper_color = match app.paper_state {
+                        crate::state::PaperState::Ok => Color32::from_rgb(110, 210, 120),
+                        crate::state::PaperState::PossiblyOut => Color32::from_rgb(255, 196, 70),
+                        crate::state::PaperState::Out => Color32::from_rgb(235, 100, 100),
+                        crate::state::PaperState::Unknown => Color32::from_gray(140),
                     };
-                    ui.colored_label(paper_color, paper_text)
-                        .on_hover_text("Датчик бумаги (по ответу принтера об ошибке)");
+                    ui.colored_label(paper_color, app.paper_state.label())
+                        .on_hover_text(match app.paper_state {
+                            crate::state::PaperState::PossiblyOut => {
+                                "Принтер не сообщает об отсутствии бумаги явно — проверьте ленту"
+                            }
+                            _ => "Датчик бумаги (по ответу принтера об ошибке)",
+                        });
                     if let Some(err) = &app.device_error {
                         ui.colored_label(
                             Color32::from_rgb(235, 100, 100),

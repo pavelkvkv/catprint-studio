@@ -5,6 +5,7 @@
 mod app;
 mod calibration;
 mod canvas;
+mod clipboard;
 mod dialogs;
 mod fonts;
 mod panels;

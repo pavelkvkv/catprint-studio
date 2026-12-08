@@ -69,6 +69,68 @@ pub fn format_px(dots: f32) -> String {
     format!("{:.0} px", dots)
 }
 
+/// Thumbnail size for the Ctrl+P dialog.
+///
+/// Fitting both axes preserves the page aspect. A very long label would then
+/// collapse to a few pixels wide, so for those the caller fits the width and
+/// scrolls vertically instead — never stretches one axis.
+pub fn preview_thumbnail(native: egui::Vec2) -> (egui::Vec2, bool) {
+    let fit = (320.0 / native.x.max(1.0))
+        .min(220.0 / native.y.max(1.0))
+        .min(1.0);
+    let fitted = native * fit;
+    if fitted.x < 40.0 && native.y > 220.0 {
+        let width_scale = (320.0 / native.x.max(1.0)).min(1.0);
+        (native * width_scale, true)
+    } else {
+        (fitted, false)
+    }
+}
+
+/// UV rect of the paper strip inside the packed preview texture, which spans
+/// the whole print head. `None` for a malformed geometry.
+pub fn paper_uv(head: u32, offset: u32, width: u32) -> Option<egui::Rect> {
+    if head == 0 || width == 0 || offset >= head {
+        return None;
+    }
+    let width = width.min(head - offset);
+    Some(egui::Rect::from_min_max(
+        egui::pos2(offset as f32 / head as f32, 0.0),
+        egui::pos2((offset + width) as f32 / head as f32, 1.0),
+    ))
+}
+
+/// Geometry of the Ctrl+P preview: display size, paper-strip UV and whether
+/// the caller should scroll vertically.
+///
+/// The texture spans the print head and may hold two stagger subrows per row,
+/// so the display aspect must come from the physical page, never from
+/// `texture.size()`. `None` means the cached texture describes a different
+/// page: the dialog must show a placeholder instead of stretching it.
+pub fn print_preview(
+    rendered_geometry: Option<(u32, u32, u32)>,
+    rendered_height: u32,
+    head: u32,
+    paper_width: u32,
+    paper_offset: u32,
+    canvas_height: u32,
+) -> Option<(egui::Vec2, egui::Rect, bool)> {
+    let (rendered_head, rendered_offset, rendered_width) = rendered_geometry?;
+    if rendered_head != head
+        || rendered_offset != paper_offset
+        || rendered_width != paper_width
+        || rendered_height != canvas_height
+        || rendered_height == 0
+    {
+        return None;
+    }
+    let uv = paper_uv(rendered_head, rendered_offset, rendered_width)?;
+    let visible_width = rendered_width.min(rendered_head - rendered_offset);
+    let (display, scroll) =
+        preview_thumbnail(egui::vec2(visible_width as f32, rendered_height as f32));
+    Some((display, uv, scroll))
+}
+
 pub fn tape_length_mm(rows: u32, dpi: f32) -> f32 {
     dots_to_mm(rows as f32, dpi)
 }
@@ -186,6 +248,42 @@ mod tests {
         assert_eq!(max_code_module_dots(64, 32, cap), 64);
         assert_eq!(max_code_module_dots(5000, 1, cap), 1);
         assert_eq!(max_code_module_dots(0, 0, cap), cap);
+    }
+
+    #[test]
+    fn preview_thumbnail_never_stretches_the_page() {
+        // Normal 48 mm page: fit into 320×220 without scrolling.
+        let (size, scroll) = preview_thumbnail(egui::vec2(384.0, 960.0));
+        assert!(!scroll);
+        assert!((size.x / size.y - 384.0 / 960.0).abs() < 1e-4);
+        // A two-metre label: fit the width and scroll, keeping the aspect.
+        let (size, scroll) = preview_thumbnail(egui::vec2(384.0, 15984.0));
+        assert!(scroll);
+        assert!((size.x - 320.0).abs() < 1e-3);
+        assert!((size.x / size.y - 384.0 / 15984.0).abs() < 1e-5);
+        // Wide, short pages are not forced into the scroll branch.
+        let (_, scroll) = preview_thumbnail(egui::vec2(1280.0, 64.0));
+        assert!(!scroll);
+    }
+
+    #[test]
+    fn print_preview_uses_the_physical_page_and_crops_the_head_margins() {
+        // 384-dot head, 256-dot paper starting at 64: the UV must select only
+        // the paper strip, and the 256×960 page keeps its aspect.
+        let (display, uv, scroll) =
+            print_preview(Some((384, 64, 256)), 960, 384, 256, 64, 960).unwrap();
+        assert!(!scroll);
+        assert!((uv.min.x - 64.0 / 384.0).abs() < 1e-6);
+        assert!((uv.max.x - 320.0 / 384.0).abs() < 1e-6);
+        assert!((display.x / display.y - 256.0 / 960.0).abs() < 1e-4);
+        // A stale texture (old page length, paper shift or head) is rejected
+        // instead of being stretched to the new page.
+        assert!(print_preview(Some((384, 64, 256)), 960, 384, 256, 64, 300).is_none());
+        assert!(print_preview(Some((384, 0, 256)), 960, 384, 256, 64, 960).is_none());
+        assert!(print_preview(None, 960, 384, 256, 64, 960).is_none());
+        // The paper strip never extends past the head.
+        assert!(paper_uv(384, 320, 100).unwrap().max.x <= 1.0);
+        assert!(paper_uv(384, 384, 10).is_none());
     }
 
     #[test]

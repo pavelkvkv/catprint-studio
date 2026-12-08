@@ -431,3 +431,46 @@ fn job_can_keep_the_connection() {
     assert!(state.lock().unwrap().connected, "connection stays open");
     assert!(events.contains(&PrinterEvent::State(PrinterState::Ready)));
 }
+
+#[test]
+fn a_silent_printer_is_not_reported_as_a_malformed_status() {
+    let state = Arc::new(Mutex::new(MockState::new()));
+    state.lock().unwrap().responses.clear();
+    let service = service_with(&state, None);
+    service.send(PrinterCommand::Connect {
+        mac: "26:00:01:01:E1:9A".into(),
+        channel: 2,
+    });
+    collect_until(&service, |event| {
+        matches!(event, PrinterEvent::State(PrinterState::Ready))
+    });
+
+    // An explicit status refresh with no reply must stay silent: a paper-out
+    // E19A stops answering instead of sending garbage.
+    service.send(PrinterCommand::QueryStatus);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().writes.len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut extra = Vec::new();
+    while let Some(event) = service.recv_timeout(Duration::from_millis(150)) {
+        extra.push(event);
+    }
+    assert!(
+        !extra
+            .iter()
+            .any(|event| matches!(event, PrinterEvent::Error { .. })),
+        "silence must not produce 'некорректный статус': {extra:?}"
+    );
+
+    // The error-status query still reports the silence explicitly, so the UI
+    // can distinguish "no answer" from "no error".
+    service.send(PrinterCommand::QueryError);
+    let events = collect_until(&service, |event| {
+        matches!(event, PrinterEvent::DeviceError { .. })
+    });
+    assert!(events.contains(&PrinterEvent::DeviceError {
+        error: None,
+        replied: false,
+    }));
+}

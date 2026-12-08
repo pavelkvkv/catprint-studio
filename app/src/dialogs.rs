@@ -35,17 +35,29 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
         .default_width(380.0)
         .default_pos(default_pos)
         .show(ctx, |ui| {
-            if let Some(tex) = &app.print_tex {
-                let size = tex.size_vec2();
-                // Compact thumbnail: fit the whole page into 320×220.
-                let scale = (320.0 / size.x.max(1.0))
-                    .min(220.0 / size.y.max(1.0))
-                    .min(1.0);
-                let display = egui::vec2((size.x * scale).max(20.0), (size.y * scale).max(20.0));
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    tex.id(),
-                    display,
-                )));
+            let preview = util::print_preview(
+                app.rendered_geometry,
+                app.rendered_height_dots,
+                app.head_width_dots(),
+                app.paper_width_dots(),
+                app.paper_offset_dots(),
+                app.doc.canvas_height_dots,
+            );
+            if let (Some(tex), Some((display, uv, scroll))) = (&app.print_tex, preview) {
+                let image =
+                    egui::Image::new(egui::load::SizedTexture::new(tex.id(), display)).uv(uv);
+                if scroll {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(image);
+                        });
+                } else {
+                    ui.add(image);
+                }
+            } else if app.rendered.is_some() {
+                ui.label("Предпросмотр обновляется…");
             } else {
                 ui.label("Предпросмотр ещё не готов…");
             }
@@ -700,6 +712,14 @@ fn printers_tab(app: &mut App, ui: &mut egui::Ui) {
     ui.checkbox(&mut profile.caps.density_effective, "Плотность эффективна");
     ui.checkbox(&mut profile.caps.retract, "Реткракт (backfeed)");
     ui.checkbox(&mut profile.caps.speed_cmd, "Команда скорости");
+    ui.checkbox(
+        &mut profile.caps.paper_error_ambiguous,
+        "Ошибка бумаги неоднозначна",
+    )
+    .on_hover_text(
+        "Принтер не сообщает «нет бумаги» явно: ошибка или молчание при опросе \
+         считается признаком возможного отсутствия ленты.",
+    );
     ui.checkbox(
         &mut profile.caps.overridden,
         "Переопределено вручную (для будущих прошивок)",

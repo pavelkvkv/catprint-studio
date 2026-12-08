@@ -699,6 +699,10 @@ impl App {
             .iter()
             .filter_map(|id| self.doc.object(*id).cloned())
             .collect();
+        // Claim the OS clipboard with an empty text marker. The objects are not
+        // serialisable, but ownership is what lets `paste()` tell "the user
+        // just copied these objects" from a stale internal copy.
+        self.clipboard_owned = !self.clipboard.is_empty() && self.clipboard_access.set_text("");
         if !self.clipboard.is_empty() {
             self.toast(
                 format!("Скопировано объектов: {}", self.clipboard.len()),
@@ -708,40 +712,54 @@ impl App {
     }
 
     pub fn paste(&mut self) {
+        let os_available = self.clipboard_access.is_available();
         // External image clipboard has priority (when no text field is focused).
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            if let Ok(image) = clipboard.get_image() {
-                let w = image.width as u32;
-                let h = image.height as u32;
-                let mut rgba = Vec::with_capacity(image.bytes.len());
-                for chunk in image.bytes.chunks_exact(4) {
-                    rgba.push(chunk[0]);
-                    rgba.push(chunk[1]);
-                    rgba.push(chunk[2]);
-                    rgba.push(chunk[3]);
-                }
-                let img = image::RgbaImage::from_raw(w, h, rgba);
-                if let Some(img) = img {
-                    let mut png = Vec::new();
-                    if image::DynamicImage::ImageRgba8(img)
-                        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-                        .is_ok()
-                    {
-                        self.add_image_bytes(png, "clipboard.png".into(), false);
-                        return;
-                    }
-                }
+        if let Some(image) = self.clipboard_access.get_image() {
+            let w = image.width as u32;
+            let h = image.height as u32;
+            let mut rgba = Vec::with_capacity(image.bytes.len());
+            for chunk in image.bytes.chunks_exact(4) {
+                rgba.push(chunk[0]);
+                rgba.push(chunk[1]);
+                rgba.push(chunk[2]);
+                rgba.push(chunk[3]);
             }
-            // File managers (Dolphin, Nautilus) publish text/uri-list; arboard
-            // decodes it into local paths on both Wayland and X11.
-            if let Ok(files) = clipboard.get().file_list() {
-                if self.paste_from_files(&files) {
+            let img = image::RgbaImage::from_raw(w, h, rgba);
+            if let Some(img) = img {
+                let mut png = Vec::new();
+                if image::DynamicImage::ImageRgba8(img)
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .is_ok()
+                {
+                    self.add_image_bytes(png, "clipboard.png".into(), false);
                     return;
                 }
             }
         }
+        // File managers (Dolphin, Nautilus) publish text/uri-list; arboard
+        // decodes it into local paths on both Wayland and X11.
+        let files = self.clipboard_access.get_files();
+        if self.paste_from_files(&files) {
+            return;
+        }
         if self.clipboard.is_empty() {
             self.toast("Буфер обмена пуст", false);
+            return;
+        }
+        // The internal object clipboard is not OS clipboard data: only paste it
+        // while our empty marker still owns the clipboard. After an external
+        // copy or a clear, those objects are stale and must not reappear.
+        let os_text = if os_available {
+            self.clipboard_access.get_text()
+        } else {
+            None
+        };
+        if !Self::internal_clipboard_is_current(
+            os_available,
+            self.clipboard_owned,
+            os_text.as_deref(),
+        ) {
+            self.toast("Буфер обмена изменился — скопируйте объекты заново", true);
             return;
         }
         let clip = self.clipboard.clone();
@@ -769,6 +787,16 @@ impl App {
             self.toast(format!("Пропущено объектов без ассетов: {skipped}"), true);
         }
         self.record_edit(None);
+    }
+
+    /// Whether the internal object clipboard still matches the OS clipboard.
+    ///
+    /// Without a usable OS clipboard, or when the ownership marker could not
+    /// be written, the old best-effort behaviour is kept: the objects remain
+    /// pasteable. Otherwise the empty marker written by `copy_selected` must
+    /// still be the current clipboard text.
+    fn internal_clipboard_is_current(os_available: bool, owned: bool, text: Option<&str>) -> bool {
+        !os_available || !owned || matches!(text, Some(""))
     }
 
     /// Inserts the first file from an OS clipboard file list. Returns true
@@ -1390,6 +1418,63 @@ mod tests {
     }
 
     #[test]
+    fn lost_release_finishes_the_gesture_without_deleting_the_guide() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+
+        let press = egui::pos2(400.0, 112.0); // top ruler strip
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(press)]);
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(egui::pos2(410.0, 300.0))],
+        );
+        assert!(matches!(
+            app.canvas_drag,
+            Some(crate::canvas::CanvasDrag::Guide { .. })
+        ));
+
+        // The pointer leaves the window and the release is lost.
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerGone]);
+        assert!(
+            app.canvas_drag.is_none(),
+            "a lost release must not leave the canvas blocked"
+        );
+        assert_eq!(
+            app.doc.guides.len(),
+            1,
+            "leaving the window keeps the guide"
+        );
+    }
+
+    #[test]
+    fn new_project_clears_a_stale_canvas_drag() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.canvas_drag = Some(crate::canvas::CanvasDrag::Marquee {
+            start: egui::pos2(10.0, 10.0),
+            current: egui::pos2(20.0, 20.0),
+        });
+        app.set_project(Document::new(), None);
+        assert!(app.canvas_drag.is_none());
+    }
+
+    #[test]
     fn guide_pull_move_and_drop_into_ruler() {
         use_temp_xdg();
         let ctx = egui::Context::default();
@@ -1783,11 +1868,14 @@ mod tests {
         use_temp_xdg();
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx);
+        app.clipboard_access = Box::new(FakeClipboard::available());
         app.add_shape();
         app.copy_selected();
         assert!(!app.clipboard.is_empty());
+        assert!(app.clipboard_owned);
         app.set_project(Document::new(), None);
         assert!(app.clipboard.is_empty());
+        assert!(!app.clipboard_owned);
     }
 
     #[test]
@@ -1821,13 +1909,112 @@ mod tests {
         png
     }
 
+    #[derive(Default)]
+    struct FakeClipboard {
+        image: Option<crate::clipboard::ClipboardImage>,
+        files: Vec<std::path::PathBuf>,
+        text: Option<String>,
+        available: bool,
+    }
+
+    impl FakeClipboard {
+        fn available() -> Self {
+            Self {
+                available: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl crate::clipboard::ClipboardAccess for FakeClipboard {
+        fn is_available(&self) -> bool {
+            self.available
+        }
+        fn get_image(&mut self) -> Option<crate::clipboard::ClipboardImage> {
+            self.image.take()
+        }
+        fn get_files(&mut self) -> Vec<std::path::PathBuf> {
+            std::mem::take(&mut self.files)
+        }
+        fn get_text(&mut self) -> Option<String> {
+            self.text.clone()
+        }
+        fn set_text(&mut self, text: &str) -> bool {
+            if self.available {
+                self.text = Some(text.to_owned());
+                true
+            } else {
+                false
+            }
+        }
+    }
+
     fn app_with_internal_clipboard(ctx: &egui::Context) -> App {
         use_temp_xdg();
         let mut app = App::new_with_ctx(ctx);
+        app.clipboard_access = Box::new(FakeClipboard::available());
         app.add_shape();
         app.copy_selected();
         assert!(!app.clipboard.is_empty());
         app
+    }
+
+    fn fake_with_text(text: Option<&str>) -> FakeClipboard {
+        FakeClipboard {
+            text: text.map(str::to_owned),
+            available: true,
+            ..FakeClipboard::default()
+        }
+    }
+
+    #[test]
+    fn paste_pastes_internal_objects_while_the_marker_is_current() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_internal_clipboard(&ctx);
+        let before = app.doc.objects.len();
+        app.paste();
+        assert_eq!(app.doc.objects.len(), before + 1);
+    }
+
+    #[test]
+    fn paste_does_not_resurrect_internal_objects_after_external_copy() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_internal_clipboard(&ctx);
+        let before = app.doc.objects.len();
+        app.clipboard_access = Box::new(fake_with_text(Some("external text")));
+        app.paste();
+        assert_eq!(
+            app.doc.objects.len(),
+            before,
+            "stale objects must not return"
+        );
+    }
+
+    #[test]
+    fn paste_does_not_resurrect_internal_objects_after_clipboard_clear() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_internal_clipboard(&ctx);
+        let before = app.doc.objects.len();
+        app.clipboard_access = Box::new(fake_with_text(None));
+        app.paste();
+        assert_eq!(
+            app.doc.objects.len(),
+            before,
+            "cleared clipboard is not a copy"
+        );
+    }
+
+    #[test]
+    fn paste_without_an_os_clipboard_keeps_the_best_effort_fallback() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.clipboard_access = Box::new(FakeClipboard::default());
+        app.add_shape();
+        app.copy_selected();
+        assert!(!app.clipboard_owned);
+        let before = app.doc.objects.len();
+        app.paste();
+        assert_eq!(app.doc.objects.len(), before + 1);
     }
 
     #[test]

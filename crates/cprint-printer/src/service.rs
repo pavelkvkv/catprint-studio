@@ -49,7 +49,12 @@ pub enum PrinterEvent {
     },
     JobFinished(JobOutcome),
     Temperature(f32),
-    DeviceError(Option<String>),
+    /// Reply to the error-status query. `replied == false` means the printer
+    /// stayed silent (timeout), which is distinct from an explicit "no error".
+    DeviceError {
+        error: Option<String>,
+        replied: bool,
+    },
     Error {
         message: String,
         detail: Option<String>,
@@ -303,16 +308,22 @@ impl Worker {
             None => return,
         };
         let reply = &buffer[..count.min(buffer.len())];
+        let replied = count > 0;
         let event = match kind {
             Query::Status => parse_status(reply).map(PrinterEvent::Status),
             Query::Serial => parse_serial(reply).map(PrinterEvent::Serial),
             Query::Product => parse_product(reply).map(PrinterEvent::Product),
             Query::Temperature => parse_temperature(reply).map(PrinterEvent::Temperature),
-            Query::ErrorStatus => Some(PrinterEvent::DeviceError(parse_error(reply))),
+            Query::ErrorStatus => Some(PrinterEvent::DeviceError {
+                error: parse_error(reply),
+                replied,
+            }),
         };
         match event {
             Some(event) => self.emit(event),
-            None if report_failure => self.emit(PrinterEvent::Error {
+            // Silence is not a malformed reply: a paper-out E19A stops
+            // answering the status query instead of returning garbage.
+            None if report_failure && replied => self.emit(PrinterEvent::Error {
                 message: format!("Принтер вернул некорректный {what}"),
                 detail: None,
             }),

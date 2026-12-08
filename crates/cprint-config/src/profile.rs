@@ -268,6 +268,9 @@ pub struct PrinterCaps {
     pub verified: bool,
     /// Manually overridden in profile settings.
     pub overridden: bool,
+    /// The device does not report "no paper" explicitly: an error answer or
+    /// silence on the error-status query is treated as "possibly no paper".
+    pub paper_error_ambiguous: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -315,6 +318,7 @@ fn builtin_e19a() -> DeviceProfile {
         battery: BatteryConfig::default(),
         caps: PrinterCaps {
             verified: true,
+            paper_error_ambiguous: true,
             ..PrinterCaps::default()
         },
         paper_profiles: vec![
@@ -428,7 +432,16 @@ mod tests {
         assert!(!e19a.caps.gray_1d78);
         assert!(!e19a.caps.density_effective);
         assert!(!e19a.caps.retract);
+        assert!(e19a.caps.paper_error_ambiguous);
         assert_eq!(default_device_profile().id, "yhk-e19a");
+    }
+
+    #[test]
+    fn old_profiles_without_the_paper_flag_default_to_strict() {
+        let caps: PrinterCaps = toml::from_str("").unwrap();
+        assert!(!caps.paper_error_ambiguous);
+        let profiles = builtin_device_profiles();
+        assert!(!profiles[1].caps.paper_error_ambiguous);
     }
 
     #[test]
