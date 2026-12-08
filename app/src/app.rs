@@ -8,7 +8,10 @@ use cprint_doc::{
     CoalesceKey, Document, ObjectKind, QuantSettings, SceneObject, ShapeObject, TextObject,
     Transform,
 };
-use cprint_render::RenderParams;
+use cprint_render::{
+    pack_raster, stagger_gray, stagger_paper_bits, stagger_preview_allowed, unpack_paper_bits,
+    RenderParams, StaggerPreview,
+};
 use eframe::egui;
 use egui::{Key, Modifiers};
 
@@ -63,6 +66,10 @@ impl App {
         }
         self.handle_printer_events(ctx);
         self.poll_render(ctx);
+        if self.stagger_preview_mode() != self.applied_stagger_preview {
+            self.refresh_preview_textures(ctx);
+        }
+        self.handle_paste_event(ctx);
         self.handle_shortcuts(ctx);
         self.handle_dnd(ctx);
         self.check_upcoming_state(ctx);
@@ -98,6 +105,32 @@ impl App {
     // ==================================================================
     // Shortcuts
     // ==================================================================
+    /// Some clipboard owners publish text alongside a file URI; egui-winit
+    /// then turns Ctrl+V into `Event::Paste` and no key event reaches
+    /// `handle_shortcuts`. Treat that event like a shortcut on the canvas,
+    /// but leave it alone inside text fields so normal text paste works.
+    fn handle_paste_event(&mut self, ctx: &egui::Context) {
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let pasted = ctx.input_mut(|input| {
+            let pasted = input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Paste(_)));
+            if pasted {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Paste(_)));
+                input.consume_shortcut(&egui::KeyboardShortcut::new(Modifiers::CTRL, Key::V));
+            }
+            pasted
+        });
+        if pasted {
+            self.paste();
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let text_focus = ctx.memory(|m| m.focused().is_some());
         let ctrl = Modifiers::CTRL;
@@ -239,19 +272,6 @@ impl App {
             }
             match resp.result {
                 Ok(out) => {
-                    let max_side = ctx.input(|i| i.max_texture_side);
-                    let (orig_tex, orig_step) = util::upload_gray(
-                        ctx,
-                        format!("original-{}", resp.generation),
-                        &out.original,
-                        max_side,
-                    );
-                    let (print_tex, print_step) = util::upload_packed(
-                        ctx,
-                        format!("print-{}", resp.generation),
-                        &out.packed,
-                        max_side,
-                    );
                     if self.rendered.is_none() {
                         tracing::info!(
                             rows = out.rows,
@@ -260,15 +280,13 @@ impl App {
                             "первый кадр предпросмотра отрендерен"
                         );
                     }
-                    self.original_tex = Some(orig_tex);
-                    self.print_tex = Some(print_tex);
-                    self.original_tex_step = orig_step;
-                    self.print_tex_step = print_step;
                     self.rendered_packed = Some(out.packed.clone());
                     self.rendered_height_dots = out.rows;
                     self.rendered = Some(out);
+                    self.rendered_geometry = Some(resp.geometry);
                     self.rendered_generation = resp.generation;
                     self.render_error = None;
+                    self.refresh_preview_textures(ctx);
                 }
                 Err(err) => {
                     tracing::warn!("render failed: {err}");
@@ -277,6 +295,73 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Rebuilds both preview textures from the cached render. The packed
+    /// raster used for printing and export is never changed: the stagger only
+    /// exists on these two GPU textures.
+    fn refresh_preview_textures(&mut self, ctx: &egui::Context) {
+        let (orig_tex, orig_step, print_tex, print_step, mode, revision) = {
+            let Some(out) = self.rendered.as_ref() else {
+                return;
+            };
+            let max_side = ctx.input(|i| i.max_texture_side) as u32;
+            let Some((head, offset, width)) = self.rendered_geometry else {
+                return;
+            };
+            let height = out.packed.height_rows as u32;
+            let mode = self.stagger_preview_mode();
+            let transform = mode != StaggerPreview::Off
+                && out.original.height == height
+                && out.original.width == width
+                && head <= out.packed.width_dots()
+                && offset.saturating_add(width) <= head
+                && head <= max_side
+                && width <= max_side
+                && stagger_preview_allowed(height, max_side);
+            if mode != StaggerPreview::Off && !transform {
+                tracing::debug!(
+                    height,
+                    max_side,
+                    "stagger preview skipped: subrows would be downscaled or overflow"
+                );
+            }
+            let revision =
+                self.preview_texture_revision + u32::from(mode != self.applied_stagger_preview);
+            let generation = self.rendered_generation;
+
+            let original = if transform {
+                stagger_gray(&out.original, mode)
+            } else {
+                out.original.clone()
+            };
+            let (orig_tex, orig_step) = util::upload_gray(
+                ctx,
+                format!("original-{generation}-{revision}"),
+                &original,
+                max_side as usize,
+            );
+            let packed_preview = if transform {
+                let bits = unpack_paper_bits(&out.packed, head, offset, width);
+                let shifted = stagger_paper_bits(&bits, width, height, mode);
+                pack_raster(&shifted, width, height * 2, head, offset, width)
+            } else {
+                out.packed.clone()
+            };
+            let (print_tex, print_step) = util::upload_packed(
+                ctx,
+                format!("print-{generation}-{revision}"),
+                &packed_preview,
+                max_side as usize,
+            );
+            (orig_tex, orig_step, print_tex, print_step, mode, revision)
+        };
+        self.applied_stagger_preview = mode;
+        self.preview_texture_revision = revision;
+        self.original_tex = Some(orig_tex);
+        self.print_tex = Some(print_tex);
+        self.original_tex_step = orig_step;
+        self.print_tex_step = print_step;
     }
 
     fn dispatch_render(&mut self, doc: Document, params: RenderParams) {
@@ -647,6 +732,13 @@ impl App {
                     }
                 }
             }
+            // File managers (Dolphin, Nautilus) publish text/uri-list; arboard
+            // decodes it into local paths on both Wayland and X11.
+            if let Ok(files) = clipboard.get().file_list() {
+                if self.paste_from_files(&files) {
+                    return;
+                }
+            }
         }
         if self.clipboard.is_empty() {
             self.toast("Буфер обмена пуст", false);
@@ -677,6 +769,40 @@ impl App {
             self.toast(format!("Пропущено объектов без ассетов: {skipped}"), true);
         }
         self.record_edit(None);
+    }
+
+    /// Inserts the first file from an OS clipboard file list. Returns true
+    /// when the list was non-empty: an external paste is consumed even if
+    /// that file cannot be read, so it never silently duplicates internal
+    /// objects left over from an earlier `copy_selected`.
+    fn paste_from_files(&mut self, files: &[PathBuf]) -> bool {
+        let Some(path) = files.first() else {
+            return false;
+        };
+        let inserted = self.add_image_file(path);
+        if files.len() > 1 && inserted {
+            self.toast("Вставлен первый файл из буфера обмена", false);
+        }
+        true
+    }
+
+    /// Returns whether an object was actually added, so a multi-file toast
+    /// never claims success after a read or decode failure.
+    fn add_image_file(&mut self, path: &Path) -> bool {
+        let Ok(bytes) = std::fs::read(path) else {
+            self.toast(
+                format!("Не удалось прочитать файл: {}", path.display()),
+                true,
+            );
+            return false;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        let before = self.doc.objects.len();
+        self.add_image_bytes(bytes, name, false);
+        self.doc.objects.len() > before
     }
 
     pub fn duplicate_selected(&mut self) {
@@ -1664,6 +1790,122 @@ mod tests {
         assert!(app.render_error.is_none());
     }
 
+    fn sample_png() -> Vec<u8> {
+        let img = image::GrayImage::from_pixel(3, 3, image::Luma([0]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    fn app_with_internal_clipboard(ctx: &egui::Context) -> App {
+        use_temp_xdg();
+        let mut app = App::new_with_ctx(ctx);
+        app.add_shape();
+        app.copy_selected();
+        assert!(!app.clipboard.is_empty());
+        app
+    }
+
+    #[test]
+    fn paste_from_files_inserts_image_without_consuming_internal_clipboard() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_internal_clipboard(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.png");
+        std::fs::write(&path, sample_png()).unwrap();
+        let objects = app.doc.objects.len();
+        let assets = app.doc.assets.len();
+        let clipboard = app.clipboard.len();
+
+        assert!(app.paste_from_files(&[path]));
+        assert_eq!(app.doc.objects.len(), objects + 1);
+        assert_eq!(app.doc.assets.len(), assets + 1);
+        assert_eq!(app.clipboard.len(), clipboard);
+    }
+
+    #[test]
+    fn paste_from_files_consumes_unreadable_and_non_image_files() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut app = app_with_internal_clipboard(&ctx);
+        let objects = app.doc.objects.len();
+        let clipboard = app.clipboard.len();
+        assert!(app.paste_from_files(&[dir.path().join("missing.png")]));
+        assert_eq!(app.doc.objects.len(), objects);
+        assert_eq!(app.clipboard.len(), clipboard);
+        assert!(app
+            .toasts
+            .iter()
+            .any(|t| t.text.contains("Не удалось прочитать файл") && t.error));
+
+        let text = dir.path().join("note.txt");
+        std::fs::write(&text, b"not an image").unwrap();
+        assert!(app.paste_from_files(&[text]));
+        assert_eq!(app.doc.objects.len(), objects);
+        assert_eq!(app.clipboard.len(), clipboard);
+        assert!(app
+            .toasts
+            .iter()
+            .any(|t| t.text.contains("Не удалось распознать изображение")));
+    }
+
+    #[test]
+    fn paste_from_files_with_multiple_paths_inserts_only_the_first() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.png");
+        let second = dir.path().join("second.png");
+        std::fs::write(&first, sample_png()).unwrap();
+        std::fs::write(&second, sample_png()).unwrap();
+
+        assert!(!app.paste_from_files(&[]));
+        assert!(app.paste_from_files(&[first, second]));
+        assert_eq!(app.doc.objects.len(), 1);
+        assert_eq!(app.doc.assets.len(), 1);
+        assert!(app
+            .toasts
+            .iter()
+            .any(|t| t.text.contains("Вставлен первый файл")));
+
+        let text_a = dir.path().join("a.txt");
+        let text_b = dir.path().join("b.txt");
+        std::fs::write(&text_a, b"not an image").unwrap();
+        std::fs::write(&text_b, b"not an image").unwrap();
+        app.toasts.clear();
+        assert!(app.paste_from_files(&[text_a, text_b]));
+        assert_eq!(app.doc.objects.len(), 1);
+        assert!(!app
+            .toasts
+            .iter()
+            .any(|t| t.text.contains("Вставлен первый файл")));
+    }
+
+    #[test]
+    fn paste_event_is_consumed_only_outside_text_fields() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+
+        ctx.input_mut(|input| input.events.push(egui::Event::Paste("ignored".into())));
+        app.handle_paste_event(&ctx);
+        assert!(!ctx.input(|input| input
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Paste(_)))));
+
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("field")));
+        ctx.input_mut(|input| input.events.push(egui::Event::Paste("text".into())));
+        app.handle_paste_event(&ctx);
+        assert!(ctx.input(|input| input
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Paste(_)))));
+    }
+
     #[test]
     fn all_dialogs_render_without_panic() {
         use_temp_xdg();
@@ -1868,6 +2110,86 @@ mod tests {
             saved.calibration.stagger,
             cprint_config::StaggerPhase::OddHigher
         );
+    }
+
+    #[test]
+    fn stagger_phase_changes_preview_without_rerendering_or_editing_print_bytes() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_shape();
+        for _ in 0..8 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let packed = app.rendered_packed.clone().expect("rendered raster");
+        let render_generation = app.render_generation;
+        let rendered_generation = app.rendered_generation;
+        let revision = app.preview_texture_revision;
+        assert_eq!(app.applied_stagger_preview, StaggerPreview::Off);
+
+        app.profile.calibration.stagger = cprint_config::StaggerPhase::OddHigher;
+        run_frame(&ctx, &mut app);
+
+        assert_eq!(app.applied_stagger_preview, StaggerPreview::OddHigher);
+        assert!(app.preview_texture_revision > revision);
+        assert!(app.original_tex.is_some() && app.print_tex.is_some());
+        assert_eq!(app.render_generation, render_generation);
+        assert_eq!(app.rendered_generation, rendered_generation);
+        assert_eq!(app.rendered_packed, Some(packed.clone()));
+
+        let revision = app.preview_texture_revision;
+        app.config.config.editor.show_stagger_preview = false;
+        run_frame(&ctx, &mut app);
+        assert_eq!(app.applied_stagger_preview, StaggerPreview::Off);
+        assert!(app.preview_texture_revision > revision);
+        assert_eq!(app.rendered_packed, Some(packed));
+    }
+
+    #[test]
+    fn stale_render_signature_does_not_corrupt_stagger_preview() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_shape();
+        for _ in 0..8 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let geometry = app
+            .rendered_geometry
+            .expect("geometry of the cached render");
+        assert!(geometry.0 > 0 && geometry.2 > 0);
+
+        app.profile.calibration.stagger = cprint_config::StaggerPhase::OddHigher;
+        // A newer settings signature must not be paired with the older raster.
+        app.last_render_sig = Some((768, 192, geometry.2, 960, 1.0f32.to_bits()));
+        app.refresh_preview_textures(&ctx);
+
+        assert_eq!(app.rendered_geometry, Some(geometry));
+        assert!(app.original_tex.is_some() && app.print_tex.is_some());
+    }
+
+    #[test]
+    fn stagger_preview_mode_respects_toggle_and_uncalibrated_phases() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        assert_eq!(app.stagger_preview_mode(), StaggerPreview::Off);
+
+        app.profile.calibration.stagger = cprint_config::StaggerPhase::EvenHigher;
+        assert_eq!(app.stagger_preview_mode(), StaggerPreview::EvenHigher);
+        app.config.config.editor.show_stagger_preview = false;
+        assert_eq!(app.stagger_preview_mode(), StaggerPreview::Off);
+        app.config.config.editor.show_stagger_preview = true;
+
+        for phase in [
+            cprint_config::StaggerPhase::Unknown,
+            cprint_config::StaggerPhase::None,
+        ] {
+            app.profile.calibration.stagger = phase;
+            assert_eq!(app.stagger_preview_mode(), StaggerPreview::Off);
+        }
     }
 
     #[test]

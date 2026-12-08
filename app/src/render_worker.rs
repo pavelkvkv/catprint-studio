@@ -16,6 +16,9 @@ pub struct RenderRequest {
 
 pub struct RenderResponse {
     pub generation: u64,
+    /// Geometry of the request that produced this result, so preview
+    /// post-processing never mixes a cached raster with newer settings.
+    pub geometry: (u32, u32, u32),
     pub result: Result<RenderOutput, String>,
 }
 
@@ -49,6 +52,11 @@ impl RenderWorker {
                     if resp_tx
                         .send(RenderResponse {
                             generation: req.generation,
+                            geometry: (
+                                req.params.head_width_dots,
+                                req.params.paper_offset_dots,
+                                req.params.paper_width_dots,
+                            ),
                             result,
                         })
                         .is_err()

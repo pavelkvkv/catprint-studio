@@ -13,7 +13,7 @@ use cprint_doc::{CoalesceKey, Document, EditorHistory, ObjectId, ObjectKind, Pac
 use cprint_printer::{
     DiscoveredDevice, PrinterEvent, PrinterService, PrinterState, RfcommTransport, StatusInfo,
 };
-use cprint_render::{FontBook, RenderOutput, RenderParams};
+use cprint_render::{FontBook, RenderOutput, RenderParams, StaggerPreview};
 use egui::TextureHandle;
 
 use crate::fonts::FontPreview;
@@ -133,6 +133,8 @@ pub struct App {
     pub rendered: Option<RenderOutput>,
     pub rendered_generation: u64,
     pub rendered_packed: Option<PackedRaster>,
+    /// Geometry (head, offset, width) of the render that produced `rendered`.
+    pub rendered_geometry: Option<(u32, u32, u32)>,
     /// Paper height in dots for the installed texture pair; 0 = none yet.
     pub rendered_height_dots: u32,
     pub render_dirty: bool,
@@ -149,6 +151,11 @@ pub struct App {
     pub print_tex: Option<TextureHandle>,
     pub original_tex_step: u32,
     pub print_tex_step: u32,
+    /// Last requested stagger mode; a change regenerates both preview
+    /// textures from the cached render without touching print bytes.
+    pub applied_stagger_preview: StaggerPreview,
+    /// Bumped when the stagger mode changes so egui swaps texture ids.
+    pub preview_texture_revision: u32,
     pub render_error: Option<String>,
 
     pub printer: Option<PrinterService>,
@@ -326,6 +333,7 @@ impl App {
             rendered: None,
             rendered_generation: 0,
             rendered_packed: None,
+            rendered_geometry: None,
             rendered_height_dots: 0,
             render_dirty: true,
             render_busy: false,
@@ -340,6 +348,8 @@ impl App {
             print_tex: None,
             original_tex_step: 1,
             print_tex_step: 1,
+            applied_stagger_preview: StaggerPreview::Off,
+            preview_texture_revision: 0,
             render_error: None,
             printer: Some(printer),
             transport_timeouts,
@@ -484,6 +494,19 @@ impl App {
 
     pub fn canvas_height_mm(&self) -> f32 {
         crate::util::dots_to_mm(self.doc.canvas_height_dots as f32, self.dpi())
+    }
+
+    /// Calibration phase translated into a preview-only mode. Unknown and
+    /// None never guess a phase, and the editor toggle can disable it.
+    pub fn stagger_preview_mode(&self) -> StaggerPreview {
+        if !self.config.config.editor.show_stagger_preview {
+            return StaggerPreview::Off;
+        }
+        match self.profile.calibration.stagger {
+            cprint_config::StaggerPhase::OddHigher => StaggerPreview::OddHigher,
+            cprint_config::StaggerPhase::EvenHigher => StaggerPreview::EvenHigher,
+            _ => StaggerPreview::Off,
+        }
     }
 
     pub fn render_params(&self) -> RenderParams {
@@ -1307,6 +1330,7 @@ impl App {
         self.rendered_generation = self.render_generation;
         self.rendered = None;
         self.rendered_packed = None;
+        self.rendered_geometry = None;
         self.rendered_height_dots = 0;
         self.queued_render = None;
         self.original_tex = None;

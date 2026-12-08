@@ -443,8 +443,8 @@ fn calibration_stagger(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     ui.label(
         "Рассмотрите отпечаток под лупой или на макрофотографии и сравните зазоры между \
-         линиями в парах. Если верхний зазор меньше — выше нечётные столбцы; если \
-         нижний — чётные.",
+         линиями в парах. Выберите ту группу столбцов, которая на отпечатке расположена \
+         выше; если зазоры одинаковые — смещения нет.",
     );
     ui.radio_value(
         &mut app.calibration.stagger,
@@ -493,8 +493,8 @@ fn calibration_stagger(app: &mut App, ui: &mut egui::Ui) {
     );
     ui.label(
         RichText::new(
-            "Фаза сохраняется в профиле и понадобится для предпросмотра с учётом \
-             чересстрочной печати (отдельная задача беклога).",
+            "Фаза сохраняется в профиле и учитывается в предпросмотре. На экспорт \
+             PNG/.bin и печать она не влияет: туда уходят номинальные точки.",
         )
         .small()
         .weak(),
@@ -1058,6 +1058,16 @@ fn editor_tab(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             ui.label("Привязки:");
             ui.checkbox(&mut app.config.config.editor.snapping, "включены");
+            ui.end_row();
+            ui.label("Чересстрочная печать:");
+            ui.checkbox(
+                &mut app.config.config.editor.show_stagger_preview,
+                "показывать в предпросмотре",
+            )
+            .on_hover_text(
+                "Показывать полточечное смещение чётных и нечётных столбцов, \
+                 если оно измерено в калибровке. На экспорт и печать не влияет.",
+            );
             ui.end_row();
             ui.label("Дизеринг по умолчанию:");
             egui::ComboBox::from_id_salt("default_dither")

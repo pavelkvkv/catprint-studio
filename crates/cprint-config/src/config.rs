@@ -24,6 +24,9 @@ pub struct EditorConfig {
     /// Warn about clipping using actual ink pixels instead of object bounds.
     #[serde(default = "default_true")]
     pub clip_check_ink: bool,
+    /// Simulate the head's half-dot column stagger in both preview views.
+    #[serde(default = "default_true")]
+    pub show_stagger_preview: bool,
 }
 
 fn default_true() -> bool {
@@ -40,6 +43,7 @@ impl Default for EditorConfig {
             min_text_height_dots: 12.0,
             autosave_secs: 60,
             clip_check_ink: true,
+            show_stagger_preview: true,
         }
     }
 }
@@ -238,10 +242,17 @@ mod tests {
         assert_eq!(store.config.editor.theme, "dark");
         assert_eq!(store.config.editor.min_text_height_dots, 12.0);
         assert_eq!(store.config.editor.autosave_secs, 60);
+        assert!(store.config.editor.show_stagger_preview);
         assert_eq!(store.config.print.density, 25);
         assert_eq!(store.config.print.feed_lines, 3);
         assert!(store.config.print.disconnect_after_job);
         assert_eq!(store.config.output_mode, "bw");
+    }
+
+    #[test]
+    fn editor_config_without_stagger_toggle_defaults_to_on() {
+        let editor: EditorConfig = toml::from_str("theme = \"dark\"").unwrap();
+        assert!(editor.show_stagger_preview);
     }
 
     #[test]

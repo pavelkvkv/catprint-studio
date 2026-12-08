@@ -126,6 +126,40 @@ pub fn pack_raster(
     })
 }
 
+/// Extracts paper-local 1-bit dots from an already packed printer raster.
+///
+/// This is the inverse of [`pack_raster`]: it undoes the 180° rotation and the
+/// paper offset so preview post-processing can work in paper coordinates.
+pub fn unpack_paper_bits(
+    raster: &PackedRaster,
+    head_width_dots: u32,
+    paper_offset_dots: u32,
+    paper_width_dots: u32,
+) -> Vec<u8> {
+    // `raster.width_dots()` is padded to whole bytes, so the original head
+    // width must be supplied explicitly to undo the 180° rotation.
+    let head = head_width_dots.clamp(1, MAX_HEAD_DOTS);
+    let height = raster.height_rows as u32;
+    let stride = bytes_per_row(paper_width_dots);
+    let mut bits = vec![0u8; stride * height as usize];
+    let copy_w = paper_width_dots
+        .min(head)
+        .min(head.saturating_sub(paper_offset_dots));
+    for y in 0..height {
+        let row = raster.row((height - 1 - y) as usize);
+        for x in 0..copy_w {
+            let px = head - 1 - (paper_offset_dots + x);
+            if px as usize / 8 >= row.len() {
+                continue; // a raster from older geometry must never crash the UI
+            }
+            if bit(row[px as usize / 8], px) {
+                bits[y as usize * stride + x as usize / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    bits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +176,24 @@ mod tests {
         assert_eq!(packed.row(0), &[0x00, 0x80]);
         // Logical row 0 has dots at x=4 and x=6 -> output x=11 and x=9.
         assert_eq!(packed.row(1), &[0x00, 0x50]);
+    }
+
+    #[test]
+    fn unpack_recovers_paper_bits_for_any_offset_parity() {
+        for offset in [0u32, 1, 3, 48] {
+            let head = offset + 8;
+            let bits = vec![0b1010_0000, 0b0001_0000];
+            let packed = pack_raster(&bits, 8, 2, head, offset, 8);
+            assert_eq!(unpack_paper_bits(&packed, head, offset, 8), bits);
+        }
+    }
+
+    #[test]
+    fn unpack_with_stale_geometry_never_panics() {
+        let packed = pack_raster(&[0b1010_0000, 0b0001_0000], 8, 2, 8, 0, 8);
+        let stale = unpack_paper_bits(&packed, 768, 192, 8);
+        assert_eq!(stale.len(), 2);
+        assert_eq!(stale, vec![0, 0]);
     }
 
     #[test]

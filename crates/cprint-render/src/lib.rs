@@ -13,6 +13,7 @@ pub mod pack;
 pub mod render;
 pub mod resize;
 pub mod shape;
+pub mod stagger;
 pub mod text;
 
 pub use calibration::{feed_pattern, margins_pattern, stagger_pattern, PatternGeometry};
@@ -20,9 +21,10 @@ pub use dither::{quantize, quantize_at};
 pub use effects::apply_effects;
 pub use error::RenderError;
 pub use gray::GrayImage;
-pub use pack::pack_raster;
+pub use pack::{pack_raster, unpack_paper_bits};
 pub use render::{raster_is_valid, RenderOutput, RenderParams, RenderWarning, Renderer};
 pub use resize::{resize_gray, ResizeMode};
+pub use stagger::{stagger_gray, stagger_paper_bits, stagger_preview_allowed, StaggerPreview};
 pub use text::{FontBook, TextRaster};
 
 pub use cprint_doc::PackedRaster;
