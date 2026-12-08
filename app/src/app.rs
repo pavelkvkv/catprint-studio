@@ -1041,6 +1041,9 @@ impl App {
             },
         ));
         self.select_only(id);
+        if self.tool == crate::state::DrawTool::Select {
+            self.tool = crate::state::DrawTool::Pencil;
+        }
         self.record_edit(None);
         self.toast("Слой добавлен — рисуйте карандашом", false);
     }
@@ -1916,6 +1919,11 @@ mod tests {
             other => panic!("expected PixToPix, got {other:?}"),
         }
         assert_eq!(app.primary_selection(), Some(obj.id));
+        assert_eq!(
+            app.tool,
+            crate::state::DrawTool::Pencil,
+            "the layer is immediately drawable"
+        );
     }
 
     #[test]

@@ -1805,10 +1805,12 @@ fn code_properties(
         .and_then(|bytes| util::code_grid(code, &bytes).ok());
     let (units_x, units_y) = pre_grid
         .map(|grid| {
-            let extra = code.quiet_zone_modules.saturating_mul(2);
+            let extra_x = code.quiet_zone_modules.saturating_mul(2);
+            // Code 128 has no vertical quiet zone.
+            let extra_y = code.quiet_zone_y_modules().saturating_mul(2);
             (
-                grid.cols.saturating_add(extra).max(1),
-                grid.rows.saturating_add(extra).max(1),
+                grid.cols.saturating_add(extra_x).max(1),
+                grid.rows.saturating_add(extra_y).max(1),
             )
         })
         .unwrap_or((1, 1));

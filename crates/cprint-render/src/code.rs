@@ -479,11 +479,7 @@ pub fn rasterize_code_rect(
 ) -> Result<GrayImage, RenderError> {
     let bitmap = bitmap_for(symbology, bytes, level, micro_version, data_matrix_symbol)?;
     // A 1D symbol needs the quiet zone beside the bars, not above and below.
-    let quiet_y = if matches!(symbology, CodeSymbology::Code128) {
-        0
-    } else {
-        quiet_zone_modules
-    };
+    let quiet_y = cprint_doc::vertical_quiet_zone_modules(symbology, quiet_zone_modules);
     rasterize_modules(
         &bitmap,
         module_dots_x,

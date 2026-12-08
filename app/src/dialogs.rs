@@ -108,9 +108,18 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
                 }
             }
             // A long empty tail wastes tape; offer the same one-click fit as
-            // the Paper tab instead of making the user guess the length.
-            if let Some((_, max_y, _)) = app.doc.content_vertical_span() {
-                let bottom = max_y.ceil().max(0.0) as u32;
+            // the Paper tab instead of making the user guess the length. Use
+            // every visible object (locked ones are printed too), not only
+            // the movable ones the fit command can shift.
+            let printed_bottom = app
+                .doc
+                .objects
+                .iter()
+                .filter(|obj| obj.visible)
+                .map(|obj| obj.transform.rotated_bounds().3)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if printed_bottom.is_finite() {
+                let bottom = printed_bottom.ceil().max(0.0) as u32;
                 let tail = app.doc.canvas_height_dots.saturating_sub(bottom);
                 let tail_mm = util::dots_to_mm(tail as f32, app.dpi());
                 if tail_mm >= 20.0 {

@@ -164,6 +164,34 @@ fn merge_by_id<T: Clone>(base: Vec<T>, user: &[T], id_of: impl Fn(&T) -> &str) -
     result
 }
 
+/// Fill capabilities added in later releases into a saved override, but only
+/// when the TOML file predates the field. An explicit value (even `false`)
+/// is preserved.
+fn backfill_builtin_caps(profiles: &mut [DeviceProfile], raw: &toml::Value) {
+    let builtins = builtin_device_profiles();
+    let Some(items) = raw.get("profiles").and_then(toml::Value::as_array) else {
+        return;
+    };
+    for (profile, item) in profiles.iter_mut().zip(items) {
+        let Some(id) = item.get("id").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let Some(builtin) = builtins
+            .iter()
+            .find(|builtin| builtin.id.eq_ignore_ascii_case(id))
+        else {
+            continue;
+        };
+        let mentioned = item
+            .get("caps")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|caps| caps.contains_key("paper_error_ambiguous"));
+        if !mentioned {
+            profile.caps.paper_error_ambiguous = builtin.caps.paper_error_ambiguous;
+        }
+    }
+}
+
 impl ConfigStore {
     /// Loads from the XDG config directory; missing or damaged files yield defaults.
     pub fn load() -> Self {
@@ -173,13 +201,22 @@ impl ConfigStore {
     pub fn load_from_dirs(config_dir: &Path, state_dir: &Path) -> Self {
         let _ = state_dir; // State currently holds window data, not settings.
         let config: AppConfig = read_toml(&config_dir.join(xdg::CONFIG_FILE)).unwrap_or_default();
-        let profiles: DeviceProfilesFile =
-            read_toml(&config_dir.join(xdg::DEVICE_PROFILES_FILE)).unwrap_or_default();
+        let profiles_path = config_dir.join(xdg::DEVICE_PROFILES_FILE);
+        let profiles: DeviceProfilesFile = read_toml(&profiles_path).unwrap_or_default();
         let papers: PaperProfilesFile =
             read_toml(&config_dir.join(xdg::PAPER_PROFILES_FILE)).unwrap_or_default();
+        let mut user_profiles = profiles.profiles;
+        // Overrides saved by older versions predate newer hardware caps; fill
+        // only the fields the file does not mention, so an explicit user
+        // choice is never overwritten.
+        if let Ok(text) = fs::read_to_string(&profiles_path) {
+            if let Ok(raw) = toml::from_str::<toml::Value>(&text) {
+                backfill_builtin_caps(&mut user_profiles, &raw);
+            }
+        }
         Self {
             config,
-            user_profiles: profiles.profiles,
+            user_profiles,
             user_papers: papers.profiles,
         }
     }
@@ -261,6 +298,54 @@ mod tests {
     fn editor_config_without_stagger_toggle_defaults_to_on() {
         let editor: EditorConfig = toml::from_str("theme = \"dark\"").unwrap();
         assert!(editor.show_stagger_preview);
+    }
+
+    #[test]
+    fn old_overrides_gain_new_caps_but_keep_explicit_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(xdg::DEVICE_PROFILES_FILE);
+        std::fs::write(
+            &path,
+            r#"
+[[profiles]]
+id = "yhk-e19a"
+name = "YHK-E19A (мой)"
+builtin = false
+"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load_from_dirs(dir.path(), dir.path());
+        let profile = store
+            .all_profiles()
+            .into_iter()
+            .find(|p| p.id == "yhk-e19a")
+            .unwrap();
+        assert!(
+            profile.caps.paper_error_ambiguous,
+            "a file without the field inherits the builtin hardware cap"
+        );
+
+        // An explicit value in the file is authoritative, even when false.
+        std::fs::write(
+            &path,
+            r#"
+[[profiles]]
+id = "yhk-e19a"
+name = "YHK-E19A (мой)"
+builtin = false
+
+[profiles.caps]
+paper_error_ambiguous = false
+"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load_from_dirs(dir.path(), dir.path());
+        let profile = store
+            .all_profiles()
+            .into_iter()
+            .find(|p| p.id == "yhk-e19a")
+            .unwrap();
+        assert!(!profile.caps.paper_error_ambiguous);
     }
 
     #[test]

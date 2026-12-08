@@ -348,14 +348,17 @@ impl Document {
                 // raster the renderer actually prints, especially for a
                 // rectangular symbol.
                 let code_extent = if let ObjectKind::Code(code) = &mut obj.kind {
-                    let old_dots = code.module_dots.max(1);
-                    let new_dots = ((old_dots as f32 * factor).floor() as u32).max(1);
-                    code.module_dots = new_dots;
-                    let units_x = (obj.transform.w / old_dots as f32).round().max(1.0);
-                    let units_y = (obj.transform.h / old_dots as f32).round().max(1.0);
+                    let old_x = code.module_dots_x();
+                    let old_y = code.module_dots_y();
+                    let new_x = ((old_x as f32 * factor).floor() as u32).max(1);
+                    let new_y = ((old_y as f32 * factor).floor() as u32).max(1);
+                    code.module_dots = new_x;
+                    code.module_dots_y = if code.lock_aspect { None } else { Some(new_y) };
+                    let units_x = (obj.transform.w / old_x as f32).round().max(1.0);
+                    let units_y = (obj.transform.h / old_y as f32).round().max(1.0);
                     Some((
-                        (units_x * new_dots as f32).max(1.0),
-                        (units_y * new_dots as f32).max(1.0),
+                        (units_x * new_x as f32).max(1.0),
+                        (units_y * new_y as f32).max(1.0),
                     ))
                 } else {
                     None
@@ -646,6 +649,35 @@ mod guide_tests {
         assert_eq!(doc.content_vertical_span(), Some((-5.0, 60.0, 2)));
         doc.shift_objects_y(5.0);
         assert_eq!(doc.content_vertical_span(), Some((0.0, 65.0, 2)));
+    }
+
+    #[test]
+    fn fit_all_scales_unlocked_code_modules_by_axis() {
+        use crate::{CodeObject, ObjectKind, SceneObject, Transform};
+        let mut doc = Document::new();
+        let code = CodeObject {
+            input: "HELLO".into(),
+            lock_aspect: false,
+            module_dots: 5,
+            module_dots_y: Some(2),
+            quiet_zone_modules: 1,
+            ..Default::default()
+        };
+        doc.add_object(SceneObject::new(
+            0,
+            "Код",
+            // 14 units per axis: (12 modules + 2 quiet) × 5 / × 2.
+            Transform::new(0.0, 0.0, 70.0, 28.0),
+            ObjectKind::Code(code),
+        ));
+        assert!(doc.fit_all_into(35.0, 100.0));
+        let obj = &doc.objects[0];
+        let ObjectKind::Code(code) = &obj.kind else {
+            panic!("expected a code");
+        };
+        assert_eq!(code.module_dots, 2);
+        assert_eq!(code.module_dots_y, Some(1));
+        assert_eq!((obj.transform.w, obj.transform.h), (28.0, 14.0));
     }
 
     #[test]

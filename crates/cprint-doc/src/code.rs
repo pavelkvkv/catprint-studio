@@ -54,6 +54,15 @@ impl CodeSymbology {
     }
 }
 
+/// Quiet margin above and below a symbol. Code 128 is one-dimensional, so it
+/// only keeps the horizontal margin; the renderer must use the same rule.
+pub fn vertical_quiet_zone_modules(symbology: CodeSymbology, quiet: u32) -> u32 {
+    match symbology {
+        CodeSymbology::Code128 => 0,
+        _ => quiet,
+    }
+}
+
 /// QR error correction level. Applies only to the QR family.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "UPPERCASE")]
@@ -625,12 +634,23 @@ impl CodeObject {
         }
     }
 
-    /// Full symbol extent in printer dots for a module grid. The quiet zone
-    /// is added to both axes; a module is always a whole number of dots.
+    /// Quiet zone modules above and below the symbol. Code 128 needs the
+    /// margin beside the bars only, so its raster has no vertical margin.
+    pub fn quiet_zone_y_modules(&self) -> u32 {
+        vertical_quiet_zone_modules(self.symbology, self.quiet_zone_modules)
+    }
+
+    /// Full symbol extent in printer dots for a module grid. The horizontal
+    /// quiet zone is added on both sides; a 1D symbol has no vertical one.
     pub fn extent_dots(&self, cols: u32, rows: u32) -> Option<(u32, u32)> {
-        let quiet = self.quiet_zone_modules.checked_mul(2)?;
-        let width = cols.checked_add(quiet)?.checked_mul(self.module_dots_x())?;
-        let height = rows.checked_add(quiet)?.checked_mul(self.module_dots_y())?;
+        let quiet_x = self.quiet_zone_modules.checked_mul(2)?;
+        let quiet_y = self.quiet_zone_y_modules().checked_mul(2)?;
+        let width = cols
+            .checked_add(quiet_x)?
+            .checked_mul(self.module_dots_x())?;
+        let height = rows
+            .checked_add(quiet_y)?
+            .checked_mul(self.module_dots_y())?;
         Some((width, height))
     }
 
@@ -1159,6 +1179,17 @@ mod tests {
         assert_eq!(stretched.extent_dots(10, 10), Some((36, 24)));
         stretched.lock_aspect = true;
         assert_eq!(stretched.extent_dots(10, 10), Some((36, 36)));
+
+        // Code 128 keeps the horizontal margin only; its extent must match
+        // the raster the renderer produces (no vertical quiet zone).
+        let one_d = CodeObject {
+            symbology: CodeSymbology::Code128,
+            module_dots: 3,
+            quiet_zone_modules: 10,
+            ..Default::default()
+        };
+        assert_eq!(one_d.extent_dots(90, 50), Some((330, 150)));
+        assert_eq!(one_d.quiet_zone_y_modules(), 0);
 
         // Old projects omit both fields; defaults keep square modules.
         let old: CodeObject = serde_json::from_str("{}").unwrap();

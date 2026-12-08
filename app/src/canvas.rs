@@ -256,6 +256,32 @@ fn pixel_line(from: (f32, f32), to: (f32, f32)) -> Vec<PaintPoint> {
     points
 }
 
+/// Extend a pixel-pencil stroke to `target`. Shift rewrites the whole stroke
+/// as a straight line from `start`; otherwise only the new segment is added.
+fn extend_pixel_stroke(
+    points: &mut Vec<PaintPoint>,
+    start: (f32, f32),
+    target: (f32, f32),
+    shift: bool,
+) {
+    if shift || points.is_empty() {
+        points.clear();
+        points.push(PaintPoint {
+            x: start.0,
+            y: start.1,
+        });
+    }
+    let from = points.last().map(|p| (p.x, p.y)).unwrap_or(start);
+    for point in pixel_line(from, target) {
+        let duplicate = points
+            .last()
+            .is_some_and(|last| last.x == point.x && last.y == point.y);
+        if !duplicate {
+            points.push(point);
+        }
+    }
+}
+
 fn snap_targets(app: &App, exclude: &[ObjectId]) -> (Vec<f32>, Vec<f32>) {
     let w = app.paper_width_dots() as f32;
     let h = app.doc.canvas_height_dots as f32;
@@ -716,18 +742,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                         // grid instead of unlocking the aspect.
                                         let dots_x = code.module_dots_x() as f32;
                                         let dots_y = code.module_dots_y() as f32;
-                                        let quiet = code
+                                        let quiet_x = code
                                             .quiet_zone_modules
+                                            .min(cprint_render::MAX_QUIET_ZONE_MODULES);
+                                        let quiet_y = code
+                                            .quiet_zone_y_modules()
                                             .min(cprint_render::MAX_QUIET_ZONE_MODULES);
                                         let units = |span: f32, dot: f32| {
                                             (span / dot).round().max(1.0) as u32
                                         };
                                         Some(ModuleGrid {
                                             cols: units(obj.transform.w, dots_x)
-                                                .saturating_sub(2 * quiet)
+                                                .saturating_sub(2 * quiet_x)
                                                 .max(1),
                                             rows: units(obj.transform.h, dots_y)
-                                                .saturating_sub(2 * quiet)
+                                                .saturating_sub(2 * quiet_y)
                                                 .max(1),
                                         })
                                     })
@@ -935,12 +964,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                         if let Some(grid) = code_grid {
                             if let ObjectKind::Code(code) = &mut obj.kind {
-                                let extra = code
+                                let extra_x = code
                                     .quiet_zone_modules
                                     .min(cprint_render::MAX_QUIET_ZONE_MODULES)
                                     .saturating_mul(2);
-                                let units_x = grid.cols.saturating_add(extra).max(1);
-                                let units_y = grid.rows.saturating_add(extra).max(1);
+                                // Code 128 has no vertical quiet zone.
+                                let extra_y = code
+                                    .quiet_zone_y_modules()
+                                    .min(cprint_render::MAX_QUIET_ZONE_MODULES)
+                                    .saturating_mul(2);
+                                let units_x = grid.cols.saturating_add(extra_x).max(1);
+                                let units_y = grid.rows.saturating_add(extra_y).max(1);
                                 let (dots_x, dots_y) = if *code_unlocked {
                                     // Each axis snaps to its own whole-dot
                                     // module; the renderer supports rectangular
@@ -1091,24 +1125,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 if *pixel {
                                     // Connect whole source pixels: one printer
                                     // dot per step, no interpolated subpixels.
-                                    let target = if shift { *start } else { (nx, ny) };
-                                    if shift || stroke.points.is_empty() {
-                                        stroke.points.clear();
-                                        stroke.points.push(PaintPoint {
-                                            x: start.0,
-                                            y: start.1,
-                                        });
-                                    }
-                                    let from =
-                                        stroke.points.last().map(|p| (p.x, p.y)).unwrap_or(*start);
-                                    for point in pixel_line(from, target) {
-                                        let duplicate = stroke.points.last().is_some_and(|last| {
-                                            last.x == point.x && last.y == point.y
-                                        });
-                                        if !duplicate {
-                                            stroke.points.push(point);
-                                        }
-                                    }
+                                    extend_pixel_stroke(
+                                        &mut stroke.points,
+                                        *start,
+                                        (nx, ny),
+                                        shift,
+                                    );
                                 } else if shift {
                                     stroke.points = vec![
                                         PaintPoint {
@@ -2012,6 +2034,20 @@ mod tests {
         let vertical = pixel_line((2.9, 1.2), (2.9, 4.9));
         assert_eq!(vertical.len(), 5, "rows 1 through 5 inclusive");
         assert!(vertical.iter().all(|p| p.x == 3.0));
+    }
+
+    #[test]
+    fn pixel_stroke_shift_rewrites_a_straight_line() {
+        let mut points = vec![PaintPoint { x: 0.0, y: 0.0 }, PaintPoint { x: 1.0, y: 3.0 }];
+        extend_pixel_stroke(&mut points, (2.0, 2.0), (5.0, 2.0), true);
+        assert_eq!(
+            points.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(),
+            vec![(2.0, 2.0), (3.0, 2.0), (4.0, 2.0), (5.0, 2.0)],
+            "Shift must not collapse the stroke to the start pixel"
+        );
+        extend_pixel_stroke(&mut points, (2.0, 2.0), (5.0, 4.0), false);
+        assert_eq!(points.last().map(|p| (p.x, p.y)), Some((5.0, 4.0)));
+        assert!(points.len() > 4);
     }
 
     #[test]
