@@ -21,6 +21,77 @@ pub fn code_grid(code: &CodeObject, bytes: &[u8]) -> Result<ModuleGrid, RenderEr
 pub fn max_code_module_dots(units_x: u32, units_y: u32, cap: u32) -> u32 {
     (cap / units_x.max(units_y).max(1)).clamp(1, cap)
 }
+
+/// Input usage and how many more characters of each class still fit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeUsage {
+    pub chars: usize,
+    pub utf8_bytes: usize,
+    /// Additional characters that fit, per class: digits, ASCII, Cyrillic.
+    pub remaining: Option<[usize; 3]>,
+}
+
+/// Capacity signature of the current draft and encoding settings. The panel
+/// caches the (expensive) capacity probes by this value.
+pub fn code_usage_signature(code: &CodeObject, bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    code.symbology.hash(&mut hasher);
+    code.qr_ec_level.hash(&mut hasher);
+    code.micro_qr_version.hash(&mut hasher);
+    code.data_matrix_symbol.hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Counts the current payload and probes how many extra characters of each
+/// class still encode. Probing the real encoder is the only honest way: digit
+/// runs, ASCII and Cyrillic take different amounts of space in every symbology.
+pub fn code_usage(code: &CodeObject, bytes: &[u8]) -> CodeUsage {
+    let chars = std::str::from_utf8(bytes)
+        .map(|text| text.chars().count())
+        .unwrap_or(bytes.len());
+    let remaining = code_grid(code, bytes).ok().map(|_| {
+        [
+            max_extra_chars(code, bytes, b"0"),
+            max_extra_chars(code, bytes, b"A"),
+            max_extra_chars(code, bytes, "\u{0416}".as_bytes()),
+        ]
+    });
+    CodeUsage {
+        chars,
+        utf8_bytes: bytes.len(),
+        remaining,
+    }
+}
+
+fn max_extra_chars(code: &CodeObject, base: &[u8], suffix: &[u8]) -> usize {
+    let fits = |count: usize| {
+        let mut probe = base.to_vec();
+        probe.reserve(count.saturating_mul(suffix.len()));
+        for _ in 0..count {
+            probe.extend_from_slice(suffix);
+        }
+        code_grid(code, &probe).is_ok()
+    };
+    // Doubling finds the upper bound cheaply; symbols top out well below 10k
+    // characters even in the densest mode.
+    let mut low = 0usize;
+    let mut high = 1usize;
+    while high <= 10_000 && fits(high) {
+        low = high;
+        high = high.saturating_mul(2);
+    }
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
 /// Numeric field that accepts both `.` and `,` as the decimal separator.
@@ -284,6 +355,28 @@ mod tests {
         // The paper strip never extends past the head.
         assert!(paper_uv(384, 320, 100).unwrap().max.x <= 1.0);
         assert!(paper_uv(384, 384, 10).is_none());
+    }
+
+    #[test]
+    fn code_usage_counts_utf8_and_probes_per_class() {
+        let code = CodeObject {
+            input: "Привет".into(),
+            ..CodeObject::default()
+        };
+        let bytes = code.resolve().unwrap();
+        let usage = code_usage(&code, &bytes);
+        assert_eq!(usage.chars, 6);
+        assert_eq!(usage.utf8_bytes, 12);
+        let [digits, latin, cyrillic] = usage.remaining.expect("valid DataMatrix");
+        assert!(digits >= latin, "digit pairs are denser than ASCII");
+        assert!(latin >= cyrillic, "Cyrillic costs two UTF-8 bytes");
+        assert!(digits > 6);
+
+        let signature = code_usage_signature(&code, &bytes);
+        assert_eq!(signature, code_usage_signature(&code, &bytes));
+        let mut other = code.clone();
+        other.symbology = cprint_doc::CodeSymbology::Qr;
+        assert_ne!(signature, code_usage_signature(&other, &bytes));
     }
 
     #[test]

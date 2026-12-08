@@ -1734,6 +1734,45 @@ fn code_properties(
         });
     }
 
+    // SMS-style usage line: counts are exact, the remaining capacity is
+    // probed with the real encoder for each character class.
+    if let Ok(bytes) = code.resolve() {
+        let signature = util::code_usage_signature(code, &bytes);
+        let stale = app.code_usage.as_ref().map(|(saved, _)| *saved) != Some(signature);
+        // Probing the encoder for three character classes costs tens of
+        // milliseconds; wait until typing pauses instead of hitching every
+        // keystroke.
+        if stale && app.last_change.elapsed() >= std::time::Duration::from_millis(250) {
+            app.code_usage = Some((signature, util::code_usage(code, &bytes)));
+        }
+        if let Some((saved, usage)) = &app.code_usage {
+            if *saved == signature {
+                ui.label(
+                    RichText::new(format!(
+                        "Символов: {} · UTF-8: {} байт",
+                        usage.chars, usage.utf8_bytes
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if let Some([digits, latin, cyrillic]) = usage.remaining {
+                    ui.label(
+                        RichText::new(format!(
+                            "Осталось: цифры +{digits} · латиница +{latin} · кириллица +{cyrillic}"
+                        ))
+                        .small()
+                        .weak(),
+                    )
+                    .on_hover_text(
+                        "Оценка по текущему содержимому и настройкам кодирования. \
+                         Точный запас зависит от чередования режимов; кириллица в UTF-8 \
+                         занимает два байта.",
+                    );
+                }
+            }
+        }
+    }
+
     // Only the renderer's technical raster cap bounds the module size. A code
     // larger than the paper is allowed: the render layer clips it and warns.
     let pre_grid = code

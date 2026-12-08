@@ -261,6 +261,8 @@ pub struct App {
     /// OS clipboard backend. Tests replace it with a fake so no real clipboard
     /// is read or overwritten.
     pub clipboard_access: Box<dyn ClipboardAccess>,
+    /// Cached capacity probe for the selected code (signature, usage).
+    pub code_usage: Option<(u64, crate::util::CodeUsage)>,
     pub canvas_drag: Option<crate::canvas::CanvasDrag>,
     pub marquee: Option<(egui::Pos2, egui::Pos2)>,
     pub renaming: Option<ObjectId>,
@@ -452,6 +454,7 @@ impl App {
             clipboard: Vec::new(),
             clipboard_owned: false,
             clipboard_access: Box::new(OsClipboard::new()),
+            code_usage: None,
             canvas_drag: None,
             marquee: None,
             renaming: None,
@@ -1423,6 +1426,7 @@ impl App {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.clipboard.clear();
         self.clipboard_owned = false;
+        self.code_usage = None;
         self.canvas_drag = None;
         // Drop the previous document's preview and invalidate any in-flight
         // render: its response must not be installed over the new document.

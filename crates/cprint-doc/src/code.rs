@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Barcode family. New variants are additive: no `.cprint` migration needed.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeSymbology {
     /// Square ECC-200 DataMatrix.
@@ -50,7 +50,7 @@ impl CodeSymbology {
 }
 
 /// QR error correction level. Applies only to the QR family.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum QrEcLevel {
     L,
@@ -72,7 +72,7 @@ impl QrEcLevel {
 }
 
 /// Micro QR version. `Auto` picks the smallest that fits the payload.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum MicroQrVersion {
     #[default]
@@ -109,7 +109,7 @@ impl MicroQrVersion {
 /// among square sizes; the other choices are the six standard ISO 16022
 /// rectangles. Labels use ISO's rows×cols order, while [`Self::module_size`]
 /// returns `(cols, rows)` to match the raster layout.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DataMatrixSymbol {
     #[default]
@@ -321,7 +321,7 @@ pub fn micro_qr_incompatible_ec(version: MicroQrVersion, level: QrEcLevel) -> Op
 }
 
 /// How `input` is interpreted when no prefix template is selected.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeInputFormat {
     /// HEX first, then padded strict base64, then UTF-8 text.
@@ -346,7 +346,7 @@ impl CodeInputFormat {
 
 /// Text payload templates. The multiline input is the primary value (name,
 /// e-mail address, SSID, phone number, URL); `fields` holds optional extras.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CodePrefix {
     #[default]
