@@ -325,6 +325,13 @@ impl Document {
     /// rotated bounding boxes fit inside the given canvas rectangle
     /// ("Вписать всё в область").
     pub fn fit_all_into(&mut self, width: f32, height: f32) -> bool {
+        // Pix-to-pix print size comes from source × integer scale, not from
+        // transform.w/h, so its scale must be changed together with the frame.
+        let pix_sources: Vec<(AssetId, u32, u32)> = self
+            .assets
+            .iter()
+            .map(|(id, asset)| (*id, asset.width, asset.height))
+            .collect();
         let mut changed = false;
         for obj in &mut self.objects {
             if obj.locked {
@@ -334,14 +341,14 @@ impl Document {
             let bw = (x1 - x0).max(0.001);
             let bh = (y1 - y0).max(0.001);
             if bw > width || bh > height {
-                let scale = (width / bw).min(height / bh);
+                let factor = (width / bw).min(height / bh);
                 // A code is square and its side is a whole number of printer
                 // dots: scale the *module*, then rebuild the side from the
                 // same module count. Scaling w/h separately would desync the
                 // frame from the raster the renderer actually prints.
                 let code_side = if let ObjectKind::Code(code) = &mut obj.kind {
                     let old_dots = code.module_dots.max(1);
-                    let new_dots = ((old_dots as f32 * scale).floor() as u32).max(1);
+                    let new_dots = ((old_dots as f32 * factor).floor() as u32).max(1);
                     code.module_dots = new_dots;
                     let units = (obj.transform.w / old_dots as f32).round().max(1.0);
                     Some((units * new_dots as f32).max(1.0))
@@ -351,13 +358,27 @@ impl Document {
                 if let Some(side) = code_side {
                     obj.transform.w = side;
                     obj.transform.h = side;
+                } else if let ObjectKind::PixToPix {
+                    asset_id,
+                    scale: pix_scale,
+                    ..
+                } = &mut obj.kind
+                {
+                    let new_scale = ((*pix_scale as f32 * factor).floor() as u32).max(1);
+                    *pix_scale = new_scale;
+                    if let Some((_, src_w, src_h)) =
+                        pix_sources.iter().find(|(id, _, _)| id == asset_id)
+                    {
+                        obj.transform.w = (*src_w as f32 * new_scale as f32).max(1.0);
+                        obj.transform.h = (*src_h as f32 * new_scale as f32).max(1.0);
+                    }
                 } else {
-                    obj.transform.w = (obj.transform.w * scale).max(1.0);
-                    obj.transform.h = (obj.transform.h * scale).max(1.0);
+                    obj.transform.w = (obj.transform.w * factor).max(1.0);
+                    obj.transform.h = (obj.transform.h * factor).max(1.0);
                     if let ObjectKind::Text(t) = &mut obj.kind {
-                        t.height_dots = (t.height_dots * scale).max(1.0);
+                        t.height_dots = (t.height_dots * factor).max(1.0);
                         if let Some(w) = &mut t.block_width_dots {
-                            *w = (*w * scale).max(1.0);
+                            *w = (*w * factor).max(1.0);
                         }
                     }
                 }
@@ -382,6 +403,51 @@ impl Document {
             }
         }
         changed
+    }
+
+    /// Same fit, but transactional: if anything (including a locked object)
+    /// still lies outside afterwards, all objects are restored and the id of
+    /// the offending one is returned. Used by the paper tab, which must never
+    /// leave a half-fitted document behind.
+    pub fn fit_all_into_checked(&mut self, width: f32, height: f32) -> Result<bool, ObjectId> {
+        let original = self.objects.clone();
+        let changed = self.fit_all_into(width, height);
+        if let Some(&id) = self.objects_outside(width, height).first() {
+            self.objects = original;
+            return Err(id);
+        }
+        Ok(changed)
+    }
+
+    /// Vertical extent of movable objects as (top, bottom, id of the lowest
+    /// one). Locked objects are fixed anchors and are not moved by canvas fit.
+    pub fn content_vertical_span(&self) -> Option<(f32, f32, ObjectId)> {
+        let mut objects = self.objects.iter().filter(|obj| !obj.locked).map(|obj| {
+            let (_, y0, _, y1) = obj.transform.rotated_bounds();
+            (y0, y1, obj.id)
+        });
+        let first = objects.next()?;
+        let mut span = first;
+        for (y0, y1, id) in objects {
+            if y0 < span.0 {
+                span.0 = y0;
+            }
+            if y1 > span.1 {
+                span.1 = y1;
+                span.2 = id;
+            }
+        }
+        Some(span)
+    }
+
+    /// Shift movable objects vertically (used together with canvas-height fit).
+    /// Locked objects keep their position.
+    pub fn shift_objects_y(&mut self, dy: f32) {
+        for obj in &mut self.objects {
+            if !obj.locked {
+                obj.transform.y += dy;
+            }
+        }
     }
 
     pub fn objects_outside(&self, width: f32, height: f32) -> Vec<ObjectId> {
@@ -503,5 +569,102 @@ mod guide_tests {
         assert_eq!(code.module_dots, 1);
         assert!((obj.transform.w - 40.0).abs() < 0.01);
         assert!((obj.transform.h - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn checked_fit_restores_the_document_when_an_object_cannot_fit() {
+        use crate::{ObjectKind, SceneObject, TextObject, Transform};
+        let mut doc = Document::new();
+        let mut locked = SceneObject::new(
+            7,
+            "Замок",
+            Transform::new(100.0, 100.0, 20.0, 20.0),
+            ObjectKind::Text(TextObject::default()),
+        );
+        locked.locked = true;
+        let locked_id = doc.add_object(locked);
+        doc.add_object(SceneObject::new(
+            0,
+            "Свободный",
+            Transform::new(0.0, 0.0, 30.0, 30.0),
+            ObjectKind::Text(TextObject::default()),
+        ));
+        let original = doc.objects.clone();
+
+        assert_eq!(doc.fit_all_into_checked(60.0, 60.0), Err(locked_id));
+        assert_eq!(doc.objects.len(), original.len());
+        assert_eq!(doc.objects[0].transform.x, 100.0);
+        assert_eq!(doc.objects[1].transform.w, 30.0);
+    }
+
+    #[test]
+    fn content_vertical_span_covers_all_objects() {
+        use crate::{ObjectKind, SceneObject, TextObject, Transform};
+        let mut doc = Document::new();
+        doc.add_object(SceneObject::new(
+            1,
+            "Верхний",
+            Transform::new(0.0, -5.0, 20.0, 10.0),
+            ObjectKind::Text(TextObject::default()),
+        ));
+        doc.add_object(SceneObject::new(
+            2,
+            "Нижний",
+            Transform::new(0.0, 40.0, 20.0, 20.0),
+            ObjectKind::Text(TextObject::default()),
+        ));
+        assert_eq!(doc.content_vertical_span(), Some((-5.0, 60.0, 2)));
+        doc.shift_objects_y(5.0);
+        assert_eq!(doc.content_vertical_span(), Some((0.0, 65.0, 2)));
+    }
+
+    #[test]
+    fn fit_all_scales_pix_to_pix_scale_with_its_frame() {
+        use crate::{ObjectKind, SceneObject, Transform};
+        let mut doc = Document::new();
+        let asset = doc.add_asset("пиксели", "pixels.png", 8, 8, vec![0; 64]);
+        doc.add_object(SceneObject::new(
+            0,
+            "Pix-to-pix",
+            Transform::new(0.0, 0.0, 32.0, 32.0),
+            ObjectKind::PixToPix {
+                asset_id: asset,
+                scale: 4,
+                paint: Vec::new(),
+            },
+        ));
+        assert_eq!(doc.fit_all_into_checked(24.0, 24.0), Ok(true));
+        let obj = &doc.objects[0];
+        let ObjectKind::PixToPix { scale, .. } = &obj.kind else {
+            panic!("expected pix-to-pix");
+        };
+        assert_eq!(*scale, 3);
+        assert_eq!(obj.transform.w, 24.0);
+        assert_eq!(obj.transform.h, 24.0);
+    }
+
+    #[test]
+    fn canvas_fit_never_moves_locked_objects() {
+        use crate::{ObjectKind, SceneObject, TextObject, Transform};
+        let mut doc = Document::new();
+        let mut locked = SceneObject::new(
+            0,
+            "Замок",
+            Transform::new(0.0, 10.0, 20.0, 20.0),
+            ObjectKind::Text(TextObject::default()),
+        );
+        locked.locked = true;
+        doc.add_object(locked);
+        doc.add_object(SceneObject::new(
+            0,
+            "Свободный",
+            Transform::new(0.0, 100.0, 20.0, 20.0),
+            ObjectKind::Text(TextObject::default()),
+        ));
+        let span = doc.content_vertical_span().unwrap();
+        assert_eq!(span.0, 100.0);
+        doc.shift_objects_y(6.0);
+        assert_eq!(doc.objects[0].transform.y, 10.0);
+        assert_eq!(doc.objects[1].transform.y, 106.0);
     }
 }

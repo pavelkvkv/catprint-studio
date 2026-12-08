@@ -34,6 +34,11 @@ impl CodeSymbology {
             Self::Aztec => "Aztec",
         }
     }
+
+    /// Whether this symbology can actually be encoded today.
+    pub const fn implemented(self) -> bool {
+        matches!(self, Self::DataMatrix | Self::Qr | Self::MicroQr)
+    }
 }
 
 /// QR error correction level. Applies only to the QR family.
@@ -90,6 +95,139 @@ impl MicroQrVersion {
             Self::M4 => "M4 (17×17)",
         }
     }
+}
+
+/// One selectable QR-family setting: either a full-QR EC level or one valid
+/// Micro QR version+EC pair. This is a *derived* UI choice, not a serialized
+/// field: the document keeps `qr_ec_level` and `micro_qr_version` as before,
+/// so old `.cprint` files and undo snapshots need no migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrCodeOption {
+    QrL,
+    QrM,
+    QrQ,
+    QrH,
+    MicroAutoL,
+    MicroAutoM,
+    MicroAutoQ,
+    /// M1 is detection-only; its stored EC value is irrelevant to the encoder.
+    MicroM1,
+    MicroM2L,
+    MicroM2M,
+    MicroM3L,
+    MicroM3M,
+    MicroM4L,
+    MicroM4M,
+    MicroM4Q,
+}
+
+impl QrCodeOption {
+    /// All choices shown in properties, including QR levels and Micro QR modes.
+    pub const fn all() -> [Self; 15] {
+        [
+            Self::QrL,
+            Self::QrM,
+            Self::QrQ,
+            Self::QrH,
+            Self::MicroAutoL,
+            Self::MicroAutoM,
+            Self::MicroAutoQ,
+            Self::MicroM1,
+            Self::MicroM2L,
+            Self::MicroM2M,
+            Self::MicroM3L,
+            Self::MicroM3M,
+            Self::MicroM4L,
+            Self::MicroM4M,
+            Self::MicroM4Q,
+        ]
+    }
+
+    /// The two stored values this choice writes. Full QR leaves the Micro QR
+    /// version alone; M1 stores M as a neutral value (the encoder ignores it).
+    pub const fn settings(self) -> (QrEcLevel, MicroQrVersion) {
+        match self {
+            Self::QrL => (QrEcLevel::L, MicroQrVersion::Auto),
+            Self::QrM => (QrEcLevel::M, MicroQrVersion::Auto),
+            Self::QrQ => (QrEcLevel::Q, MicroQrVersion::Auto),
+            Self::QrH => (QrEcLevel::H, MicroQrVersion::Auto),
+            Self::MicroAutoL => (QrEcLevel::L, MicroQrVersion::Auto),
+            Self::MicroAutoM => (QrEcLevel::M, MicroQrVersion::Auto),
+            Self::MicroAutoQ => (QrEcLevel::Q, MicroQrVersion::Auto),
+            Self::MicroM1 => (QrEcLevel::M, MicroQrVersion::M1),
+            Self::MicroM2L => (QrEcLevel::L, MicroQrVersion::M2),
+            Self::MicroM2M => (QrEcLevel::M, MicroQrVersion::M2),
+            Self::MicroM3L => (QrEcLevel::L, MicroQrVersion::M3),
+            Self::MicroM3M => (QrEcLevel::M, MicroQrVersion::M3),
+            Self::MicroM4L => (QrEcLevel::L, MicroQrVersion::M4),
+            Self::MicroM4M => (QrEcLevel::M, MicroQrVersion::M4),
+            Self::MicroM4Q => (QrEcLevel::Q, MicroQrVersion::M4),
+        }
+    }
+
+    pub const fn symbology(self) -> CodeSymbology {
+        match self {
+            Self::QrL | Self::QrM | Self::QrQ | Self::QrH => CodeSymbology::Qr,
+            _ => CodeSymbology::MicroQr,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QrL => "L",
+            Self::QrM => "M",
+            Self::QrQ => "Q",
+            Self::QrH => "H",
+            Self::MicroAutoL => "Авто · L",
+            Self::MicroAutoM => "Авто · M",
+            Self::MicroAutoQ => "Авто · Q",
+            Self::MicroM1 => "M1 · обн.",
+            Self::MicroM2L => "M2 · L",
+            Self::MicroM2M => "M2 · M",
+            Self::MicroM3L => "M3 · L",
+            Self::MicroM3M => "M3 · M",
+            Self::MicroM4L => "M4 · L",
+            Self::MicroM4M => "M4 · M",
+            Self::MicroM4Q => "M4 · Q",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::MicroM1 => "M1: только цифры, обнаружение ошибок без коррекции",
+            Self::MicroAutoQ => "Авто с Q выбирает M4, потому что только M4 поддерживает Q",
+            _ => "",
+        }
+    }
+
+    /// Inapplicable choices stay visible in properties but are disabled.
+    pub fn enabled_for(self, code: &CodeObject) -> bool {
+        if self.symbology() != code.symbology {
+            return false;
+        }
+        if self.symbology() == CodeSymbology::MicroQr {
+            let (level, version) = self.settings();
+            if micro_qr_incompatible_ec(version, level).is_some() {
+                return false;
+            }
+            if version == MicroQrVersion::M1 && !code.micro_payload_is_numeric() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The level that a Micro QR version cannot carry, if any. Shared by the model
+/// validation and the property rows so the two cannot drift apart.
+pub fn micro_qr_incompatible_ec(version: MicroQrVersion, level: QrEcLevel) -> Option<&'static str> {
+    if level == QrEcLevel::H {
+        return Some("H");
+    }
+    if level == QrEcLevel::Q && !matches!(version, MicroQrVersion::Auto | MicroQrVersion::M4) {
+        return Some("Q");
+    }
+    None
 }
 
 /// How `input` is interpreted when no prefix template is selected.
@@ -286,34 +424,65 @@ impl CodeObject {
                 Some(CodeInputError::UnsupportedSymbology(self.symbology.label()))
             }
             CodeSymbology::MicroQr => {
-                let ec = self.qr_ec_level;
-                if ec == QrEcLevel::H {
-                    return Some(CodeInputError::IncompatibleMicroEc("H"));
-                }
-                if ec == QrEcLevel::Q
-                    && !matches!(
-                        self.micro_qr_version,
-                        MicroQrVersion::Auto | MicroQrVersion::M4
-                    )
+                if let Some(level) =
+                    micro_qr_incompatible_ec(self.micro_qr_version, self.qr_ec_level)
                 {
-                    return Some(CodeInputError::IncompatibleMicroEc("Q"));
+                    return Some(CodeInputError::IncompatibleMicroEc(level));
                 }
-                if self.micro_qr_version == MicroQrVersion::M1 {
-                    // Judge the *payload*, not the parser result: a half-typed
-                    // HEX draft has its own error and must not be reported as
-                    // a numeric-mode violation.
-                    let raw = self.input.trim();
-                    let raw_digits = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
-                    let saved_digits =
-                        !self.bytes.is_empty() && self.bytes.iter().all(|b| b.is_ascii_digit());
-                    if !raw_digits && !saved_digits {
-                        return Some(CodeInputError::MicroQrNumericOnly);
-                    }
+                if self.micro_qr_version == MicroQrVersion::M1 && !self.micro_payload_is_numeric() {
+                    return Some(CodeInputError::MicroQrNumericOnly);
                 }
                 None
             }
             CodeSymbology::DataMatrix | CodeSymbology::Qr => None,
         }
+    }
+
+    /// M1 only carries ASCII digits. Judge the bytes that will actually be
+    /// encoded: format autodetection and prefix expansion both change them.
+    /// A half-typed draft has its own parse error, so fall back to the last
+    /// valid bytes in that case instead of adding a second, misleading error.
+    pub fn micro_payload_is_numeric(&self) -> bool {
+        match self.resolve() {
+            Ok(bytes) => !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit()),
+            Err(_) => !self.bytes.is_empty() && self.bytes.iter().all(|b| b.is_ascii_digit()),
+        }
+    }
+
+    /// Apply one combined QR-family choice. Returns `false` when the choice is
+    /// for another symbology or is already active. Full QR leaves the Micro QR
+    /// version untouched; a Micro QR choice writes both stored fields at once.
+    pub fn apply_qr_option(&mut self, option: QrCodeOption) -> bool {
+        if option.symbology() != self.symbology {
+            return false;
+        }
+        let (level, version) = option.settings();
+        match option.symbology() {
+            CodeSymbology::Qr => {
+                if self.qr_ec_level == level {
+                    return false;
+                }
+                self.qr_ec_level = level;
+            }
+            CodeSymbology::MicroQr => {
+                if (self.qr_ec_level, self.micro_qr_version) == (level, version) {
+                    return false;
+                }
+                // M1 ignores EC in the encoder. Re-applying M1 to an already
+                // valid M1 object must not create a no-op undo entry. For all
+                // other versions the EC alone is a real, separate choice.
+                if version == MicroQrVersion::M1
+                    && self.micro_qr_version == MicroQrVersion::M1
+                    && micro_qr_incompatible_ec(version, self.qr_ec_level).is_none()
+                {
+                    return false;
+                }
+                self.qr_ec_level = level;
+                self.micro_qr_version = version;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Full symbol side in printer dots for a known module count.
@@ -811,6 +980,141 @@ mod tests {
         assert_eq!(
             reserved.settings_error(),
             Some(CodeInputError::UnsupportedSymbology("Aztec"))
+        );
+    }
+
+    #[test]
+    fn qr_options_cover_valid_pairs_and_are_scoped_to_their_symbology() {
+        let all = QrCodeOption::all();
+        assert_eq!(all.len(), 15);
+        let mut seen = Vec::new();
+        for option in all {
+            let (level, version) = option.settings();
+            if option.symbology() == CodeSymbology::MicroQr {
+                assert_eq!(micro_qr_incompatible_ec(version, level), None);
+                assert_ne!(level, QrEcLevel::H);
+            }
+            let key = (option.symbology(), level, version);
+            assert!(!seen.contains(&key));
+            seen.push(key);
+        }
+
+        let mut micro = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            input: "12345".into(),
+            input_format: CodeInputFormat::Text,
+            ..Default::default()
+        };
+        assert!(QrCodeOption::MicroM1.enabled_for(&micro));
+        for option in all {
+            assert_eq!(
+                option.enabled_for(&micro),
+                option.symbology() == CodeSymbology::MicroQr
+            );
+        }
+        micro.input = "HELLO".into();
+        micro.micro_qr_version = MicroQrVersion::M1;
+        assert!(!QrCodeOption::MicroM1.enabled_for(&micro));
+        assert_eq!(
+            micro.settings_error(),
+            Some(CodeInputError::MicroQrNumericOnly)
+        );
+
+        let qr = CodeObject {
+            symbology: CodeSymbology::Qr,
+            ..Default::default()
+        };
+        for option in all {
+            assert_eq!(
+                option.enabled_for(&qr),
+                option.symbology() == CodeSymbology::Qr
+            );
+        }
+    }
+
+    #[test]
+    fn applying_a_qr_option_writes_only_its_own_symbology_state() {
+        let mut qr = CodeObject {
+            symbology: CodeSymbology::Qr,
+            micro_qr_version: MicroQrVersion::M3,
+            ..Default::default()
+        };
+        assert!(qr.apply_qr_option(QrCodeOption::QrQ));
+        assert_eq!(qr.qr_ec_level, QrEcLevel::Q);
+        assert_eq!(qr.micro_qr_version, MicroQrVersion::M3);
+        assert!(!qr.apply_qr_option(QrCodeOption::QrQ));
+        assert!(!qr.apply_qr_option(QrCodeOption::MicroM4Q));
+
+        let mut micro = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            input: "12345".into(),
+            bytes: b"12345".to_vec(),
+            ..Default::default()
+        };
+        assert!(micro.apply_qr_option(QrCodeOption::MicroM4Q));
+        assert_eq!(micro.qr_ec_level, QrEcLevel::Q);
+        assert_eq!(micro.micro_qr_version, MicroQrVersion::M4);
+        assert!(!micro.apply_qr_option(QrCodeOption::MicroM4Q));
+        assert!(micro.apply_qr_option(QrCodeOption::MicroM4M));
+        assert_eq!(micro.qr_ec_level, QrEcLevel::M);
+        assert_eq!(micro.micro_qr_version, MicroQrVersion::M4);
+        assert!(!micro.apply_qr_option(QrCodeOption::QrL));
+        assert!(micro.apply_qr_option(QrCodeOption::MicroM1));
+        assert_eq!(micro.qr_ec_level, QrEcLevel::M);
+        assert_eq!(micro.micro_qr_version, MicroQrVersion::M1);
+        assert_eq!(micro.input, "12345");
+        assert_eq!(micro.bytes, b"12345");
+        assert_eq!(micro.settings_error(), None);
+    }
+
+    #[test]
+    fn m1_numeric_check_uses_the_encoded_payload() {
+        let auto = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            input: "1234".into(),
+            ..Default::default()
+        };
+        assert_eq!(auto.resolve(), Ok(vec![0x12, 0x34]));
+        assert!(!auto.micro_payload_is_numeric());
+        assert!(!QrCodeOption::MicroM1.enabled_for(&auto));
+
+        let text = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            input: "12345".into(),
+            input_format: CodeInputFormat::Text,
+            ..Default::default()
+        };
+        assert!(QrCodeOption::MicroM1.enabled_for(&text));
+
+        let prefixed = CodeObject {
+            prefix: CodePrefix::Tel,
+            ..text.clone()
+        };
+        assert_eq!(prefixed.resolve().unwrap(), b"tel:12345");
+        assert!(!QrCodeOption::MicroM1.enabled_for(&prefixed));
+
+        let mut draft = text;
+        draft.bytes = b"12345".to_vec();
+        draft.input_format = CodeInputFormat::Auto;
+        draft.input = "CAF".into();
+        assert!(draft.resolve().is_err());
+        assert!(QrCodeOption::MicroM1.enabled_for(&draft));
+        draft.bytes.clear();
+        assert!(!QrCodeOption::MicroM1.enabled_for(&draft));
+
+        let invalid = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            input_format: CodeInputFormat::Hex,
+            input: "CAZ".into(),
+            bytes: b"HELLO".to_vec(),
+            micro_qr_version: MicroQrVersion::M1,
+            ..Default::default()
+        };
+        assert!(invalid.resolve().is_err());
+        assert!(!invalid.micro_payload_is_numeric());
+        assert_eq!(
+            invalid.settings_error(),
+            Some(CodeInputError::MicroQrNumericOnly)
         );
     }
 }

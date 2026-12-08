@@ -2297,4 +2297,42 @@ mod tests {
         // 15 modules + 2 quiet modules × 3 dots = 51 dots.
         assert!((obj.transform.w - 51.0).abs() < 0.01);
     }
+
+    #[test]
+    fn paper_fit_buttons_warn_on_empty_sheet() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let height = app.doc.canvas_height_dots;
+
+        crate::panels::fit_objects_into_area(&mut app);
+        crate::panels::grow_canvas_to_objects(&mut app);
+        crate::panels::shrink_canvas_to_objects(&mut app);
+
+        assert_eq!(app.doc.canvas_height_dots, height);
+        assert!(app.toasts.iter().all(|t| t.error));
+        assert!(app.toasts.iter().all(|t| t.text.contains("Лист пуст")));
+    }
+
+    #[test]
+    fn canvas_grows_and_shrinks_to_the_object_span() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+
+        app.set_canvas_height(80);
+        app.add_code();
+        let id = app.primary_selection().unwrap();
+        app.doc.object_mut(id).unwrap().transform.y = 90.0;
+        crate::panels::grow_canvas_to_objects(&mut app);
+        assert!(app.doc.canvas_height_dots > 80);
+        assert!(app.doc.object(id).unwrap().transform.y >= 0.0);
+
+        app.set_canvas_height(960);
+        app.doc.object_mut(id).unwrap().transform.y = 500.0;
+        crate::panels::shrink_canvas_to_objects(&mut app);
+        assert!(app.doc.canvas_height_dots < 960);
+        let margin = crate::util::mm_to_dots(2.0, app.dpi());
+        assert!((app.doc.object(id).unwrap().transform.y - margin).abs() < 1.5);
+    }
 }

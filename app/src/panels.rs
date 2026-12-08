@@ -3,7 +3,7 @@
 use cprint_config::BatteryLevel;
 use cprint_doc::{
     Align, BayerSize, CoalesceKey, CodeInputFormat, CodeObject, CodePrefix, CodeSymbology, Crop,
-    EffectStack, FontStyle, MicroQrVersion, ObjectId, ObjectKind, QrEcLevel, QuantSettings,
+    EffectStack, FontStyle, MicroQrVersion, ObjectId, ObjectKind, QrCodeOption, QuantSettings,
     SceneObject, ShapeKind, TextObject, Transform,
 };
 use cprint_printer::PrinterState;
@@ -831,6 +831,208 @@ fn tools_tab(app: &mut App, ui: &mut Ui) {
     ui.label("• Ctrl+колесо — зум вокруг курсора");
 }
 
+fn max_canvas_dots(app: &App) -> u32 {
+    let limit = app
+        .paper
+        .max_length_mm
+        .map(|mm| (mm * app.dots_per_mm()).round() as u32)
+        .unwrap_or(u32::MAX);
+    limit.clamp(
+        cprint_doc::MIN_CANVAS_HEIGHT_DOTS,
+        cprint_doc::MAX_CANVAS_HEIGHT_DOTS,
+    )
+}
+
+fn reject_empty_sheet(app: &mut App) -> bool {
+    if app.doc.objects.is_empty() {
+        app.toast("Лист пуст — не под что подстраивать холст", true);
+        return true;
+    }
+    false
+}
+
+fn object_name(app: &App, id: ObjectId) -> String {
+    app.doc
+        .object(id)
+        .map(|obj| app.doc.display_name(obj))
+        .unwrap_or_else(|| "неизвестный объект".into())
+}
+
+fn reject_all_locked(app: &mut App) -> bool {
+    if app.doc.objects.iter().all(|obj| obj.locked) {
+        let id = app.doc.objects[0].id;
+        app.toast(
+            format!(
+                "Все объекты заблокированы: «{}» не подстраивается",
+                object_name(app, id)
+            ),
+            true,
+        );
+        return true;
+    }
+    false
+}
+
+/// Locked objects are not moved by canvas fit, but they still must end up
+/// inside the sheet; otherwise the height change is rolled back.
+fn first_outside_vertically(app: &App) -> Option<ObjectId> {
+    let height = app.doc.canvas_height_dots as f32;
+    app.doc
+        .objects
+        .iter()
+        .find(|obj| {
+            let (_, y0, _, y1) = obj.transform.rotated_bounds();
+            y0 < -0.5 || y1 > height + 0.5
+        })
+        .map(|obj| obj.id)
+}
+
+pub(crate) fn fit_objects_into_area(app: &mut App) {
+    if reject_empty_sheet(app) {
+        return;
+    }
+    let width = app.paper_width_dots() as f32;
+    let height = app.doc.canvas_height_dots as f32;
+    let snapshot = app.doc.clone();
+    match app.doc.fit_all_into_checked(width, height) {
+        Ok(true) => {
+            let ids: Vec<_> = app
+                .doc
+                .objects
+                .iter()
+                .filter(|obj| matches!(obj.kind, ObjectKind::Text(_)))
+                .map(|obj| obj.id)
+                .collect();
+            for id in ids {
+                app.sync_text_bounds(id);
+            }
+            // sync_text_bounds re-rounds text raster size and can grow the
+            // frame by a fraction of a dot; re-check after it, not before.
+            if let Some(&id) = app.doc.objects_outside(width, height).first() {
+                app.doc = snapshot;
+                app.toast(
+                    format!(
+                        "Не удалось вписать «{}» — исходное состояние восстановлено",
+                        object_name(app, id)
+                    ),
+                    true,
+                );
+                return;
+            }
+            app.record_edit(None);
+            app.toast("Объекты вписаны в область печати", false);
+        }
+        Ok(false) => app.toast("Объекты уже вписаны в область печати", false),
+        Err(id) => app.toast(
+            format!(
+                "Не удалось вписать «{}» — исходное состояние восстановлено",
+                object_name(app, id)
+            ),
+            true,
+        ),
+    }
+}
+
+pub(crate) fn grow_canvas_to_objects(app: &mut App) {
+    if reject_empty_sheet(app) || reject_all_locked(app) {
+        return;
+    }
+    let Some((min_y, max_y, bottom_id)) = app.doc.content_vertical_span() else {
+        return;
+    };
+    if min_y >= 0.0 && max_y <= app.doc.canvas_height_dots as f32 {
+        app.toast("Объекты уже помещаются на холст", false);
+        return;
+    }
+    // Objects below zero are first shifted to the top; their absolute bottom
+    // then becomes the required height. Objects already inside the sheet keep
+    // their position, so their bottom (not just the span) must be covered.
+    let dy = if min_y < 0.0 { -min_y } else { 0.0 };
+    let required = (max_y + dy).ceil().max(1.0) as u32;
+    let limit = max_canvas_dots(app);
+    if required > limit {
+        app.toast(
+            format!(
+                "Не удалось увеличить холст: «{}» не помещается в предел длины бумаги",
+                object_name(app, bottom_id)
+            ),
+            true,
+        );
+        return;
+    }
+    let snapshot = app.doc.clone();
+    if dy > 0.0 {
+        app.doc.shift_objects_y(dy);
+    }
+    let target = app.doc.canvas_height_dots.max(required).min(limit);
+    app.set_canvas_height(target);
+    if let Some(id) = first_outside_vertically(app) {
+        app.set_canvas_height(snapshot.canvas_height_dots);
+        app.doc = snapshot;
+        app.toast(
+            format!(
+                "Не удалось подстроить холст: «{}» остаётся вне листа",
+                object_name(app, id)
+            ),
+            true,
+        );
+        return;
+    }
+    app.record_edit(Some(CoalesceKey::document("canvas-fit-grow")));
+    app.toast("Холст увеличен под объекты", false);
+}
+
+pub(crate) fn shrink_canvas_to_objects(app: &mut App) {
+    if reject_empty_sheet(app) || reject_all_locked(app) {
+        return;
+    }
+    let margin_mm = app.config.config.editor.canvas_fit_margin_mm.max(0.0);
+    let margin_dots = crate::util::mm_to_dots(margin_mm, app.dpi())
+        .round()
+        .max(0.0) as u32;
+    let Some((min_y, max_y, bottom_id)) = app.doc.content_vertical_span() else {
+        return;
+    };
+    let span = (max_y - min_y).ceil().max(1.0) as u32;
+    let Some(target) = span.checked_add(margin_dots.saturating_mul(2)) else {
+        app.toast("Отступ слишком большой — холст не изменён", true);
+        return;
+    };
+    let limit = max_canvas_dots(app);
+    if target > limit {
+        app.toast(
+            format!(
+                "Не удалось уменьшить холст: «{}» не помещается с заданным отступом",
+                object_name(app, bottom_id)
+            ),
+            true,
+        );
+        return;
+    }
+    let target = target.clamp(cprint_doc::MIN_CANVAS_HEIGHT_DOTS, limit);
+    if target >= app.doc.canvas_height_dots {
+        app.toast("Уменьшать холст больше некуда", false);
+        return;
+    }
+    let snapshot = app.doc.clone();
+    app.doc.shift_objects_y(margin_dots as f32 - min_y);
+    app.set_canvas_height(target);
+    if let Some(id) = first_outside_vertically(app) {
+        app.set_canvas_height(snapshot.canvas_height_dots);
+        app.doc = snapshot;
+        app.toast(
+            format!(
+                "Не удалось подстроить холст: «{}» остаётся вне листа",
+                object_name(app, id)
+            ),
+            true,
+        );
+        return;
+    }
+    app.record_edit(Some(CoalesceKey::document("canvas-fit-shrink")));
+    app.toast("Холст уменьшен под объекты", false);
+}
+
 fn paper_properties(app: &mut App, ui: &mut Ui) {
     ui.label(RichText::new("Ничего не выбрано").weak());
     ui.separator();
@@ -860,23 +1062,30 @@ fn paper_properties(app: &mut App, ui: &mut Ui) {
     });
 
     ui.add_space(6.0);
-    if ui.button("Вписать объекты в область").clicked() {
-        let w = app.paper_width_dots() as f32;
-        let h = app.doc.canvas_height_dots as f32;
-        if app.doc.fit_all_into(w, h) {
-            let text_ids: Vec<u64> = app
-                .doc
-                .objects
-                .iter()
-                .filter(|o| matches!(&o.kind, ObjectKind::Text(_)))
-                .map(|o| o.id)
-                .collect();
-            for id in text_ids {
-                app.sync_text_bounds(id);
-            }
-            app.record_edit(None);
-            app.toast("Объекты вписаны в область печати", false);
+    ui.label(RichText::new("Подгонка холста").strong());
+    if ui.button("Вписать содержимое в размер холста").clicked() {
+        fit_objects_into_area(app);
+    }
+    if ui.button("Увеличить размер холста под объекты").clicked() {
+        grow_canvas_to_objects(app);
+    }
+    ui.horizontal(|ui| {
+        ui.label("Отступ сверху/снизу, мм:");
+        let mut margin = app.config.config.editor.canvas_fit_margin_mm;
+        if ui
+            .add(
+                egui::DragValue::new(&mut margin)
+                    .speed(0.1)
+                    .range(0.0..=20.0),
+            )
+            .changed()
+        {
+            app.config.config.editor.canvas_fit_margin_mm = margin.max(0.0);
+            let _ = app.config.save();
         }
+    });
+    if ui.button("Уменьшить размер холста под объекты").clicked() {
+        shrink_canvas_to_objects(app);
     }
     let outside = app
         .doc
@@ -1171,6 +1380,119 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HintKind {
+    None,
+    Enabled,
+    Disabled,
+}
+
+/// egui suppresses `on_hover_text` on disabled widgets; they need the
+/// disabled-specific API. Kept as a pure helper so the choice is testable.
+fn hint_kind(enabled: bool, hint: &str) -> HintKind {
+    if hint.is_empty() {
+        HintKind::None
+    } else if enabled {
+        HintKind::Enabled
+    } else {
+        HintKind::Disabled
+    }
+}
+
+/// A labelled row of highlighted buttons. Inapplicable choices stay visible
+/// but disabled, so the panel does not jump when the selected type changes.
+fn selectable_row<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id_salt: &'static str,
+    caption: &str,
+    row_enabled: bool,
+    items: &[(T, &'static str, bool, &'static str)],
+    selected: Option<T>,
+) -> Option<T> {
+    ui.push_id(id_salt, |ui| {
+        ui.add_enabled_ui(row_enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(caption);
+                let mut picked = None;
+                for &(value, label, enabled, hint) in items {
+                    let button = egui::Button::selectable(Some(value) == selected, label);
+                    let response = ui.add_enabled(enabled, button);
+                    let response = match hint_kind(response.enabled(), hint) {
+                        HintKind::None => response,
+                        HintKind::Enabled => response.on_hover_text(hint),
+                        HintKind::Disabled => response.on_disabled_hover_text(hint),
+                    };
+                    if response.clicked() {
+                        picked = Some(value);
+                    }
+                }
+                picked
+            })
+            .inner
+        })
+        .inner
+    })
+    .inner
+}
+
+fn selected_qr_option(code: &CodeObject, symbology: CodeSymbology) -> Option<QrCodeOption> {
+    if code.symbology != symbology || code.settings_error().is_some() {
+        return None;
+    }
+    QrCodeOption::all().into_iter().find(|option| {
+        if option.symbology() != symbology || !option.enabled_for(code) {
+            return false;
+        }
+        let (level, version) = option.settings();
+        if symbology == CodeSymbology::Qr {
+            level == code.qr_ec_level
+        } else if version == MicroQrVersion::M1 {
+            // M1 is detection-only: old projects could store any EC with it.
+            code.micro_qr_version == MicroQrVersion::M1
+        } else {
+            (level, version) == (code.qr_ec_level, code.micro_qr_version)
+        }
+    })
+}
+
+fn qr_option_items(
+    code: &CodeObject,
+    symbology: CodeSymbology,
+    row_enabled: bool,
+) -> Vec<(QrCodeOption, &'static str, bool, &'static str)> {
+    QrCodeOption::all()
+        .into_iter()
+        .filter(|option| option.symbology() == symbology)
+        .map(|option| {
+            (
+                option,
+                option.label(),
+                row_enabled && option.enabled_for(code),
+                option.hint(),
+            )
+        })
+        .collect()
+}
+
+fn apply_qr_option(
+    code: &mut CodeObject,
+    option: QrCodeOption,
+    id: ObjectId,
+    edited: &mut bool,
+    edit_key: &mut Option<CoalesceKey>,
+) {
+    if !code.apply_qr_option(option) {
+        return;
+    }
+    let key = match option.symbology() {
+        CodeSymbology::Qr => "code-qr-ec",
+        CodeSymbology::MicroQr => "code-micro-mode",
+        _ => "code-qr-option",
+    };
+    *edited = true;
+    *edit_key = Some(CoalesceKey::new(Some(id), key));
+}
+
 fn code_properties(
     app: &mut App,
     ui: &mut Ui,
@@ -1180,106 +1502,125 @@ fn code_properties(
     edited: &mut bool,
     edit_key: &mut Option<CoalesceKey>,
 ) {
-    ui.label(RichText::new(format!("Код ({})", code.symbology.label())).strong());
+    ui.label(RichText::new("Код").strong());
 
-    let mut symbology = code.symbology;
-    egui::ComboBox::from_id_salt("code_symbology")
-        .selected_text(symbology.label())
-        .show_ui(ui, |ui| {
-            for value in [
-                CodeSymbology::DataMatrix,
-                CodeSymbology::Qr,
-                CodeSymbology::MicroQr,
-            ] {
-                ui.selectable_value(&mut symbology, value, value.label());
-            }
-        });
-    if symbology != code.symbology {
-        code.symbology = symbology;
-        *edited = true;
-        *edit_key = Some(CoalesceKey::new(Some(id), "code-symbology"));
+    // Only the types that can actually be encoded are shown; reserved values
+    // stay in the model for additive .cprint support, not in the UI.
+    let symbology_items = [
+        (
+            CodeSymbology::DataMatrix,
+            "DataMatrix",
+            CodeSymbology::DataMatrix.implemented(),
+            "",
+        ),
+        (CodeSymbology::Qr, "QR", CodeSymbology::Qr.implemented(), ""),
+        (
+            CodeSymbology::MicroQr,
+            "Микро-QR",
+            CodeSymbology::MicroQr.implemented(),
+            "",
+        ),
+    ];
+    if let Some(value) = selectable_row(
+        ui,
+        "code_symbology",
+        "Тип кода:",
+        true,
+        &symbology_items,
+        Some(code.symbology),
+    ) {
+        if value != code.symbology {
+            code.symbology = value;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "code-symbology"));
+        }
     }
 
-    if matches!(code.symbology, CodeSymbology::Qr | CodeSymbology::MicroQr) {
-        let mut level = code.qr_ec_level;
-        let ec_label = if code.symbology == CodeSymbology::MicroQr
-            && code.micro_qr_version == MicroQrVersion::M1
-        {
-            "M1 — только обнаружение ошибок"
-        } else {
-            level.label()
-        };
-        egui::ComboBox::from_id_salt("code_ec")
-            .selected_text(ec_label)
-            .show_ui(ui, |ui| {
-                for value in [QrEcLevel::L, QrEcLevel::M, QrEcLevel::Q, QrEcLevel::H] {
-                    ui.selectable_value(&mut level, value, value.label());
-                }
-            });
-        if level != code.qr_ec_level {
-            code.qr_ec_level = level;
-            *edited = true;
-            *edit_key = Some(CoalesceKey::new(Some(id), "code-ec"));
+    // Options that belong to another symbology are hidden, not merely greyed:
+    // keeping all of them visible made this panel too noisy.
+    if code.symbology == CodeSymbology::Qr {
+        let qr_items = qr_option_items(code, CodeSymbology::Qr, true);
+        if let Some(option) = selectable_row(
+            ui,
+            "code_qr_ec",
+            "Коррекция QR:",
+            true,
+            &qr_items,
+            selected_qr_option(code, CodeSymbology::Qr),
+        ) {
+            apply_qr_option(code, option, id, edited, edit_key);
         }
-        if code.symbology == CodeSymbology::MicroQr {
-            let mut version = code.micro_qr_version;
-            egui::ComboBox::from_id_salt("code_micro_version")
-                .selected_text(version.label())
-                .show_ui(ui, |ui| {
-                    for value in [
-                        MicroQrVersion::Auto,
-                        MicroQrVersion::M1,
-                        MicroQrVersion::M2,
-                        MicroQrVersion::M3,
-                        MicroQrVersion::M4,
-                    ] {
-                        ui.selectable_value(&mut version, value, value.label());
-                    }
-                });
-            if version != code.micro_qr_version {
-                code.micro_qr_version = version;
-                *edited = true;
-                *edit_key = Some(CoalesceKey::new(Some(id), "code-micro-version"));
-            }
+    }
+
+    if code.symbology == CodeSymbology::MicroQr {
+        let micro_items = qr_option_items(code, CodeSymbology::MicroQr, true);
+        if let Some(option) = selectable_row(
+            ui,
+            "code_micro_mode",
+            "Микро-QR (версия + коррекция):",
+            true,
+            &micro_items,
+            selected_qr_option(code, CodeSymbology::MicroQr),
+        ) {
+            apply_qr_option(code, option, id, edited, edit_key);
         }
     }
 
     let mut prefix = code.prefix;
-    egui::ComboBox::from_id_salt("code_prefix")
-        .selected_text(prefix.label())
-        .show_ui(ui, |ui| {
-            for value in [
-                CodePrefix::None,
-                CodePrefix::VCard,
-                CodePrefix::Mailto,
-                CodePrefix::Wifi,
-                CodePrefix::Tel,
-                CodePrefix::Url,
-            ] {
-                ui.selectable_value(&mut prefix, value, value.label());
-            }
-        });
+    ui.horizontal(|ui| {
+        ui.label("Префикс:");
+        egui::ComboBox::from_id_salt("code_prefix")
+            .selected_text(prefix.label())
+            .show_ui(ui, |ui| {
+                for value in [
+                    CodePrefix::None,
+                    CodePrefix::VCard,
+                    CodePrefix::Mailto,
+                    CodePrefix::Wifi,
+                    CodePrefix::Tel,
+                    CodePrefix::Url,
+                ] {
+                    ui.selectable_value(&mut prefix, value, value.label());
+                }
+            });
+    });
     if prefix != code.prefix {
         code.prefix = prefix;
         *edited = true;
         *edit_key = Some(CoalesceKey::new(Some(id), "code-prefix"));
     }
 
+    // A prefix template owns the payload, so byte format does not apply to it.
     if prefix == CodePrefix::None {
-        let mut format = code.input_format;
-        egui::ComboBox::from_id_salt("code_format")
-            .selected_text(format.label())
-            .show_ui(ui, |ui| {
-                for value in [
-                    CodeInputFormat::Auto,
-                    CodeInputFormat::Hex,
-                    CodeInputFormat::Base64,
-                    CodeInputFormat::Text,
-                ] {
-                    ui.selectable_value(&mut format, value, value.label());
-                }
-            });
-        if format != code.input_format {
+        let format_items = [
+            (
+                CodeInputFormat::Auto,
+                CodeInputFormat::Auto.label(),
+                true,
+                "",
+            ),
+            (CodeInputFormat::Hex, CodeInputFormat::Hex.label(), true, ""),
+            (
+                CodeInputFormat::Base64,
+                CodeInputFormat::Base64.label(),
+                true,
+                "",
+            ),
+            (
+                CodeInputFormat::Text,
+                CodeInputFormat::Text.label(),
+                true,
+                "",
+            ),
+        ];
+        if let Some(format) = selectable_row(
+            ui,
+            "code_format",
+            "Формат данных:",
+            true,
+            &format_items,
+            Some(code.input_format),
+        ) {
             code.input_format = format;
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "code-format"));
@@ -2038,5 +2379,138 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
             Color32::from_gray(230),
         );
         offset += 40.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cprint_doc::{MicroQrVersion, QrEcLevel};
+
+    #[test]
+    fn qr_option_rows_stay_visible_but_disable_inapplicable_choices() {
+        let data_matrix = CodeObject::default();
+        let qr_items = qr_option_items(&data_matrix, CodeSymbology::Qr, true);
+        assert_eq!(qr_items.len(), 4);
+        assert!(qr_items.iter().all(|item| !item.2));
+        let micro_items = qr_option_items(&data_matrix, CodeSymbology::MicroQr, true);
+        assert_eq!(micro_items.len(), 11);
+        assert!(micro_items.iter().all(|item| !item.2));
+        assert_eq!(selected_qr_option(&data_matrix, CodeSymbology::Qr), None);
+
+        let qr = CodeObject {
+            symbology: CodeSymbology::Qr,
+            ..Default::default()
+        };
+        assert!(qr_option_items(&qr, CodeSymbology::Qr, true)
+            .iter()
+            .all(|item| item.2));
+        assert_eq!(
+            selected_qr_option(&qr, CodeSymbology::Qr),
+            Some(QrCodeOption::QrM)
+        );
+
+        let micro = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            ..Default::default()
+        };
+        assert_eq!(
+            selected_qr_option(&micro, CodeSymbology::MicroQr),
+            Some(QrCodeOption::MicroAutoM)
+        );
+        assert_eq!(
+            selected_qr_option(
+                &CodeObject {
+                    qr_ec_level: QrEcLevel::Q,
+                    micro_qr_version: MicroQrVersion::M2,
+                    ..micro
+                },
+                CodeSymbology::MicroQr
+            ),
+            None,
+            "an incompatible legacy pair must not highlight a valid mode"
+        );
+    }
+
+    #[test]
+    fn m1_mode_is_disabled_for_non_numeric_payload() {
+        let mut code = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            input: "HELLO".into(),
+            ..Default::default()
+        };
+        let m1_enabled = |code: &CodeObject| {
+            qr_option_items(code, CodeSymbology::MicroQr, true)
+                .into_iter()
+                .find(|item| item.0 == QrCodeOption::MicroM1)
+                .unwrap()
+                .2
+        };
+        assert!(!m1_enabled(&code));
+        code.input = "12345".into();
+        code.input_format = cprint_doc::CodeInputFormat::Text;
+        assert!(m1_enabled(&code));
+    }
+
+    #[test]
+    fn applying_an_option_uses_one_undo_key_per_symbology() {
+        let mut code = CodeObject {
+            symbology: CodeSymbology::Qr,
+            ..Default::default()
+        };
+        let mut edited = false;
+        let mut key = None;
+
+        apply_qr_option(&mut code, QrCodeOption::MicroM4Q, 7, &mut edited, &mut key);
+        assert!(!edited);
+        assert!(key.is_none());
+
+        apply_qr_option(&mut code, QrCodeOption::QrQ, 7, &mut edited, &mut key);
+        assert!(edited);
+        assert_eq!(key.as_ref().unwrap().property, "code-qr-ec");
+        assert_eq!(code.qr_ec_level, QrEcLevel::Q);
+
+        edited = false;
+        key = None;
+        code.symbology = CodeSymbology::MicroQr;
+        apply_qr_option(&mut code, QrCodeOption::MicroM2M, 7, &mut edited, &mut key);
+        assert!(edited);
+        assert_eq!(key.as_ref().unwrap().property, "code-micro-mode");
+        assert_eq!(code.qr_ec_level, QrEcLevel::M);
+        assert_eq!(code.micro_qr_version, MicroQrVersion::M2);
+    }
+
+    #[test]
+    fn m1_is_one_mode_for_legacy_levels_and_loses_highlight_when_inapplicable() {
+        let legacy = CodeObject {
+            symbology: CodeSymbology::MicroQr,
+            input: "12345".into(),
+            input_format: cprint_doc::CodeInputFormat::Text,
+            qr_ec_level: QrEcLevel::L,
+            micro_qr_version: MicroQrVersion::M1,
+            ..Default::default()
+        };
+        assert_eq!(
+            selected_qr_option(&legacy, CodeSymbology::MicroQr),
+            Some(QrCodeOption::MicroM1)
+        );
+        let mut same = legacy.clone();
+        assert!(!same.apply_qr_option(QrCodeOption::MicroM1));
+        assert_eq!(same.qr_ec_level, QrEcLevel::L);
+
+        let mut non_numeric = legacy;
+        non_numeric.input = "HELLO".into();
+        assert_eq!(
+            selected_qr_option(&non_numeric, CodeSymbology::MicroQr),
+            None
+        );
+        assert!(!QrCodeOption::MicroM1.enabled_for(&non_numeric));
+    }
+
+    #[test]
+    fn disabled_hints_use_the_disabled_tooltip_api() {
+        assert_eq!(hint_kind(true, "подсказка"), HintKind::Enabled);
+        assert_eq!(hint_kind(false, "подсказка"), HintKind::Disabled);
+        assert_eq!(hint_kind(false, ""), HintKind::None);
     }
 }

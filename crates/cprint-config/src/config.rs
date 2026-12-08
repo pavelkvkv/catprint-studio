@@ -27,10 +27,17 @@ pub struct EditorConfig {
     /// Simulate the head's half-dot column stagger in both preview views.
     #[serde(default = "default_true")]
     pub show_stagger_preview: bool,
+    /// Top/bottom margin in mm when shrinking the canvas to fit objects.
+    #[serde(default = "default_canvas_fit_margin_mm")]
+    pub canvas_fit_margin_mm: f32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_canvas_fit_margin_mm() -> f32 {
+    2.0
 }
 
 impl Default for EditorConfig {
@@ -44,6 +51,7 @@ impl Default for EditorConfig {
             autosave_secs: 60,
             clip_check_ink: true,
             show_stagger_preview: true,
+            canvas_fit_margin_mm: default_canvas_fit_margin_mm(),
         }
     }
 }
