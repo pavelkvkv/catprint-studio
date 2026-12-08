@@ -458,6 +458,14 @@ pub struct CodeObject {
     pub bytes: Vec<u8>,
     #[serde(default = "default_module_dots")]
     pub module_dots: u32,
+    /// Vertical module size when [`Self::lock_aspect`] is false. `None` (old
+    /// projects) follows `module_dots`. Additive field, no migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_dots_y: Option<u32>,
+    /// Square modules by default. Unlocking allows stretching a symbol so one
+    /// cell covers several dots horizontally and a different number vertically.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub lock_aspect: bool,
     #[serde(default = "default_quiet_zone_modules")]
     pub quiet_zone_modules: u32,
     /// QR family only. Additive field: old projects load with `M`.
@@ -476,6 +484,14 @@ pub fn default_module_dots() -> u32 {
     3
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 pub fn default_quiet_zone_modules() -> u32 {
     1
 }
@@ -490,6 +506,8 @@ impl Default for CodeObject {
             fields: BTreeMap::new(),
             bytes: Vec::new(),
             module_dots: default_module_dots(),
+            module_dots_y: None,
+            lock_aspect: true,
             quiet_zone_modules: default_quiet_zone_modules(),
             qr_ec_level: QrEcLevel::M,
             micro_qr_version: MicroQrVersion::Auto,
@@ -587,13 +605,28 @@ impl CodeObject {
         true
     }
 
+    /// Horizontal module size in printer dots.
+    pub fn module_dots_x(&self) -> u32 {
+        self.module_dots.max(1)
+    }
+
+    /// Vertical module size in printer dots. Locked symbols stay square.
+    pub fn module_dots_y(&self) -> u32 {
+        if self.lock_aspect {
+            self.module_dots_x()
+        } else {
+            self.module_dots_y
+                .unwrap_or_else(|| self.module_dots_x())
+                .max(1)
+        }
+    }
+
     /// Full symbol extent in printer dots for a module grid. The quiet zone
     /// is added to both axes; a module is always a whole number of dots.
     pub fn extent_dots(&self, cols: u32, rows: u32) -> Option<(u32, u32)> {
         let quiet = self.quiet_zone_modules.checked_mul(2)?;
-        let dot = self.module_dots.max(1);
-        let width = cols.checked_add(quiet)?.checked_mul(dot)?;
-        let height = rows.checked_add(quiet)?.checked_mul(dot)?;
+        let width = cols.checked_add(quiet)?.checked_mul(self.module_dots_x())?;
+        let height = rows.checked_add(quiet)?.checked_mul(self.module_dots_y())?;
         Some((width, height))
     }
 
@@ -1114,6 +1147,20 @@ mod tests {
         assert_eq!(code.extent_dots(10, 10), Some((36, 36)));
         assert_eq!(code.extent_dots(18, 8), Some((60, 30)));
         assert_eq!(code.side_dots(10), Some(36));
+
+        // Unlocked modules may differ by axis and still count whole dots.
+        let mut stretched = code.clone();
+        stretched.lock_aspect = false;
+        stretched.module_dots_y = Some(2);
+        assert_eq!(stretched.extent_dots(10, 10), Some((36, 24)));
+        stretched.lock_aspect = true;
+        assert_eq!(stretched.extent_dots(10, 10), Some((36, 36)));
+
+        // Old projects omit both fields; defaults keep square modules.
+        let old: CodeObject = serde_json::from_str("{}").unwrap();
+        assert!(old.lock_aspect);
+        assert_eq!(old.module_dots_y, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("lock_aspect"));
         let mut overflow = code.clone();
         overflow.quiet_zone_modules = u32::MAX;
         assert_eq!(overflow.extent_dots(18, 8), None);

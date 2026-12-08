@@ -329,10 +329,11 @@ pub fn data_matrix_modules(bytes: &[u8]) -> Result<u32, RenderError> {
 /// in the shared render pipeline, as an advisory `ObjectClipped` warning.
 fn rasterize_modules(
     bitmap: &ModuleBitmap,
-    module_dots: u32,
+    module_dots_x: u32,
+    module_dots_y: u32,
     quiet_zone_modules: u32,
 ) -> Result<GrayImage, RenderError> {
-    if module_dots == 0 {
+    if module_dots_x == 0 || module_dots_y == 0 {
         return Err(RenderError::BadParams(
             "модуль должен быть не менее 1 точки".into(),
         ));
@@ -353,10 +354,10 @@ fn rasterize_modules(
         .checked_add(extra)
         .ok_or_else(|| RenderError::BadParams("переполнение стороны в модулях".into()))?;
     let width_dots = width_modules
-        .checked_mul(module_dots)
+        .checked_mul(module_dots_x)
         .ok_or_else(|| RenderError::BadParams("переполнение стороны в точках".into()))?;
     let height_dots = height_modules
-        .checked_mul(module_dots)
+        .checked_mul(module_dots_y)
         .ok_or_else(|| RenderError::BadParams("переполнение стороны в точках".into()))?;
     if width_dots == 0 || height_dots == 0 || width_dots.max(height_dots) > MAX_CODE_SIDE_DOTS {
         return Err(RenderError::BadParams(format!(
@@ -369,17 +370,19 @@ fn rasterize_modules(
         .ok_or_else(|| RenderError::BadParams("переполнение буфера растра".into()))?;
 
     let mut img = GrayImage::new_white(width_dots, height_dots);
-    let scale = module_dots as usize;
-    let off = quiet as usize * scale;
+    let scale_x = module_dots_x as usize;
+    let scale_y = module_dots_y as usize;
+    let off_x = quiet as usize * scale_x;
+    let off_y = quiet as usize * scale_y;
     for (i, &dark) in bitmap.dark.iter().enumerate() {
         if !dark {
             continue;
         }
-        let mx = (i % bitmap.cols as usize) * scale + off;
-        let my = (i / bitmap.cols as usize) * scale + off;
-        for dy in 0..scale {
+        let mx = (i % bitmap.cols as usize) * scale_x + off_x;
+        let my = (i / bitmap.cols as usize) * scale_y + off_y;
+        for dy in 0..scale_y {
             let start = (my + dy) * stride + mx;
-            img.data[start..start + scale].fill(0);
+            img.data[start..start + scale_x].fill(0);
         }
     }
     Ok(img)
@@ -395,8 +398,32 @@ pub fn rasterize_code_with_symbol(
     micro_version: MicroQrVersion,
     data_matrix_symbol: DataMatrixSymbol,
 ) -> Result<GrayImage, RenderError> {
+    rasterize_code_rect(
+        symbology,
+        bytes,
+        module_dots,
+        module_dots,
+        quiet_zone_modules,
+        level,
+        micro_version,
+        data_matrix_symbol,
+    )
+}
+
+/// Encodes and rasterizes a code whose modules may differ by axis.
+#[allow(clippy::too_many_arguments)] // one extra axis over the square wrapper
+pub fn rasterize_code_rect(
+    symbology: CodeSymbology,
+    bytes: &[u8],
+    module_dots_x: u32,
+    module_dots_y: u32,
+    quiet_zone_modules: u32,
+    level: QrEcLevel,
+    micro_version: MicroQrVersion,
+    data_matrix_symbol: DataMatrixSymbol,
+) -> Result<GrayImage, RenderError> {
     let bitmap = bitmap_for(symbology, bytes, level, micro_version, data_matrix_symbol)?;
-    rasterize_modules(&bitmap, module_dots, quiet_zone_modules)
+    rasterize_modules(&bitmap, module_dots_x, module_dots_y, quiet_zone_modules)
 }
 
 /// Square-symbol wrapper kept for existing callers and frozen goldens.
@@ -447,6 +474,39 @@ mod tests {
             assert!(modules >= 10 && modules.is_multiple_of(2));
         }
         assert!(data_matrix_modules(&[]).is_err());
+    }
+
+    #[test]
+    fn rectangular_modules_scale_each_axis_independently() {
+        let bytes = b"HELLO";
+        let grid = code_grid(
+            CodeSymbology::DataMatrix,
+            bytes,
+            QrEcLevel::M,
+            MicroQrVersion::Auto,
+            DataMatrixSymbol::Square,
+        )
+        .unwrap();
+        let (dot_x, dot_y, quiet) = (4u32, 2u32, 1u32);
+        let img = rasterize_code_rect(
+            CodeSymbology::DataMatrix,
+            bytes,
+            dot_x,
+            dot_y,
+            quiet,
+            QrEcLevel::M,
+            MicroQrVersion::Auto,
+            DataMatrixSymbol::Square,
+        )
+        .unwrap();
+        assert_eq!(
+            (img.width, img.height),
+            (
+                (grid.cols + 2 * quiet) * dot_x,
+                (grid.rows + 2 * quiet) * dot_y,
+            )
+        );
+        assert!(img.data.iter().all(|v| *v == 0 || *v == 255));
     }
 
     #[test]

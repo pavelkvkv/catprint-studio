@@ -1740,21 +1740,53 @@ fn code_properties(
         .resolve()
         .ok()
         .and_then(|bytes| util::code_grid(code, &bytes).ok());
-    let max_dots = pre_grid
+    let (units_x, units_y) = pre_grid
         .map(|grid| {
             let extra = code.quiet_zone_modules.saturating_mul(2);
-            util::max_code_module_dots(
-                grid.cols.saturating_add(extra),
-                grid.rows.saturating_add(extra),
-                cprint_render::MAX_CODE_SIDE_DOTS,
+            (
+                grid.cols.saturating_add(extra).max(1),
+                grid.rows.saturating_add(extra).max(1),
             )
         })
-        .unwrap_or(cprint_render::MAX_CODE_SIDE_DOTS);
+        .unwrap_or((1, 1));
+    let max_dots_x =
+        (cprint_render::MAX_CODE_SIDE_DOTS / units_x).clamp(1, cprint_render::MAX_CODE_SIDE_DOTS);
+    let max_dots_y =
+        (cprint_render::MAX_CODE_SIDE_DOTS / units_y).clamp(1, cprint_render::MAX_CODE_SIDE_DOTS);
+    let max_dots = max_dots_x.min(max_dots_y);
+
+    let mut lock_aspect = code.lock_aspect;
+    if ui
+        .checkbox(&mut lock_aspect, "Фиксировать пропорции")
+        .on_hover_text(
+            "Выключено: модуль можно растянуть по осям независимо (например, \
+             клетка 2×1 точки). Кратность целым точкам сохраняется.",
+        )
+        .changed()
+    {
+        code.lock_aspect = lock_aspect;
+        code.module_dots_y = if lock_aspect {
+            None
+        } else {
+            Some(code.module_dots_y())
+        };
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "code-aspect"));
+    }
+
     ui.horizontal(|ui| {
-        ui.label("Модуль, точек:");
-        let mut dots = code.module_dots.max(1);
+        ui.label(if code.lock_aspect {
+            "Модуль, точек:"
+        } else {
+            "Модуль X, точек:"
+        });
+        let mut dots = code.module_dots_x();
         if ui
-            .add(util::number_drag(&mut dots).speed(1.0).range(1..=max_dots))
+            .add(
+                util::number_drag(&mut dots)
+                    .speed(1.0)
+                    .range(1..=max_dots_x),
+            )
             .changed()
         {
             code.module_dots = dots;
@@ -1762,6 +1794,24 @@ fn code_properties(
             *edit_key = Some(CoalesceKey::new(Some(id), "code-module"));
         }
     });
+    if !code.lock_aspect {
+        ui.horizontal(|ui| {
+            ui.label("Модуль Y, точек:");
+            let mut dots = code.module_dots_y();
+            if ui
+                .add(
+                    util::number_drag(&mut dots)
+                        .speed(1.0)
+                        .range(1..=max_dots_y),
+                )
+                .changed()
+            {
+                code.module_dots_y = Some(dots);
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "code-module-y"));
+            }
+        });
+    }
     ui.horizontal(|ui| {
         ui.label("Тихая зона, модулей:");
         let mut quiet = code.quiet_zone_modules;
@@ -1788,10 +1838,11 @@ fn code_properties(
     match code.resolve() {
         Ok(bytes) => match util::code_grid(code, &bytes) {
             Ok(grid) => {
-                let raster = cprint_render::code::rasterize_code_with_symbol(
+                let raster = cprint_render::code::rasterize_code_rect(
                     code.symbology,
                     &bytes,
-                    code.module_dots.max(1),
+                    code.module_dots_x(),
+                    code.module_dots_y(),
                     code.quiet_zone_modules,
                     code.qr_ec_level,
                     code.micro_qr_version,
@@ -1807,9 +1858,17 @@ fn code_properties(
                         transform.h = raster.height as f32;
                         ui.label(
                             RichText::new(format!(
-                                "{}×{} модулей, растр {}×{} точек; тихая зона {} модуль(ей); максимум {max_dots} точек на модуль (предел растра, не бумаги)",
-                                grid.cols, grid.rows, raster.width, raster.height,
-                                code.quiet_zone_modules
+                                "{}×{} модулей, растр {}×{} точек; тихая зона {} модуль(ей); максимум {} по осям (предел растра, не бумаги)",
+                                grid.cols,
+                                grid.rows,
+                                raster.width,
+                                raster.height,
+                                code.quiet_zone_modules,
+                                if code.lock_aspect {
+                                    max_dots.to_string()
+                                } else {
+                                    format!("{max_dots_x}/{max_dots_y}")
+                                }
                             ))
                             .small()
                             .weak(),

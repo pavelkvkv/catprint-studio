@@ -38,8 +38,11 @@ pub enum CanvasDrag {
         is_text: bool,
         original_text_height: Option<f32>,
         /// Module grid of a code object: resizing keeps both axes on whole
-        /// printer dots and preserves the symbol's aspect ratio.
+        /// printer dots.
         code_grid: Option<ModuleGrid>,
+        /// The symbol may stretch by axis (properties switch): otherwise the
+        /// resize keeps square modules.
+        code_unlocked: bool,
     },
     Rotate {
         id: ObjectId,
@@ -662,17 +665,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                     crate::util::code_grid(code, &bytes).ok().or_else(|| {
                                         // Invalid draft: keep the last known
                                         // grid instead of unlocking the aspect.
-                                        let dots = code.module_dots.max(1) as f32;
+                                        let dots_x = code.module_dots_x() as f32;
+                                        let dots_y = code.module_dots_y() as f32;
                                         let quiet = code
                                             .quiet_zone_modules
                                             .min(cprint_render::MAX_QUIET_ZONE_MODULES);
-                                        let units =
-                                            |span: f32| (span / dots).round().max(1.0) as u32;
+                                        let units = |span: f32, dot: f32| {
+                                            (span / dot).round().max(1.0) as u32
+                                        };
                                         Some(ModuleGrid {
-                                            cols: units(obj.transform.w)
+                                            cols: units(obj.transform.w, dots_x)
                                                 .saturating_sub(2 * quiet)
                                                 .max(1),
-                                            rows: units(obj.transform.h)
+                                            rows: units(obj.transform.h, dots_y)
                                                 .saturating_sub(2 * quiet)
                                                 .max(1),
                                         })
@@ -680,6 +685,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 }
                                 _ => None,
                             };
+                            let code_unlocked = matches!(
+                                &obj.kind,
+                                ObjectKind::Code(code) if !code.lock_aspect
+                            );
                             app.canvas_drag = Some(CanvasDrag::Resize {
                                 id,
                                 handle,
@@ -688,6 +697,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 is_text,
                                 original_text_height,
                                 code_grid,
+                                code_unlocked,
                             });
                         }
                     }
@@ -819,10 +829,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     is_text,
                     original_text_height,
                     code_grid,
+                    code_unlocked,
                 } => {
                     let cur = to_canvas(p);
-                    let code_aspect = code_grid
-                        .map(|grid| Vec2::new(grid.cols.max(1) as f32, grid.rows.max(1) as f32));
+                    let code_aspect = if *code_unlocked {
+                        None
+                    } else {
+                        code_grid
+                            .map(|grid| Vec2::new(grid.cols.max(1) as f32, grid.rows.max(1) as f32))
+                    };
                     let res = resize_transform(
                         original,
                         *handle,
@@ -877,22 +892,40 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                     .saturating_mul(2);
                                 let units_x = grid.cols.saturating_add(extra).max(1);
                                 let units_y = grid.rows.saturating_add(extra).max(1);
-                                let max_dots = util::max_code_module_dots(
-                                    units_x,
-                                    units_y,
-                                    cprint_render::MAX_CODE_SIDE_DOTS,
-                                );
-                                // Take the step from the axis the user dragged;
-                                // the other axis already follows the aspect.
-                                let step = match *handle {
-                                    Handle::E | Handle::W => t.w / units_x as f32,
-                                    Handle::N | Handle::S => t.h / units_y as f32,
-                                    _ => (t.w / units_x as f32).max(t.h / units_y as f32),
+                                let (dots_x, dots_y) = if *code_unlocked {
+                                    // Each axis snaps to its own whole-dot
+                                    // module; the renderer supports rectangular
+                                    // modules, so the cells may differ.
+                                    let max_x = (cprint_render::MAX_CODE_SIDE_DOTS / units_x)
+                                        .clamp(1, cprint_render::MAX_CODE_SIDE_DOTS);
+                                    let max_y = (cprint_render::MAX_CODE_SIDE_DOTS / units_y)
+                                        .clamp(1, cprint_render::MAX_CODE_SIDE_DOTS);
+                                    let x = (t.w / units_x as f32).round().clamp(1.0, max_x as f32)
+                                        as u32;
+                                    let y = (t.h / units_y as f32).round().clamp(1.0, max_y as f32)
+                                        as u32;
+                                    (x, y)
+                                } else {
+                                    let max_dots = util::max_code_module_dots(
+                                        units_x,
+                                        units_y,
+                                        cprint_render::MAX_CODE_SIDE_DOTS,
+                                    );
+                                    // Take the step from the axis the user
+                                    // dragged; the other follows the aspect.
+                                    let step = match *handle {
+                                        Handle::E | Handle::W => t.w / units_x as f32,
+                                        Handle::N | Handle::S => t.h / units_y as f32,
+                                        _ => (t.w / units_x as f32).max(t.h / units_y as f32),
+                                    };
+                                    let dots = ((step.round().max(1.0)) as u32).min(max_dots);
+                                    (dots, dots)
                                 };
-                                let dots = ((step.round().max(1.0)) as u32).min(max_dots);
-                                code.module_dots = dots;
-                                let width = units_x.saturating_mul(dots) as f32;
-                                let height = units_y.saturating_mul(dots) as f32;
+                                code.module_dots = dots_x;
+                                code.module_dots_y =
+                                    if *code_unlocked { Some(dots_y) } else { None };
+                                let width = units_x.saturating_mul(dots_x) as f32;
+                                let height = units_y.saturating_mul(dots_y) as f32;
                                 // Quantising each axis changes the anchor too.
                                 // Shift the centre in local axes so the
                                 // opposite edge/corner stays where it was.

@@ -270,6 +270,8 @@ mod code_roundtrip {
             fields: [("password".to_owned(), "secret".to_owned())].into(),
             bytes: b"WIFI:T:WPA;S:MyNet;P:secret;;".to_vec(),
             module_dots: 5,
+            module_dots_y: Some(3),
+            lock_aspect: false,
             quiet_zone_modules: 2,
             qr_ec_level: crate::QrEcLevel::Q,
             micro_qr_version: crate::MicroQrVersion::M3,

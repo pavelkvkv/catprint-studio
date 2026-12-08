@@ -2522,6 +2522,31 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_code_modules_stretch_bounds_by_axis() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_code();
+        let id = app.primary_selection().unwrap();
+        let (cols, rows) = if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind
+        {
+            code.lock_aspect = false;
+            code.module_dots = 5;
+            code.module_dots_y = Some(2);
+            code.quiet_zone_modules = 1;
+            let grid = crate::util::code_grid(code, &code.bytes).unwrap();
+            (grid.cols, grid.rows)
+        } else {
+            panic!("expected a code object");
+        };
+        app.sync_code_bounds(id);
+        let obj = app.doc.object(id).unwrap();
+        assert!((obj.transform.w - ((cols + 2) * 5) as f32).abs() < 0.01);
+        assert!((obj.transform.h - ((rows + 2) * 2) as f32).abs() < 0.01);
+        assert!((obj.transform.w - obj.transform.h).abs() > 0.01);
+    }
+
+    #[test]
     fn switching_symbology_resyncs_the_square_bounds() {
         use_temp_xdg();
         let ctx = egui::Context::default();

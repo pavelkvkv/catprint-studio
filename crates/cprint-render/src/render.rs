@@ -261,10 +261,11 @@ impl Renderer {
                         });
                         continue;
                     }
-                    let raster = match crate::code::rasterize_code_with_symbol(
+                    let raster = match crate::code::rasterize_code_rect(
                         code.symbology,
                         &bytes,
-                        code.module_dots.max(1),
+                        code.module_dots_x(),
+                        code.module_dots_y(),
                         code.quiet_zone_modules,
                         code.qr_ec_level,
                         code.micro_qr_version,
