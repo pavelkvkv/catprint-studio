@@ -3,8 +3,9 @@
 //! A code keeps the *draft* the user typed (`input`, `fields`) together with the
 //! last successfully decoded `bytes`. Invalid drafts stay editable and survive
 //! `.cprint` round-trips; the renderer uses `bytes` when `resolve()` fails.
-//! Implemented: square DataMatrix, QR and Micro QR. `Code128`/`Aztec` are
-//! reserved enumeration values for the next stage.
+//! Implemented: DataMatrix ECC-200 (square or one of six standard rectangles),
+//! QR and Micro QR. `Code128`/`Aztec` are reserved enumeration values for the
+//! next stage.
 
 use std::collections::BTreeMap;
 
@@ -94,6 +95,88 @@ impl MicroQrVersion {
             Self::M3 => "M3 (15×15)",
             Self::M4 => "M4 (17×17)",
         }
+    }
+}
+
+/// DataMatrix ECC-200 symbol. `Square` preserves the previous auto choice
+/// among square sizes; the other choices are the six standard ISO 16022
+/// rectangles. Labels use ISO's rows×cols order, while [`Self::module_size`]
+/// returns `(cols, rows)` to match the raster layout.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DataMatrixSymbol {
+    #[default]
+    Square,
+    Rect8x18,
+    Rect8x32,
+    Rect12x26,
+    Rect12x36,
+    Rect16x36,
+    Rect16x48,
+}
+
+impl DataMatrixSymbol {
+    /// Every choice offered in properties, in display order.
+    pub const fn all() -> [Self; 7] {
+        [
+            Self::Square,
+            Self::Rect8x18,
+            Self::Rect8x32,
+            Self::Rect12x26,
+            Self::Rect12x36,
+            Self::Rect16x36,
+            Self::Rect16x48,
+        ]
+    }
+
+    pub const fn is_square(&self) -> bool {
+        matches!(self, Self::Square)
+    }
+
+    /// Explicit module grid as `(cols, rows)`, or `None` for auto-square.
+    pub const fn module_size(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Square => None,
+            Self::Rect8x18 => Some((18, 8)),
+            Self::Rect8x32 => Some((32, 8)),
+            Self::Rect12x26 => Some((26, 12)),
+            Self::Rect12x36 => Some((36, 12)),
+            Self::Rect16x36 => Some((36, 16)),
+            Self::Rect16x48 => Some((48, 16)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Square => "Квадрат (авто)",
+            Self::Rect8x18 => "8×18",
+            Self::Rect8x32 => "8×32",
+            Self::Rect12x26 => "12×26",
+            Self::Rect12x36 => "12×36",
+            Self::Rect16x36 => "16×36",
+            Self::Rect16x48 => "16×48",
+        }
+    }
+}
+
+/// Encoded module grid. Codes are no longer assumed to be square; QR and
+/// Micro QR still produce a square grid, as does square DataMatrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleGrid {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+impl ModuleGrid {
+    pub const fn square(side: u32) -> Self {
+        Self {
+            cols: side,
+            rows: side,
+        }
+    }
+
+    pub const fn is_square(self) -> bool {
+        self.cols == self.rows
     }
 }
 
@@ -300,10 +383,11 @@ impl CodePrefix {
                 ("phone", "Телефон", "+79001234567"),
                 ("email", "E-mail", "user@example.com"),
                 ("org", "Организация", "ООО «Пример»"),
+                ("note", "Заметка", "Пропуск до 20.12"),
             ],
             Self::Mailto => &[
                 ("subject", "Тема", "Тема письма"),
-                ("body", "Текст", "Привет!"),
+                ("body", "Заметка (текст письма)", "Привет!"),
             ],
             Self::Wifi => &[
                 ("password", "Пароль", "secret"),
@@ -313,7 +397,8 @@ impl CodePrefix {
         }
     }
 
-    fn primary_label(self) -> &'static str {
+    /// Visible label of the main input. Also used in the missing-field error.
+    pub fn primary_label(self) -> &'static str {
         match self {
             Self::VCard => "имя",
             Self::Mailto => "адрес",
@@ -374,6 +459,10 @@ pub struct CodeObject {
     /// Micro QR version. Additive field: old projects load with `Auto`.
     #[serde(default)]
     pub micro_qr_version: MicroQrVersion,
+    /// DataMatrix symbol shape. Additive field: old projects load as `Square`
+    /// and serialize without it, so existing `.cprint` files are unchanged.
+    #[serde(default, skip_serializing_if = "DataMatrixSymbol::is_square")]
+    pub data_matrix_symbol: DataMatrixSymbol,
 }
 
 pub fn default_module_dots() -> u32 {
@@ -397,6 +486,7 @@ impl Default for CodeObject {
             quiet_zone_modules: default_quiet_zone_modules(),
             qr_ec_level: QrEcLevel::M,
             micro_qr_version: MicroQrVersion::Auto,
+            data_matrix_symbol: DataMatrixSymbol::Square,
         }
     }
 }
@@ -418,6 +508,8 @@ impl CodeObject {
 
     /// Invalid combinations of symbology, EC level and version. Unlike a
     /// half-typed draft these are stable settings and should be shown inline.
+    /// `data_matrix_symbol` is shape, not validity: like the QR settings it is
+    /// ignored by other symbologies, so old projects never gain a false error.
     pub fn settings_error(&self) -> Option<CodeInputError> {
         match self.symbology {
             CodeSymbology::Code128 | CodeSymbology::Aztec => {
@@ -485,11 +577,19 @@ impl CodeObject {
         true
     }
 
-    /// Full symbol side in printer dots for a known module count.
-    pub fn side_dots(&self, modules: u32) -> Option<u32> {
+    /// Full symbol extent in printer dots for a module grid. The quiet zone
+    /// is added to both axes; a module is always a whole number of dots.
+    pub fn extent_dots(&self, cols: u32, rows: u32) -> Option<(u32, u32)> {
         let quiet = self.quiet_zone_modules.checked_mul(2)?;
-        let total = modules.checked_add(quiet)?;
-        total.checked_mul(self.module_dots.max(1))
+        let dot = self.module_dots.max(1);
+        let width = cols.checked_add(quiet)?.checked_mul(dot)?;
+        let height = rows.checked_add(quiet)?.checked_mul(dot)?;
+        Some((width, height))
+    }
+
+    /// Square helper kept for QR, Micro QR and square DataMatrix callers.
+    pub fn side_dots(&self, modules: u32) -> Option<u32> {
+        self.extent_dots(modules, modules).map(|(width, _)| width)
     }
 }
 
@@ -714,6 +814,11 @@ pub fn expand_prefix(
                 out.push_str(&escape_vcard(org));
                 out.push('\n');
             }
+            if let Some(note) = field(fields, "note") {
+                out.push_str("NOTE:");
+                out.push_str(&escape_vcard(note));
+                out.push('\n');
+            }
             out.push_str("END:VCARD");
             Ok(out)
         }
@@ -904,6 +1009,39 @@ mod tests {
     }
 
     #[test]
+    fn vcard_note_is_escaped_and_skipped_when_empty() {
+        let mut fields = BTreeMap::new();
+        fields.insert("note".into(), "a\\b;c,d\ne".into());
+        let vcard = expand_prefix(CodePrefix::VCard, &fields, "Иван").unwrap();
+        assert!(vcard.contains("NOTE:a\\\\b\\;c\\,d\\ne\n"));
+
+        fields.insert("note".into(), "  ".into());
+        let vcard = expand_prefix(CodePrefix::VCard, &fields, "Иван").unwrap();
+        assert!(!vcard.contains("NOTE:"));
+    }
+
+    #[test]
+    fn every_offered_prefix_field_reaches_the_payload() {
+        for prefix in [
+            CodePrefix::None,
+            CodePrefix::VCard,
+            CodePrefix::Mailto,
+            CodePrefix::Wifi,
+            CodePrefix::Tel,
+            CodePrefix::Url,
+        ] {
+            assert!(!prefix.primary_label().is_empty());
+            for (key, _, _) in prefix.fields() {
+                let mut fields = BTreeMap::new();
+                fields.insert((*key).to_owned(), "SENTINEL".to_owned());
+                let payload = expand_prefix(prefix, &fields, "base").unwrap();
+                assert!(payload.contains("SENTINEL"), "{prefix:?}/{key}");
+            }
+        }
+        assert_eq!(CodePrefix::Wifi.primary_label(), "SSID");
+    }
+
+    #[test]
     fn missing_primary_value_and_fields_are_validation_errors() {
         assert_eq!(
             expand_prefix(CodePrefix::Wifi, &BTreeMap::new(), "  "),
@@ -929,6 +1067,60 @@ mod tests {
         assert_eq!(code.module_dots, 3);
         assert_eq!(code.quiet_zone_modules, 1);
         assert_eq!(code.side_dots(10), Some(36));
+    }
+
+    #[test]
+    fn data_matrix_symbols_cover_only_six_standard_rectangles() {
+        assert_eq!(DataMatrixSymbol::all().len(), 7);
+        assert_eq!(DataMatrixSymbol::default(), DataMatrixSymbol::Square);
+        assert!(DataMatrixSymbol::Square.is_square());
+        assert_eq!(DataMatrixSymbol::Square.module_size(), None);
+        assert_eq!(DataMatrixSymbol::Square.label(), "Квадрат (авто)");
+        for (symbol, size, label) in [
+            (DataMatrixSymbol::Rect8x18, (18, 8), "8×18"),
+            (DataMatrixSymbol::Rect8x32, (32, 8), "8×32"),
+            (DataMatrixSymbol::Rect12x26, (26, 12), "12×26"),
+            (DataMatrixSymbol::Rect12x36, (36, 12), "12×36"),
+            (DataMatrixSymbol::Rect16x36, (36, 16), "16×36"),
+            (DataMatrixSymbol::Rect16x48, (48, 16), "16×48"),
+        ] {
+            assert!(!symbol.is_square());
+            assert_eq!(symbol.module_size(), Some(size));
+            assert_eq!(symbol.label(), label);
+        }
+        assert_eq!(ModuleGrid::square(10), ModuleGrid { cols: 10, rows: 10 });
+        assert!(ModuleGrid::square(10).is_square());
+        assert!(!(ModuleGrid { cols: 18, rows: 8 }).is_square());
+    }
+
+    #[test]
+    fn extent_dots_applies_quiet_zone_to_both_axes() {
+        let code = CodeObject {
+            input: "HELLO".into(),
+            module_dots: 3,
+            quiet_zone_modules: 1,
+            ..Default::default()
+        };
+        assert_eq!(code.extent_dots(10, 10), Some((36, 36)));
+        assert_eq!(code.extent_dots(18, 8), Some((60, 30)));
+        assert_eq!(code.side_dots(10), Some(36));
+        let mut overflow = code.clone();
+        overflow.quiet_zone_modules = u32::MAX;
+        assert_eq!(overflow.extent_dots(18, 8), None);
+    }
+
+    #[test]
+    fn data_matrix_symbol_does_not_affect_other_symbology_validation() {
+        let mut code = CodeObject {
+            input: "HELLO".into(),
+            data_matrix_symbol: DataMatrixSymbol::Rect8x18,
+            ..Default::default()
+        };
+        assert_eq!(code.settings_error(), None);
+        code.symbology = CodeSymbology::Qr;
+        assert_eq!(code.settings_error(), None);
+        code.symbology = CodeSymbology::MicroQr;
+        assert_eq!(code.settings_error(), None);
     }
 
     #[test]

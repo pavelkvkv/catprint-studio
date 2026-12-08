@@ -342,22 +342,27 @@ impl Document {
             let bh = (y1 - y0).max(0.001);
             if bw > width || bh > height {
                 let factor = (width / bw).min(height / bh);
-                // A code is square and its side is a whole number of printer
-                // dots: scale the *module*, then rebuild the side from the
-                // same module count. Scaling w/h separately would desync the
-                // frame from the raster the renderer actually prints.
-                let code_side = if let ObjectKind::Code(code) = &mut obj.kind {
+                // A code's module is a whole number of printer dots: scale
+                // the module, then rebuild each axis from its own unit count.
+                // Scaling w/h independently would desync the frame from the
+                // raster the renderer actually prints, especially for a
+                // rectangular symbol.
+                let code_extent = if let ObjectKind::Code(code) = &mut obj.kind {
                     let old_dots = code.module_dots.max(1);
                     let new_dots = ((old_dots as f32 * factor).floor() as u32).max(1);
                     code.module_dots = new_dots;
-                    let units = (obj.transform.w / old_dots as f32).round().max(1.0);
-                    Some((units * new_dots as f32).max(1.0))
+                    let units_x = (obj.transform.w / old_dots as f32).round().max(1.0);
+                    let units_y = (obj.transform.h / old_dots as f32).round().max(1.0);
+                    Some((
+                        (units_x * new_dots as f32).max(1.0),
+                        (units_y * new_dots as f32).max(1.0),
+                    ))
                 } else {
                     None
                 };
-                if let Some(side) = code_side {
-                    obj.transform.w = side;
-                    obj.transform.h = side;
+                if let Some((width, height)) = code_extent {
+                    obj.transform.w = width;
+                    obj.transform.h = height;
                 } else if let ObjectKind::PixToPix {
                     asset_id,
                     scale: pix_scale,
@@ -569,6 +574,31 @@ mod guide_tests {
         assert_eq!(code.module_dots, 1);
         assert!((obj.transform.w - 40.0).abs() < 0.01);
         assert!((obj.transform.h - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fit_all_scales_a_rectangular_code_by_its_module_without_double_scaling() {
+        use crate::{CodeObject, DataMatrixSymbol, ObjectKind, SceneObject, Transform};
+        let mut doc = Document::new();
+        doc.add_object(SceneObject::new(
+            1,
+            "Код",
+            Transform::new(0.0, 0.0, 120.0, 60.0),
+            ObjectKind::Code(CodeObject {
+                module_dots: 3,
+                quiet_zone_modules: 1,
+                data_matrix_symbol: DataMatrixSymbol::Rect8x18,
+                ..Default::default()
+            }),
+        ));
+        assert!(doc.fit_all_into(60.0, 60.0));
+        let obj = &doc.objects[0];
+        let ObjectKind::Code(code) = &obj.kind else {
+            panic!("expected code");
+        };
+        assert_eq!(code.module_dots, 1);
+        assert!((obj.transform.w - 40.0).abs() < 0.01);
+        assert!((obj.transform.h - 20.0).abs() < 0.01);
     }
 
     #[test]

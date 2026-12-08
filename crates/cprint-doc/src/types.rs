@@ -374,7 +374,8 @@ pub enum ObjectKind {
         #[serde(default)]
         paint: Vec<PaintStroke>,
     },
-    /// Machine-readable code: square DataMatrix, QR and Micro QR.
+    /// Machine-readable code: DataMatrix (square or rectangular ECC-200),
+    /// QR and Micro QR.
     Code(CodeObject),
 }
 

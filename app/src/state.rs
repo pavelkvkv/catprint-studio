@@ -450,7 +450,7 @@ impl App {
     }
 
     /// Re-measures a code object: one module is a whole number of printer
-    /// dots, so the square side is derived from the symbol, never stretched.
+    /// dots, so each axis is derived from the symbol, never stretched.
     pub fn sync_code_bounds(&mut self, id: ObjectId) {
         let Some(obj) = self.doc.object(id) else {
             return;
@@ -459,15 +459,15 @@ impl App {
             return;
         };
         let bytes = code.resolve().unwrap_or_else(|_| code.bytes.clone());
-        let Ok(modules) = crate::util::code_modules(code, &bytes) else {
+        let Ok(grid) = crate::util::code_grid(code, &bytes) else {
             return;
         };
-        let Some(side) = code.side_dots(modules) else {
+        let Some((width, height)) = code.extent_dots(grid.cols, grid.rows) else {
             return;
         };
         if let Some(obj) = self.doc.object_mut(id) {
-            obj.transform.w = side as f32;
-            obj.transform.h = side as f32;
+            obj.transform.w = width as f32;
+            obj.transform.h = height as f32;
         }
     }
 
@@ -686,10 +686,10 @@ impl App {
                         // Modules stay an integer number of *printer dots*:
                         // DPI changes position, not the module grid.
                         let bytes = code.resolve().unwrap_or_else(|_| code.bytes.clone());
-                        if let Ok(modules) = crate::util::code_modules(code, &bytes) {
-                            if let Some(side) = code.side_dots(modules) {
-                                obj.transform.w = side as f32;
-                                obj.transform.h = side as f32;
+                        if let Ok(grid) = crate::util::code_grid(code, &bytes) {
+                            if let Some((width, height)) = code.extent_dots(grid.cols, grid.rows) {
+                                obj.transform.w = width as f32;
+                                obj.transform.h = height as f32;
                             }
                         }
                     }

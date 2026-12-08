@@ -1,15 +1,17 @@
 //! Small unit/format helpers shared by the UI.
 
-use cprint_doc::{CodeObject, PackedRaster};
-use cprint_render::{code_modules as render_code_modules, GrayImage, RenderError};
+use cprint_doc::{CodeObject, ModuleGrid, PackedRaster};
+use cprint_render::{code_grid as render_code_grid, GrayImage, RenderError};
 
-/// Module count for the code's current symbology and QR settings.
-pub fn code_modules(code: &CodeObject, bytes: &[u8]) -> Result<u32, RenderError> {
-    render_code_modules(
+/// Module grid for the code's current symbology and settings. Returning the
+/// grid, not a single side, keeps rectangular DataMatrix honest everywhere.
+pub fn code_grid(code: &CodeObject, bytes: &[u8]) -> Result<ModuleGrid, RenderError> {
+    render_code_grid(
         code.symbology,
         bytes,
         code.qr_ec_level,
         code.micro_qr_version,
+        code.data_matrix_symbol,
     )
 }
 use egui::{ColorImage, TextureHandle, TextureOptions};

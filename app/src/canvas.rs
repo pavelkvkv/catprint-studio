@@ -2,8 +2,8 @@
 //! snapping, dot grid and canvas-height handle.
 
 use cprint_doc::{
-    CoalesceKey, Guide, GuideAxis, ObjectId, ObjectKind, PaintPoint, PaintStroke, SceneObject,
-    Transform,
+    CoalesceKey, Guide, GuideAxis, ModuleGrid, ObjectId, ObjectKind, PaintPoint, PaintStroke,
+    SceneObject, Transform,
 };
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
@@ -37,9 +37,9 @@ pub enum CanvasDrag {
         start: Pos2,
         is_text: bool,
         original_text_height: Option<f32>,
-        /// Module count for a code object: resizing must stay square and on
-        /// whole printer dots.
-        code_modules: Option<u32>,
+        /// Module grid of a code object: resizing keeps both axes on whole
+        /// printer dots and preserves the symbol's aspect ratio.
+        code_grid: Option<ModuleGrid>,
     },
     Rotate {
         id: ObjectId,
@@ -644,24 +644,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 ObjectKind::Text(t) => Some(t.height_dots),
                                 _ => None,
                             };
-                            let code_modules = match &obj.kind {
+                            let code_grid = match &obj.kind {
                                 ObjectKind::Code(code) => {
                                     let bytes =
                                         code.resolve().unwrap_or_else(|_| code.bytes.clone());
-                                    crate::util::code_modules(code, &bytes).ok().or_else(|| {
-                                        // Invalid draft: keep the last
-                                        // known grid instead of unlocking
-                                        // the square aspect.
+                                    crate::util::code_grid(code, &bytes).ok().or_else(|| {
+                                        // Invalid draft: keep the last known
+                                        // grid instead of unlocking the aspect.
                                         let dots = code.module_dots.max(1) as f32;
+                                        let quiet = code.quiet_zone_modules.min(8);
                                         let units =
-                                            (obj.transform.w / dots).round().max(1.0) as u32;
-                                        // `units` includes the quiet zone;
-                                        // the encoder reports symbol modules.
-                                        Some(
-                                            units
-                                                .saturating_sub(2 * code.quiet_zone_modules.min(8))
+                                            |span: f32| (span / dots).round().max(1.0) as u32;
+                                        Some(ModuleGrid {
+                                            cols: units(obj.transform.w)
+                                                .saturating_sub(2 * quiet)
                                                 .max(1),
-                                        )
+                                            rows: units(obj.transform.h)
+                                                .saturating_sub(2 * quiet)
+                                                .max(1),
+                                        })
                                     })
                                 }
                                 _ => None,
@@ -673,7 +674,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 start: to_canvas(press),
                                 is_text,
                                 original_text_height,
-                                code_modules,
+                                code_grid,
                             });
                         }
                     }
@@ -804,9 +805,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     start,
                     is_text,
                     original_text_height,
-                    code_modules,
+                    code_grid,
                 } => {
                     let cur = to_canvas(p);
+                    let code_aspect = code_grid
+                        .map(|grid| Vec2::new(grid.cols.max(1) as f32, grid.rows.max(1) as f32));
                     let res = resize_transform(
                         original,
                         *handle,
@@ -814,7 +817,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         *is_text,
                         min_text_height(app),
                         shift,
-                        code_modules.is_some(),
+                        code_aspect,
                     );
                     // Resize keeps its own anchor-preserving local-axis math;
                     // snapping is applied to moves, where rotated bounds are
@@ -857,22 +860,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                         }
-                        if let Some(modules) = code_modules {
+                        if let Some(grid) = code_grid {
                             if let ObjectKind::Code(code) = &mut obj.kind {
-                                let total = modules
-                                    .saturating_add(
-                                        code.quiet_zone_modules.min(8).saturating_mul(2),
-                                    )
-                                    .max(1);
-                                let max_dots = (code_limit / total).max(1);
-                                let dots =
-                                    ((t.w / total as f32).round().max(1.0) as u32).min(max_dots);
+                                let extra = code.quiet_zone_modules.min(8).saturating_mul(2);
+                                let units_x = grid.cols.saturating_add(extra).max(1);
+                                let units_y = grid.rows.saturating_add(extra).max(1);
+                                let max_dots = (code_limit / units_x.max(units_y)).max(1);
+                                // Take the step from the axis the user dragged;
+                                // the other axis already follows the aspect.
+                                let step = match *handle {
+                                    Handle::E | Handle::W => t.w / units_x as f32,
+                                    Handle::N | Handle::S => t.h / units_y as f32,
+                                    _ => (t.w / units_x as f32).max(t.h / units_y as f32),
+                                };
+                                let dots = ((step.round().max(1.0)) as u32).min(max_dots);
                                 code.module_dots = dots;
-                                let side = total.saturating_mul(dots) as f32;
-                                // Quantising the side changes the anchor too.
+                                let width = units_x.saturating_mul(dots) as f32;
+                                let height = units_y.saturating_mul(dots) as f32;
+                                // Quantising each axis changes the anchor too.
                                 // Shift the centre in local axes so the
                                 // opposite edge/corner stays where it was.
-                                let delta = side - t.w;
+                                let (delta_w, delta_h) = (width - t.w, height - t.h);
                                 let (cx, cy) = t.center();
                                 let rad = original.rotation_deg.to_radians();
                                 let (s, c) = rad.sin_cos();
@@ -887,13 +895,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                     Handle::NW | Handle::Rotate => (-0.5, -0.5),
                                 };
                                 let (wx, wy) = (
-                                    (lx * delta) * c - (ly * delta) * s,
-                                    (lx * delta) * s + (ly * delta) * c,
+                                    (lx * delta_w) * c - (ly * delta_h) * s,
+                                    (lx * delta_w) * s + (ly * delta_h) * c,
                                 );
-                                t.x = cx + wx - side * 0.5;
-                                t.y = cy + wy - side * 0.5;
-                                t.w = side;
-                                t.h = side;
+                                t.x = cx + wx - width * 0.5;
+                                t.y = cy + wy - height * 0.5;
+                                t.w = width;
+                                t.h = height;
                             }
                         }
                         obj.transform = t;
@@ -1635,7 +1643,8 @@ fn resize_transform(
     is_text: bool,
     min_h: f32,
     keep_aspect: bool,
-    square: bool,
+    // Module units `(cols, rows)` for a code; `None` for other objects.
+    aspect: Option<Vec2>,
 ) -> ResizeResult {
     // Convert the pointer delta into the object's local axes.
     let rad = original.rotation_deg.to_radians();
@@ -1693,28 +1702,33 @@ fn resize_transform(
         w = (original.w * scale).max(1.0);
         h = (original.h * scale).max(1.0);
     }
-    // Codes are square regardless of which handle is dragged or whether
-    // Shift is held; the anchor math below uses these final w/h values.
-    if square && !is_text {
-        // Take the side from the handle the user actually moved: using
-        // max(w,h) would make inward drags on edge handles a no-op.
-        let side = match handle {
-            Handle::E | Handle::W => w,
-            Handle::N | Handle::S => h,
-            _ if original.w > 0.0 && original.h > 0.0 => {
-                let sx = w / original.w;
-                let sy = h / original.h;
-                let scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() {
-                    sx
-                } else {
-                    sy
-                };
-                (original.w * scale).max(1.0)
-            }
-            _ => w.max(h),
-        };
-        w = side;
-        h = side;
+    // Codes keep their module aspect regardless of the handle or Shift; the
+    // anchor math below uses these final w/h values.
+    if let Some(aspect) = aspect {
+        if !is_text {
+            let units_x = aspect.x.max(1.0);
+            let units_y = aspect.y.max(1.0);
+            // Take the step from the handle the user actually moved: using
+            // max(w,h) would make inward drags on edge handles a no-op.
+            let step = match handle {
+                Handle::E | Handle::W => w / units_x,
+                Handle::N | Handle::S => h / units_y,
+                _ if original.w > 0.0 && original.h > 0.0 => {
+                    let sx = w / original.w;
+                    let sy = h / original.h;
+                    let scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() {
+                        sx
+                    } else {
+                        sy
+                    };
+                    original.w * scale / units_x
+                }
+                _ => (w / units_x).max(h / units_y),
+            };
+            let step = step.max(1.0);
+            w = step * units_x;
+            h = step * units_y;
+        }
     }
 
     let mut clamped_min = false;
@@ -1789,7 +1803,7 @@ pub fn resize_preview(
     is_text: bool,
     min_h: f32,
     keep_aspect: bool,
-    square: bool,
+    aspect: Option<Vec2>,
 ) -> Transform {
     resize_transform(
         original,
@@ -1798,7 +1812,7 @@ pub fn resize_preview(
         is_text,
         min_h,
         keep_aspect,
-        square,
+        aspect,
     )
     .transform
 }
@@ -1821,7 +1835,7 @@ mod tests {
             false,
             12.0,
             false,
-            false,
+            None,
         );
         assert!((res.transform.x - 80.0).abs() < 0.01);
         assert!((res.transform.y - 80.0).abs() < 0.01);
@@ -1842,7 +1856,7 @@ mod tests {
             true,
             12.0,
             false,
-            false,
+            None,
         );
         assert!(res.clamped_min);
         assert!((res.transform.h - 12.0).abs() < 0.01);
@@ -1860,7 +1874,7 @@ mod tests {
             true,
             12.0,
             false,
-            false,
+            None,
         );
         assert!((res.transform.w - 130.0).abs() < 0.01);
         assert!((res.transform.h - 20.0).abs() < 0.01);
@@ -2218,13 +2232,46 @@ mod tests {
             false,
             12.0,
             false,
-            true,
+            Some(Vec2::new(1.0, 1.0)),
         );
         assert!((got.w - got.h).abs() < 0.01);
         assert!(got.w > 90.0);
         // SE keeps the opposite corner fixed.
         assert!((got.x - 10.0).abs() < 0.01);
         assert!((got.y - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rectangular_code_resize_keeps_the_module_aspect_and_anchor() {
+        // 8×18 modules + one quiet module on each axis, three dots per module.
+        let aspect = Some(Vec2::new(20.0, 10.0));
+        let orig = t(10.0, 10.0, 60.0, 30.0);
+        let corner = resize_preview(
+            &orig,
+            Handle::SE,
+            Vec2::new(30.0, 12.0),
+            false,
+            12.0,
+            false,
+            aspect,
+        );
+        assert!((corner.w - 90.0).abs() < 0.01);
+        assert!((corner.h - 45.0).abs() < 0.01);
+        assert!((corner.x - 10.0).abs() < 0.01);
+        assert!((corner.y - 10.0).abs() < 0.01);
+
+        let edge = resize_preview(
+            &orig,
+            Handle::E,
+            Vec2::new(20.0, 0.0),
+            false,
+            12.0,
+            false,
+            aspect,
+        );
+        assert!((edge.w - 80.0).abs() < 0.01);
+        assert!((edge.h - 40.0).abs() < 0.01);
+        assert!((edge.x - 10.0).abs() < 0.01, "the left edge stays anchored");
     }
 
     #[test]
@@ -2237,7 +2284,7 @@ mod tests {
             false,
             12.0,
             false,
-            true,
+            Some(Vec2::new(1.0, 1.0)),
         );
         assert!((got.w - 120.0).abs() < 0.01);
         assert!((got.h - 120.0).abs() < 0.01);
@@ -2254,7 +2301,7 @@ mod tests {
             false,
             12.0,
             false,
-            true,
+            Some(Vec2::new(1.0, 1.0)),
         );
         assert!((got.w - 70.0).abs() < 0.01);
         assert!((got.h - 70.0).abs() < 0.01);
@@ -2267,7 +2314,7 @@ mod tests {
             false,
             12.0,
             false,
-            true,
+            Some(Vec2::new(1.0, 1.0)),
         );
         assert!((got.w - 82.0).abs() < 0.01);
         assert!((got.h - 82.0).abs() < 0.01);
@@ -2288,7 +2335,7 @@ mod tests {
             false,
             12.0,
             false,
-            true,
+            Some(Vec2::new(1.0, 1.0)),
         );
         assert!((grown.w - 60.0).abs() < 0.01);
         assert!((grown.h - 60.0).abs() < 0.01);
@@ -2299,7 +2346,7 @@ mod tests {
             false,
             12.0,
             false,
-            true,
+            Some(Vec2::new(1.0, 1.0)),
         );
         assert!((shrunk.w - 39.0).abs() < 0.01);
         assert!((shrunk.h - 39.0).abs() < 0.01);

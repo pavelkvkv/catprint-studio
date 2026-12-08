@@ -3,8 +3,8 @@
 use cprint_config::BatteryLevel;
 use cprint_doc::{
     Align, BayerSize, CoalesceKey, CodeInputFormat, CodeObject, CodePrefix, CodeSymbology, Crop,
-    EffectStack, FontStyle, MicroQrVersion, ObjectId, ObjectKind, QrCodeOption, QuantSettings,
-    SceneObject, ShapeKind, TextObject, Transform,
+    DataMatrixSymbol, EffectStack, FontStyle, MicroQrVersion, ObjectId, ObjectKind, QrCodeOption,
+    QuantSettings, SceneObject, ShapeKind, TextObject, Transform,
 };
 use cprint_printer::PrinterState;
 use cprint_render::RenderWarning;
@@ -1256,9 +1256,14 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
             }
             ui.label(RichText::new("Pix-to-pix (1 px = 1 точка)").strong());
             ui.horizontal(|ui| {
-                ui.label("Масштаб ×");
+                ui.label("Масштаб:");
                 if ui
-                    .add(egui::DragValue::new(&mut s).speed(1.0).range(1..=16))
+                    .add(
+                        egui::DragValue::new(&mut s)
+                            .speed(1.0)
+                            .range(1..=16)
+                            .suffix("×"),
+                    )
                     .changed()
                 {
                     *scale = s;
@@ -1293,28 +1298,36 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         ObjectKind::Shape(shape) => {
             ui.label(RichText::new("Фигура").strong());
             let mut kind = shape.shape;
-            egui::ComboBox::from_id_salt("shape_kind")
-                .selected_text(match kind {
-                    ShapeKind::Rect => "Прямоугольник",
-                    ShapeKind::Line => "Линия",
-                    ShapeKind::Frame => "Рамка",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut kind, ShapeKind::Rect, "Прямоугольник");
-                    ui.selectable_value(&mut kind, ShapeKind::Line, "Линия");
-                    ui.selectable_value(&mut kind, ShapeKind::Frame, "Рамка");
-                });
+            ui.horizontal(|ui| {
+                let kind_caption = ui.label("Тип:");
+                egui::ComboBox::from_id_salt("shape_kind")
+                    .selected_text(match kind {
+                        ShapeKind::Rect => "Прямоугольник",
+                        ShapeKind::Line => "Линия",
+                        ShapeKind::Frame => "Рамка",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut kind, ShapeKind::Rect, "Прямоугольник");
+                        ui.selectable_value(&mut kind, ShapeKind::Line, "Линия");
+                        ui.selectable_value(&mut kind, ShapeKind::Frame, "Рамка");
+                    })
+                    .response
+                    .labelled_by(kind_caption.id);
+            });
             if kind != shape.shape {
                 shape.shape = kind;
                 edited = true;
                 edit_key = Some(CoalesceKey::new(Some(id), "shape-kind"));
             }
             let mut stroke = shape.stroke_dots;
-            if length_drag(ui, &mut stroke, dpi, app.units, 0.1) {
-                shape.stroke_dots = stroke.max(1.0);
-                edited = true;
-                edit_key = Some(CoalesceKey::new(Some(id), "stroke"));
-            }
+            ui.horizontal(|ui| {
+                ui.label("Толщина:");
+                if length_drag(ui, &mut stroke, dpi, app.units, 0.1) {
+                    shape.stroke_dots = stroke.max(1.0);
+                    edited = true;
+                    edit_key = Some(CoalesceKey::new(Some(id), "stroke"));
+                }
+            });
             if matches!(shape.shape, ShapeKind::Rect)
                 && ui.checkbox(&mut shape.filled, "Заливка").changed()
             {
@@ -1377,6 +1390,15 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         if changed {
             app.render_dirty = true;
         }
+    }
+}
+
+/// Visible captions use the same capitalization and colon everywhere.
+fn caption(label: &str) -> String {
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str() + ":",
+        None => ":".to_owned(),
     }
 }
 
@@ -1474,6 +1496,15 @@ fn qr_option_items(
         .collect()
 }
 
+/// The shape row is shown only for DataMatrix; every standard symbol is
+/// offered and the auto-square default is always the first button.
+fn data_matrix_symbol_items() -> Vec<(DataMatrixSymbol, &'static str, bool, &'static str)> {
+    DataMatrixSymbol::all()
+        .into_iter()
+        .map(|symbol| (symbol, symbol.label(), true, ""))
+        .collect()
+}
+
 fn apply_qr_option(
     code: &mut CodeObject,
     option: QrCodeOption,
@@ -1533,6 +1564,26 @@ fn code_properties(
             code.symbology = value;
             *edited = true;
             *edit_key = Some(CoalesceKey::new(Some(id), "code-symbology"));
+        }
+    }
+
+    // Shape is a DataMatrix-only setting. Auto-square stays the default so
+    // existing projects and the "add code" action keep their previous symbol.
+    if code.symbology == CodeSymbology::DataMatrix {
+        let symbol_items = data_matrix_symbol_items();
+        if let Some(symbol) = selectable_row(
+            ui,
+            "code_data_matrix_symbol",
+            "Форма DataMatrix:",
+            true,
+            &symbol_items,
+            Some(code.data_matrix_symbol),
+        ) {
+            if symbol != code.data_matrix_symbol {
+                code.data_matrix_symbol = symbol;
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "code-dm-symbol"));
+            }
         }
     }
 
@@ -1627,12 +1678,17 @@ fn code_properties(
         }
     }
 
-    let resp = ui.add(
-        egui::TextEdit::multiline(&mut code.input)
-            .desired_rows(3)
-            .desired_width(f32::INFINITY)
-            .hint_text(prefix.example()),
-    );
+    // A placeholder disappears as soon as the user types; the field needs a
+    // visible caption that says which value the prefix expects (SSID, etc.).
+    let primary_caption = ui.label(caption(prefix.primary_label()));
+    let resp = ui
+        .add(
+            egui::TextEdit::multiline(&mut code.input)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text(prefix.example()),
+        )
+        .labelled_by(primary_caption.id);
     if resp.changed() {
         *edited = true;
         *edit_key = Some(CoalesceKey::new(Some(id), "code-input"));
@@ -1645,9 +1701,10 @@ fn code_properties(
     for (key, label, example) in prefix.fields() {
         let mut value = code.fields.get(*key).cloned().unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(*label).small());
+            let field_caption = ui.label(caption(label));
             if ui
                 .add(egui::TextEdit::singleline(&mut value).hint_text(*example))
+                .labelled_by(field_caption.id)
                 .changed()
             {
                 code.fields.insert((*key).to_owned(), value.clone());
@@ -1661,15 +1718,20 @@ fn code_properties(
     // numeric field inside that range so an oversized code cannot silently
     // disappear from the printout.
     let limit = app.head_width_dots().min(app.doc.canvas_height_dots);
-    let pre_modules = code
+    let pre_grid = code
         .resolve()
         .ok()
-        .and_then(|bytes| util::code_modules(code, &bytes).ok());
-    let max_dots = pre_modules
-        .map(|m| {
-            limit
-                / m.saturating_add(code.quiet_zone_modules.saturating_mul(2))
-                    .max(1)
+        .and_then(|bytes| util::code_grid(code, &bytes).ok());
+    // Both axes must fit the head and the page, so the longer unit span wins.
+    let max_dots = pre_grid
+        .map(|grid| {
+            let extra = code.quiet_zone_modules.saturating_mul(2);
+            let span = grid
+                .cols
+                .saturating_add(extra)
+                .max(grid.rows.saturating_add(extra))
+                .max(1);
+            limit / span
         })
         .unwrap_or(4096)
         .clamp(1, 4096);
@@ -1709,9 +1771,9 @@ fn code_properties(
         ui.colored_label(error_color, e.to_string());
     }
     match code.resolve() {
-        Ok(bytes) => match util::code_modules(code, &bytes) {
-            Ok(modules) => {
-                let raster = cprint_render::code::rasterize_code(
+        Ok(bytes) => match util::code_grid(code, &bytes) {
+            Ok(grid) => {
+                let raster = cprint_render::code::rasterize_code_with_symbol(
                     code.symbology,
                     &bytes,
                     code.module_dots.max(1),
@@ -1719,6 +1781,7 @@ fn code_properties(
                     limit,
                     code.qr_ec_level,
                     code.micro_qr_version,
+                    code.data_matrix_symbol,
                 );
                 match raster {
                     Ok(raster) => {
@@ -1729,8 +1792,9 @@ fn code_properties(
                         transform.h = raster.height as f32;
                         ui.label(
                             RichText::new(format!(
-                                "{modules}×{modules} модулей, сторона {} точек; тихая зона {} модуль(ей); максимум {max_dots} точек на модуль",
-                                raster.width, code.quiet_zone_modules
+                                "{}×{} модулей, растр {}×{} точек; тихая зона {} модуль(ей); максимум {max_dots} точек на модуль",
+                                grid.cols, grid.rows, raster.width, raster.height,
+                                code.quiet_zone_modules
                             ))
                             .small()
                             .weak(),
@@ -1879,15 +1943,20 @@ fn image_properties(
             ..
         } => 4,
     };
-    egui::ComboBox::from_id_salt("quant_kind")
-        .selected_text(quant.label())
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut kind_idx, 0, "Порог");
-            ui.selectable_value(&mut kind_idx, 1, "Floyd–Steinberg");
-            ui.selectable_value(&mut kind_idx, 2, "Atkinson");
-            ui.selectable_value(&mut kind_idx, 3, "Bayer 4×4");
-            ui.selectable_value(&mut kind_idx, 4, "Bayer 8×8");
-        });
+    ui.horizontal(|ui| {
+        let method_caption = ui.label("Метод:");
+        egui::ComboBox::from_id_salt("quant_kind")
+            .selected_text(quant.label())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut kind_idx, 0, "Порог");
+                ui.selectable_value(&mut kind_idx, 1, "Floyd–Steinberg");
+                ui.selectable_value(&mut kind_idx, 2, "Atkinson");
+                ui.selectable_value(&mut kind_idx, 3, "Bayer 4×4");
+                ui.selectable_value(&mut kind_idx, 4, "Bayer 8×8");
+            })
+            .response
+            .labelled_by(method_caption.id);
+    });
     let current_idx = match quant {
         QuantSettings::Threshold { .. } => 0,
         QuantSettings::FloydSteinberg { .. } => 1,
@@ -2040,12 +2109,15 @@ fn text_properties(
     edit_key: &mut Option<CoalesceKey>,
 ) {
     ui.label(RichText::new("Текст").strong());
-    let resp = ui.add(
-        egui::TextEdit::multiline(&mut text.content)
-            .desired_rows(5)
-            .desired_width(f32::INFINITY)
-            .hint_text("Введите текст…"),
-    );
+    let content_caption = ui.label("Содержимое:");
+    let resp = ui
+        .add(
+            egui::TextEdit::multiline(&mut text.content)
+                .desired_rows(5)
+                .desired_width(f32::INFINITY)
+                .hint_text("Введите текст…"),
+        )
+        .labelled_by(content_caption.id);
     if resp.changed() {
         *edited = true;
         *edit_key = Some(CoalesceKey::new(Some(id), "text-content"));
@@ -2512,5 +2584,55 @@ mod tests {
         assert_eq!(hint_kind(true, "подсказка"), HintKind::Enabled);
         assert_eq!(hint_kind(false, "подсказка"), HintKind::Disabled);
         assert_eq!(hint_kind(false, ""), HintKind::None);
+    }
+
+    #[test]
+    fn data_matrix_symbol_rows_are_scoped_to_data_matrix() {
+        let items = data_matrix_symbol_items();
+        assert_eq!(items.len(), 7);
+        assert_eq!(items[0].0, DataMatrixSymbol::Square);
+        assert_eq!(items[0].1, "Квадрат (авто)");
+        for (symbol, label, enabled, _) in items {
+            assert!(enabled);
+            assert_eq!(label, symbol.label());
+        }
+        // The shape row is guarded by symbology in code_properties; QR and
+        // Micro QR keep their own option rows and ignore this field entirely.
+        let mut code = CodeObject {
+            symbology: CodeSymbology::Qr,
+            data_matrix_symbol: DataMatrixSymbol::Rect8x18,
+            ..Default::default()
+        };
+        assert!(code.settings_error().is_none());
+        code.symbology = CodeSymbology::MicroQr;
+        assert!(code.settings_error().is_none());
+    }
+
+    #[test]
+    fn property_captions_are_capitalized_and_unique() {
+        use cprint_doc::CodePrefix;
+        for (raw, expected) in [
+            ("имя", "Имя:"),
+            ("адрес", "Адрес:"),
+            ("SSID", "SSID:"),
+            ("номер", "Номер:"),
+            ("URL", "URL:"),
+            ("данные", "Данные:"),
+        ] {
+            assert_eq!(caption(raw), expected);
+        }
+        for prefix in [
+            CodePrefix::None,
+            CodePrefix::VCard,
+            CodePrefix::Mailto,
+            CodePrefix::Wifi,
+            CodePrefix::Tel,
+            CodePrefix::Url,
+        ] {
+            let primary = caption(prefix.primary_label());
+            for (_, label, _) in prefix.fields() {
+                assert_ne!(primary, caption(label), "{prefix:?}");
+            }
+        }
     }
 }

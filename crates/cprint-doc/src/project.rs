@@ -273,6 +273,7 @@ mod code_roundtrip {
             quiet_zone_modules: 2,
             qr_ec_level: crate::QrEcLevel::Q,
             micro_qr_version: crate::MicroQrVersion::M3,
+            data_matrix_symbol: crate::DataMatrixSymbol::Rect12x36,
         };
         doc.add_object(SceneObject::new(
             0,
@@ -308,7 +309,23 @@ mod code_roundtrip {
         assert_eq!(code.prefix, CodePrefix::None);
         assert_eq!(code.qr_ec_level, crate::QrEcLevel::M);
         assert_eq!(code.micro_qr_version, crate::MicroQrVersion::Auto);
+        assert_eq!(code.data_matrix_symbol, crate::DataMatrixSymbol::Square);
         assert!(code.bytes.is_empty());
+    }
+
+    #[test]
+    fn old_code_json_is_written_back_without_the_new_key() {
+        let mut doc: Document = serde_json::from_str(
+            r#"{"format_version":1,"paper_profile_id":"paper-57","canvas_height_dots":960,"assets":{},"objects":[{"id":1,"name":"Код","visible":true,"locked":false,"transform":{"x":0.0,"y":0.0,"w":90.0,"h":90.0,"rotation_deg":0.0,"flip_h":false,"flip_v":false},"kind":"code","input":"CAFE"}],"next_object_id":2,"next_asset_id":1}"#,
+        )
+        .unwrap();
+        let json = String::from_utf8(serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        assert!(!json.contains("data_matrix_symbol"), "{json}");
+        if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+            code.data_matrix_symbol = crate::DataMatrixSymbol::Rect16x48;
+        }
+        let json = String::from_utf8(serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        assert!(json.contains("\"data_matrix_symbol\": \"rect16x48\""));
     }
 
     #[test]

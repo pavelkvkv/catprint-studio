@@ -9,7 +9,7 @@ use crate::effects::apply_effects;
 use crate::error::RenderError;
 use crate::gray::GrayImage;
 use crate::pack::{mask_bits, pack_raster};
-use crate::resize::{resize_gray, transform_gray, ResizeMode};
+use crate::resize::{resize_gray, transform_gray, transform_gray_swapped, ResizeMode};
 use crate::shape;
 use crate::text::FontBook;
 
@@ -261,7 +261,7 @@ impl Renderer {
                         });
                         continue;
                     }
-                    let raster = match crate::code::rasterize_code(
+                    let raster = match crate::code::rasterize_code_with_symbol(
                         code.symbology,
                         &bytes,
                         code.module_dots.max(1),
@@ -269,6 +269,7 @@ impl Renderer {
                         head.min(height),
                         code.qr_ec_level,
                         code.micro_qr_version,
+                        code.data_matrix_symbol,
                     ) {
                         Ok(raster) => raster,
                         Err(_) => {
@@ -422,7 +423,7 @@ impl Renderer {
         warnings: &mut Vec<RenderWarning>,
     ) -> Result<bool, RenderError> {
         let local = source.clone();
-        let (target_w, target_h) = if pix_to_pix {
+        let (frame_w, frame_h) = if pix_to_pix {
             (local.width, local.height)
         } else {
             (
@@ -430,9 +431,20 @@ impl Renderer {
                 object.transform.h.round().max(1.0) as u32,
             )
         };
+        // A 90°/270° turn makes the axis-aligned frame swap its sides. Codes
+        // and pix-to-pix art must keep every module, so render into that
+        // swapped frame instead of clipping the rotated raster.
+        let turn = object.transform.rotation_deg.rem_euclid(360.0);
+        let quarter_turn =
+            pix_to_pix && ((turn - 90.0).abs() < 1e-3 || (turn - 270.0).abs() < 1e-3);
+        let (target_w, target_h) = if quarter_turn {
+            (frame_h, frame_w)
+        } else {
+            (frame_w, frame_h)
+        };
         if !pix_to_pix && source.width > 0 && source.height > 0 {
             let factor =
-                (target_w as f32 / source.width as f32).max(target_h as f32 / source.height as f32);
+                (frame_w as f32 / source.width as f32).max(frame_h as f32 / source.height as f32);
             if factor > 2.0 {
                 if let ObjectKind::Image { asset_id, .. } = &object.kind {
                     warnings.push(RenderWarning::StrongUpscale {
@@ -443,19 +455,32 @@ impl Renderer {
             }
         }
         let resized = if pix_to_pix || nearest {
-            resize_gray(&local, target_w, target_h, ResizeMode::Nearest)
-        } else if target_w < local.width || target_h < local.height {
-            resize_gray(&local, target_w, target_h, ResizeMode::Area)
+            resize_gray(&local, frame_w, frame_h, ResizeMode::Nearest)
+        } else if frame_w < local.width || frame_h < local.height {
+            resize_gray(&local, frame_w, frame_h, ResizeMode::Area)
         } else {
-            resize_gray(&local, target_w, target_h, ResizeMode::Bilinear)
+            resize_gray(&local, frame_w, frame_h, ResizeMode::Bilinear)
         };
-        let mut transformed =
-            transform_gray(&resized, target_w, target_h, &object.transform, pix_to_pix);
+        let mut transformed = if quarter_turn {
+            transform_gray_swapped(&resized, target_w, target_h, &object.transform, pix_to_pix)
+        } else {
+            transform_gray(&resized, frame_w, frame_h, &object.transform, pix_to_pix)
+        };
         // Tonal effects are applied after geometry (spec §5 order).
         apply_effects(&mut transformed, effects);
         let bit_stride = bytes_per_row(target_w);
-        let x0 = object.transform.x.round() as i32;
-        let y0 = object.transform.y.round() as i32;
+        // The swapped frame shares the unrotated centre, so its top-left
+        // corner moves by half the difference between the sides.
+        let (origin_x, origin_y) = if quarter_turn {
+            (
+                object.transform.x + (frame_w as f32 - frame_h as f32) * 0.5,
+                object.transform.y + (frame_h as f32 - frame_w as f32) * 0.5,
+            )
+        } else {
+            (object.transform.x, object.transform.y)
+        };
+        let x0 = origin_x.round() as i32;
+        let y0 = origin_y.round() as i32;
         let bits = quantize_at(&transformed, quant, x0, y0);
         let ink_outside = packed_ink_outside(
             &bits,
@@ -1270,6 +1295,74 @@ mod code_render_tests {
             "a valid code must not produce a warning"
         );
         assert!(out.original.data.contains(&0));
+    }
+
+    #[test]
+    fn rectangular_data_matrix_reaches_the_shared_packaging_pipeline() {
+        let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+        if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+            code.data_matrix_symbol = cprint_doc::DataMatrixSymbol::Rect8x18;
+        }
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(!out.packed.is_empty());
+        assert!(raster_is_valid(&out.packed, 384, 256));
+        assert!(!out
+            .warnings
+            .iter()
+            .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+        let raster = crate::code::rasterize_code_with_symbol(
+            cprint_doc::CodeSymbology::DataMatrix,
+            b"HELLO",
+            2,
+            1,
+            384,
+            cprint_doc::QrEcLevel::M,
+            cprint_doc::MicroQrVersion::Auto,
+            cprint_doc::DataMatrixSymbol::Rect8x18,
+        )
+        .unwrap();
+        assert!(raster.width > raster.height);
+    }
+
+    #[test]
+    fn quarter_turn_of_a_rectangular_code_keeps_all_modules() {
+        let mut straight = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+        if let ObjectKind::Code(code) = &mut straight.objects[0].kind {
+            code.data_matrix_symbol = cprint_doc::DataMatrixSymbol::Rect8x18;
+        }
+        let base = Renderer::new().render(&straight, &params()).unwrap();
+        let ink = |out: &RenderOutput| out.packed.data.iter().map(|b| b.count_ones()).sum::<u32>();
+        let ink_base = ink(&base);
+        assert!(ink_base > 0);
+
+        for angle in [90.0, 270.0] {
+            let mut rotated = straight.clone();
+            rotated.objects[0].transform.rotation_deg = angle;
+            let out = Renderer::new().render(&rotated, &params()).unwrap();
+            assert!(!out
+                .warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+            assert_eq!(ink(&out), ink_base, "{angle}° must not clip modules");
+            let mut min_x = u32::MAX;
+            let mut max_x = 0;
+            let mut min_y = u32::MAX;
+            let mut max_y = 0;
+            for y in 0..out.original.height {
+                for x in 0..out.original.width {
+                    if out.original.get(x as i32, y as i32) == 0 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(
+                max_y - min_y > max_x - min_x,
+                "{angle}° raster must be taller than wide"
+            );
+        }
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cprint_doc::{
-    CoalesceKey, CodeObject, Document, ObjectKind, QuantSettings, SceneObject, ShapeObject,
-    TextObject, Transform,
+    CoalesceKey, CodeObject, Document, ModuleGrid, ObjectKind, QuantSettings, SceneObject,
+    ShapeObject, TextObject, Transform,
 };
 use cprint_render::{
     pack_raster, stagger_gray, stagger_paper_bits, stagger_preview_allowed, unpack_paper_bits,
@@ -1033,14 +1033,14 @@ impl App {
             ..Default::default()
         };
         code.bytes = code.resolve().unwrap_or_default();
-        let modules = util::code_modules(&code, &code.bytes).unwrap_or(10);
-        let side = code.side_dots(modules).unwrap_or(36) as f32;
+        let grid = util::code_grid(&code, &code.bytes).unwrap_or(ModuleGrid::square(10));
+        let (width, height) = code.extent_dots(grid.cols, grid.rows).unwrap_or((36, 36));
         let paper = self.paper_width_dots() as f32;
-        let x = (paper - side) * 0.5;
+        let x = (paper - width as f32) * 0.5;
         let id = self.doc.add_object(SceneObject::new(
             0,
             "Код",
-            Transform::new(x.max(0.0), 40.0, side, side),
+            Transform::new(x.max(0.0), 40.0, width as f32, height as f32),
             ObjectKind::Code(code),
         ));
         self.select_only(id);
@@ -2296,6 +2296,23 @@ mod tests {
         assert!((obj.transform.w - obj.transform.h).abs() < 0.01);
         // 15 modules + 2 quiet modules × 3 dots = 51 dots.
         assert!((obj.transform.w - 51.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn switching_to_rectangular_data_matrix_resyncs_non_square_bounds() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_code();
+        let id = app.primary_selection().unwrap();
+        if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+            code.data_matrix_symbol = cprint_doc::DataMatrixSymbol::Rect8x18;
+        }
+        app.sync_code_bounds(id);
+        let obj = app.doc.object(id).unwrap();
+        // 18×8 modules + two quiet modules × three dots = 60×30 dots.
+        assert!((obj.transform.w - 60.0).abs() < 0.01);
+        assert!((obj.transform.h - 30.0).abs() < 0.01);
     }
 
     #[test]

@@ -13,7 +13,8 @@ pub mod undo;
 
 pub use code::{
     decode_input, expand_prefix, micro_qr_incompatible_ec, CodeInputError, CodeInputFormat,
-    CodeObject, CodePrefix, CodeSymbology, MicroQrVersion, QrCodeOption, QrEcLevel,
+    CodeObject, CodePrefix, CodeSymbology, DataMatrixSymbol, MicroQrVersion, ModuleGrid,
+    QrCodeOption, QrEcLevel,
 };
 pub use document::{
     Document, ImageAsset, DEFAULT_CANVAS_HEIGHT_DOTS, DEFAULT_PAPER_PROFILE_ID, FORMAT_VERSION,

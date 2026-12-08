@@ -107,12 +107,13 @@ pub fn resize_gray(src: &GrayImage, dw: u32, dh: u32, mode: ResizeMode) -> GrayI
 /// Applies an object's flips and rotation with an inverse mapping around the
 /// centre of the destination. `pix_to_pix` selects nearest sampling and integer
 /// centres, which keeps 1 source pixel exactly aligned to `scale` dots.
-pub fn transform_gray(
+fn transform_gray_impl(
     src: &GrayImage,
     dw: u32,
     dh: u32,
     transform: &Transform,
     pix_to_pix: bool,
+    swap_axes: bool,
 ) -> GrayImage {
     let dw = dw.max(1);
     let dh = dh.max(1);
@@ -127,8 +128,18 @@ pub fn transform_gray(
         let dcy = (dh - 1) as f32 * 0.5;
         let scx = (src.width - 1) as f32 * 0.5;
         let scy = (src.height - 1) as f32 * 0.5;
-        let sx_scale = src.width as f32 / dw as f32;
-        let sy_scale = src.height as f32 / dh as f32;
+        // A quarter turn maps the source x axis onto the destination y axis.
+        // Without swapping the scales the long side falls outside the frame.
+        let sx_scale = if swap_axes {
+            src.width as f32 / dh.max(1) as f32
+        } else {
+            src.width as f32 / dw as f32
+        };
+        let sy_scale = if swap_axes {
+            src.height as f32 / dw.max(1) as f32
+        } else {
+            src.height as f32 / dh as f32
+        };
         for y in 0..dh {
             for x in 0..dw {
                 let dx = x as f32 - dcx;
@@ -151,8 +162,16 @@ pub fn transform_gray(
         let dcy = dh as f32 * 0.5;
         let scx = src.width as f32 * 0.5;
         let scy = src.height as f32 * 0.5;
-        let sx_scale = src.width as f32 / dw as f32;
-        let sy_scale = src.height as f32 / dh as f32;
+        let sx_scale = if swap_axes {
+            src.width as f32 / dh.max(1) as f32
+        } else {
+            src.width as f32 / dw as f32
+        };
+        let sy_scale = if swap_axes {
+            src.height as f32 / dw.max(1) as f32
+        } else {
+            src.height as f32 / dh as f32
+        };
         for y in 0..dh {
             for x in 0..dw {
                 let dx = x as f32 + 0.5 - dcx;
@@ -172,6 +191,30 @@ pub fn transform_gray(
         }
     }
     out
+}
+
+/// Rotation inside a same-size frame, as used for images, text and shapes.
+pub fn transform_gray(
+    src: &GrayImage,
+    dw: u32,
+    dh: u32,
+    transform: &Transform,
+    pix_to_pix: bool,
+) -> GrayImage {
+    transform_gray_impl(src, dw, dh, transform, pix_to_pix, false)
+}
+
+/// Quarter-turn rotation into a frame whose sides are swapped, so no module of
+/// a rectangular code is clipped. The caller supplies `dw = src.height` and
+/// `dh = src.width` and positions the swapped frame around the same centre.
+pub fn transform_gray_swapped(
+    src: &GrayImage,
+    dw: u32,
+    dh: u32,
+    transform: &Transform,
+    pix_to_pix: bool,
+) -> GrayImage {
+    transform_gray_impl(src, dw, dh, transform, pix_to_pix, true)
 }
 
 #[cfg(test)]
@@ -275,5 +318,23 @@ mod tests {
         t.rotation_deg = 180.0;
         let rotated = transform_gray(&src, 2, 1, &t, true);
         assert_eq!(rotated.data, vec![255, 0]);
+    }
+
+    #[test]
+    fn quarter_turn_into_a_swapped_frame_keeps_every_source_pixel() {
+        // 4×2 source; no pixel is white, so any white in the result would be
+        // clipping from the old same-size frame.
+        let src = GrayImage::from_raw(4, 2, vec![0, 60, 120, 200, 10, 70, 130, 210]).unwrap();
+        let mut t = Transform::new(0.0, 0.0, 4.0, 2.0);
+        for (angle, expected) in [
+            (90.0, vec![10, 0, 70, 60, 130, 120, 210, 200]),
+            (270.0, vec![200, 210, 120, 130, 60, 70, 0, 10]),
+        ] {
+            t.rotation_deg = angle;
+            let out = transform_gray_swapped(&src, 2, 4, &t, true);
+            assert_eq!((out.width, out.height), (2, 4), "{angle}°");
+            assert_eq!(out.data, expected, "{angle}° must rotate the right way");
+            assert!(out.data.iter().all(|v| *v != 255));
+        }
     }
 }
