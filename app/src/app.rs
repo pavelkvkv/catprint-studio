@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cprint_doc::{
-    CoalesceKey, Document, ObjectKind, QuantSettings, SceneObject, ShapeObject, TextObject,
-    Transform,
+    CoalesceKey, CodeObject, Document, ObjectKind, QuantSettings, SceneObject, ShapeObject,
+    TextObject, Transform,
 };
 use cprint_render::{
     pack_raster, stagger_gray, stagger_paper_bits, stagger_preview_allowed, unpack_paper_bits,
@@ -1024,6 +1024,28 @@ impl App {
         ));
         self.select_only(id);
         self.record_edit(None);
+    }
+
+    /// Creates a square DataMatrix object with a valid default payload.
+    pub fn add_code(&mut self) {
+        let mut code = CodeObject {
+            input: "HELLO".into(),
+            ..Default::default()
+        };
+        code.bytes = code.resolve().unwrap_or_default();
+        let modules = util::code_modules(&code, &code.bytes).unwrap_or(10);
+        let side = code.side_dots(modules).unwrap_or(36) as f32;
+        let paper = self.paper_width_dots() as f32;
+        let x = (paper - side) * 0.5;
+        let id = self.doc.add_object(SceneObject::new(
+            0,
+            "Код",
+            Transform::new(x.max(0.0), 40.0, side, side),
+            ObjectKind::Code(code),
+        ));
+        self.select_only(id);
+        self.record_edit(None);
+        self.focus_text_request = true;
     }
 
     // ==================================================================
@@ -2236,5 +2258,43 @@ mod tests {
             app.rendered_height_dots, new_h,
             "raster must reflect the same-frame edit"
         );
+    }
+
+    #[test]
+    fn add_code_creates_a_selected_square_object_with_valid_bytes() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let before = app.doc.objects.len();
+        app.add_code();
+        assert_eq!(app.doc.objects.len(), before + 1);
+        let id = app.primary_selection().expect("new code is selected");
+        let obj = app.doc.object(id).expect("code object exists");
+        assert!((obj.transform.w - obj.transform.h).abs() < 0.01);
+        let ObjectKind::Code(code) = &obj.kind else {
+            panic!("expected a code object");
+        };
+        assert!(!code.bytes.is_empty());
+        assert!(code.resolve().is_ok());
+        assert_eq!(code.module_dots, 3);
+    }
+
+    #[test]
+    fn switching_symbology_resyncs_the_square_bounds() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_code();
+        let id = app.primary_selection().unwrap();
+        if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+            code.symbology = cprint_doc::CodeSymbology::MicroQr;
+            code.micro_qr_version = cprint_doc::MicroQrVersion::M3;
+            code.qr_ec_level = cprint_doc::QrEcLevel::L;
+        }
+        app.sync_code_bounds(id);
+        let obj = app.doc.object(id).unwrap();
+        assert!((obj.transform.w - obj.transform.h).abs() < 0.01);
+        // 15 modules + 2 quiet modules × 3 dots = 51 dots.
+        assert!((obj.transform.w - 51.0).abs() < 0.01);
     }
 }

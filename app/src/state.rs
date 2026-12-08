@@ -449,6 +449,28 @@ impl App {
         }
     }
 
+    /// Re-measures a code object: one module is a whole number of printer
+    /// dots, so the square side is derived from the symbol, never stretched.
+    pub fn sync_code_bounds(&mut self, id: ObjectId) {
+        let Some(obj) = self.doc.object(id) else {
+            return;
+        };
+        let ObjectKind::Code(code) = &obj.kind else {
+            return;
+        };
+        let bytes = code.resolve().unwrap_or_else(|_| code.bytes.clone());
+        let Ok(modules) = crate::util::code_modules(code, &bytes) else {
+            return;
+        };
+        let Some(side) = code.side_dots(modules) else {
+            return;
+        };
+        if let Some(obj) = self.doc.object_mut(id) {
+            obj.transform.w = side as f32;
+            obj.transform.h = side as f32;
+        }
+    }
+
     // ------------------------------------------------------------------
     // Geometry / active profile
     // ------------------------------------------------------------------
@@ -659,6 +681,17 @@ impl App {
                     cprint_doc::ObjectKind::Image { .. } => {
                         obj.transform.w *= scale;
                         obj.transform.h *= scale;
+                    }
+                    cprint_doc::ObjectKind::Code(code) => {
+                        // Modules stay an integer number of *printer dots*:
+                        // DPI changes position, not the module grid.
+                        let bytes = code.resolve().unwrap_or_else(|_| code.bytes.clone());
+                        if let Ok(modules) = crate::util::code_modules(code, &bytes) {
+                            if let Some(side) = code.side_dots(modules) {
+                                obj.transform.w = side as f32;
+                                obj.transform.h = side as f32;
+                            }
+                        }
                     }
                 }
             }

@@ -48,12 +48,30 @@ impl Default for RenderParams {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderWarning {
-    ObjectClipped { id: u64, name: String },
-    FontMissing { family: String, fallback: String },
-    StrongUpscale { asset_id: u64, factor: f32 },
-    DenseInk { fraction: f32 },
+    ObjectClipped {
+        id: u64,
+        name: String,
+    },
+    FontMissing {
+        family: String,
+        fallback: String,
+    },
+    StrongUpscale {
+        asset_id: u64,
+        factor: f32,
+    },
+    DenseInk {
+        fraction: f32,
+    },
+    /// The code's draft cannot be encoded; the object was skipped.
+    CodeInvalid {
+        id: u64,
+        name: String,
+    },
     EmptyCanvas,
-    OutputModeUnsupported { mode: String },
+    OutputModeUnsupported {
+        mode: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +236,54 @@ impl Renderer {
                     ink_outside = self.composite_image(
                         object,
                         &scaled,
+                        &effects,
+                        &quant,
+                        true,
+                        true,
+                        &mut original,
+                        &mut ink,
+                        stride,
+                        head,
+                        height,
+                        paper_width,
+                        offset,
+                        &mut warnings,
+                    )?;
+                }
+                ObjectKind::Code(code) => {
+                    // A half-typed draft must not destroy the document: fall
+                    // back to the last valid bytes, then warn and skip.
+                    let bytes = code.resolve().unwrap_or_else(|_| code.bytes.clone());
+                    if bytes.is_empty() {
+                        warnings.push(RenderWarning::CodeInvalid {
+                            id: object.id,
+                            name: doc.display_name(object),
+                        });
+                        continue;
+                    }
+                    let raster = match crate::code::rasterize_code(
+                        code.symbology,
+                        &bytes,
+                        code.module_dots.max(1),
+                        code.quiet_zone_modules,
+                        head.min(height),
+                        code.qr_ec_level,
+                        code.micro_qr_version,
+                    ) {
+                        Ok(raster) => raster,
+                        Err(_) => {
+                            warnings.push(RenderWarning::CodeInvalid {
+                                id: object.id,
+                                name: doc.display_name(object),
+                            });
+                            continue;
+                        }
+                    };
+                    let quant = cprint_doc::QuantSettings::Threshold { threshold: 128 };
+                    let effects = cprint_doc::EffectStack::default();
+                    ink_outside = self.composite_image(
+                        object,
+                        &raster,
                         &effects,
                         &quant,
                         true,
@@ -1152,5 +1218,126 @@ mod paint_tests {
         }
         let out = Renderer::new().render(&doc, &params).unwrap();
         assert!(out.packed.is_empty(), "eraser must clear the stroke");
+    }
+}
+
+#[cfg(test)]
+mod code_render_tests {
+    use super::*;
+    use cprint_doc::{
+        CodeObject, CodeSymbology, Document, MicroQrVersion, QrEcLevel, SceneObject, Transform,
+    };
+
+    fn params() -> RenderParams {
+        RenderParams {
+            head_width_dots: 384,
+            paper_offset_dots: 16,
+            paper_width_dots: 384,
+            height_dots: 256,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
+        }
+    }
+
+    fn doc_with_code(input: &str, bytes: Vec<u8>, module_dots: u32) -> Document {
+        let code = CodeObject {
+            input: input.into(),
+            bytes,
+            module_dots,
+            ..Default::default()
+        };
+        let mut doc = Document::new();
+        doc.add_object(SceneObject::new(
+            1,
+            "Код",
+            Transform::new(20.0, 20.0, 90.0, 90.0),
+            ObjectKind::Code(code),
+        ));
+        doc
+    }
+
+    #[test]
+    fn code_reaches_the_shared_packaging_pipeline() {
+        let doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(!out.packed.is_empty());
+        assert!(raster_is_valid(&out.packed, 384, 256));
+        assert!(
+            !out.warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })),
+            "a valid code must not produce a warning"
+        );
+        assert!(out.original.data.contains(&0));
+    }
+
+    #[test]
+    fn invalid_draft_keeps_last_valid_raster_and_warns_when_no_bytes() {
+        let valid = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+        let first = Renderer::new().render(&valid, &params()).unwrap();
+        let mut invalid = doc_with_code("CAF", b"HELLO".to_vec(), 2);
+        let second = Renderer::new().render(&invalid, &params()).unwrap();
+        // A half-typed draft still prints the last valid bytes, silently.
+        assert_eq!(first.packed.data, second.packed.data);
+        assert!(!second
+            .warnings
+            .iter()
+            .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+        invalid = doc_with_code("", Vec::new(), 2);
+        let empty = Renderer::new().render(&invalid, &params()).unwrap();
+        assert!(empty.packed.is_empty());
+        assert!(empty
+            .warnings
+            .iter()
+            .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+    }
+
+    #[test]
+    fn larger_modules_produce_more_ink() {
+        let small = Renderer::new()
+            .render(&doc_with_code("HELLO", b"HELLO".to_vec(), 1), &params())
+            .unwrap();
+        let large = Renderer::new()
+            .render(&doc_with_code("HELLO", b"HELLO".to_vec(), 3), &params())
+            .unwrap();
+        let ink = |out: &RenderOutput| out.packed.data.iter().map(|b| b.count_ones()).sum::<u32>();
+        assert!(ink(&large) > ink(&small));
+    }
+
+    #[test]
+    fn qr_and_micro_qr_reach_the_shared_packaging_pipeline() {
+        for (symbology, level, version) in [
+            (CodeSymbology::Qr, QrEcLevel::M, MicroQrVersion::Auto),
+            (CodeSymbology::MicroQr, QrEcLevel::L, MicroQrVersion::M3),
+        ] {
+            let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+            if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+                code.symbology = symbology;
+                code.qr_ec_level = level;
+                code.micro_qr_version = version;
+            }
+            let out = Renderer::new().render(&doc, &params()).unwrap();
+            assert!(!out.packed.is_empty(), "{symbology:?} must produce ink");
+            assert!(raster_is_valid(&out.packed, 384, 256));
+            assert!(!out
+                .warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+        }
+    }
+
+    #[test]
+    fn reserved_symbologies_warn_without_panicking() {
+        let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+        if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+            code.symbology = CodeSymbology::Code128;
+        }
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(out.packed.is_empty());
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
     }
 }

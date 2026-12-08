@@ -1,7 +1,17 @@
 //! Small unit/format helpers shared by the UI.
 
-use cprint_doc::PackedRaster;
-use cprint_render::GrayImage;
+use cprint_doc::{CodeObject, PackedRaster};
+use cprint_render::{code_modules as render_code_modules, GrayImage, RenderError};
+
+/// Module count for the code's current symbology and QR settings.
+pub fn code_modules(code: &CodeObject, bytes: &[u8]) -> Result<u32, RenderError> {
+    render_code_modules(
+        code.symbology,
+        bytes,
+        code.qr_ec_level,
+        code.micro_qr_version,
+    )
+}
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
 pub fn dots_per_mm(dpi: f32) -> f32 {

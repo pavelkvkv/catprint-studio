@@ -516,6 +516,9 @@ fn format_warning(w: &RenderWarning) -> String {
             "Очень тёмная область ({:.0}% заполнения) — риск перегрева головки",
             fraction * 100.0
         ),
+        RenderWarning::CodeInvalid { name, .. } => {
+            format!("Код «{name}» не печатается: данные или размер не подходят")
+        }
         RenderWarning::EmptyCanvas => "Холст пуст — печатать нечего".into(),
         RenderWarning::OutputModeUnsupported { mode } => {
             format!("Режим вывода «{mode}» не поддерживается прошивкой — будет BW")

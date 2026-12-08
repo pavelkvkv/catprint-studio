@@ -1,0 +1,465 @@
+//! Machine-readable codes as crisp grayscale rasters.
+//!
+//! `datamatrix` produces ECC-200 grids and `qrcode` produces QR / Micro QR
+//! grids from raw bytes. Both are converted into one private module bitmap,
+//! then expanded into `N × N` blocks of printer dots plus a quiet zone. Values
+//! are strictly 0/255: preview antialiasing, dithering and tonal effects must
+//! never touch a code. Code 128 / Aztec are reserved for a later stage.
+
+use cprint_doc::{CodeSymbology, MicroQrVersion, QrEcLevel};
+use datamatrix::{DataMatrix, SymbolList};
+use qrcode::{bits::Bits, EcLevel, QrCode, Version};
+use qrcode_generator::micro::{
+    Encoder as MicroEncoder, ErrorCorrection as MicroEc, Version as MicroVersionCode,
+};
+
+use crate::error::RenderError;
+use crate::gray::GrayImage;
+
+/// Upper bound on a code side in printer dots. Larger values are rejected
+/// before allocation: `GrayImage::new_white` has no overflow guard.
+const MAX_CODE_SIDE_DOTS: u32 = 4096;
+
+/// Square module grid, row-major. `true` is a dark (ink) module.
+struct ModuleBitmap {
+    width: u32,
+    dark: Vec<bool>,
+}
+
+impl ModuleBitmap {
+    fn new(width: usize, dark: Vec<bool>) -> Result<Self, RenderError> {
+        if width == 0 || dark.len() != width.saturating_mul(width) {
+            return Err(RenderError::BadParams("неверная матрица кода".into()));
+        }
+        Ok(Self {
+            width: width as u32,
+            dark,
+        })
+    }
+}
+
+fn qr_ec(level: QrEcLevel) -> EcLevel {
+    match level {
+        QrEcLevel::L => EcLevel::L,
+        QrEcLevel::M => EcLevel::M,
+        QrEcLevel::Q => EcLevel::Q,
+        QrEcLevel::H => EcLevel::H,
+    }
+}
+
+fn from_qr(code: &QrCode) -> Result<ModuleBitmap, RenderError> {
+    let width = code.width();
+    let dark = code
+        .to_colors()
+        .into_iter()
+        .map(|c| c == qrcode::Color::Dark)
+        .collect();
+    ModuleBitmap::new(width, dark)
+}
+
+fn data_matrix_bitmap(bytes: &[u8]) -> Result<ModuleBitmap, RenderError> {
+    if bytes.is_empty() {
+        return Err(RenderError::BadParams("пустые данные кода".into()));
+    }
+    // `SymbolList::default()` also contains rectangular ISO symbols.
+    let code = DataMatrix::encode(bytes, SymbolList::default().enforce_square())
+        .map_err(|e| RenderError::Code(format!("DataMatrix: {e:?}")))?;
+    let bitmap = code.bitmap();
+    if bitmap.width() == 0 || bitmap.width() != bitmap.height() {
+        return Err(RenderError::BadParams(
+            "символ DataMatrix не квадратный".into(),
+        ));
+    }
+    ModuleBitmap::new(bitmap.width(), bitmap.bits().to_vec())
+}
+
+fn qr_bitmap(bytes: &[u8], level: QrEcLevel) -> Result<ModuleBitmap, RenderError> {
+    if bytes.is_empty() {
+        return Err(RenderError::BadParams("пустые данные кода".into()));
+    }
+    let ec = qr_ec(level);
+    let mut last_error = None;
+    // Byte mode keeps the payload byte-for-byte: the high-level constructors
+    // would re-segment it and could change what a scanner reads back.
+    for version in 1..=40 {
+        let mut bits = Bits::new(Version::Normal(version));
+        if let Err(e) = bits.push_byte_data(bytes) {
+            last_error = Some(e);
+            continue;
+        }
+        if let Err(e) = bits.push_terminator(ec) {
+            last_error = Some(e);
+            continue;
+        }
+        match QrCode::with_bits(bits, ec) {
+            Ok(code) => return from_qr(&code),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(RenderError::Code(format!(
+        "QR: данные не помещаются ({last_error:?})"
+    )))
+}
+
+fn micro_qr_bitmap(
+    bytes: &[u8],
+    requested: MicroQrVersion,
+    level: QrEcLevel,
+) -> Result<ModuleBitmap, RenderError> {
+    if bytes.is_empty() {
+        return Err(RenderError::BadParams("пустые данные кода".into()));
+    }
+    if level == QrEcLevel::H {
+        return Err(RenderError::Code("H недоступен для микро-QR".into()));
+    }
+    // `qrcode` cannot encode byte mode into Micro QR; this encoder can, and
+    // optimizes numeric/alphanumeric/byte segments per version.
+    let ec = match (requested, level) {
+        (MicroQrVersion::M1, _) => MicroEc::DetectionOnly,
+        (_, QrEcLevel::L) => MicroEc::Low,
+        (_, QrEcLevel::M) => MicroEc::Medium,
+        (_, QrEcLevel::Q) => MicroEc::Quartile,
+        (_, QrEcLevel::H) => unreachable!(),
+    };
+    // The library would otherwise silently upgrade L → M/Q, which would not
+    // match the level shown in the properties panel.
+    let mut encoder = MicroEncoder::new(ec).boost_error_correction(false);
+    if let Some(version) = requested.number() {
+        let version = match version {
+            1 => MicroVersionCode::M1,
+            2 => MicroVersionCode::M2,
+            3 => MicroVersionCode::M3,
+            _ => MicroVersionCode::M4,
+        };
+        encoder = encoder.version(version);
+    }
+    let symbol = encoder
+        .encode_bytes(bytes)
+        .map_err(|e| RenderError::Code(format!("микро-QR: {e:?}")))?;
+    ModuleBitmap::new(symbol.width(), symbol.modules().to_vec())
+}
+
+fn bitmap_for(
+    symbology: CodeSymbology,
+    bytes: &[u8],
+    level: QrEcLevel,
+    micro_version: MicroQrVersion,
+) -> Result<ModuleBitmap, RenderError> {
+    match symbology {
+        CodeSymbology::DataMatrix => data_matrix_bitmap(bytes),
+        CodeSymbology::Qr => qr_bitmap(bytes, level),
+        CodeSymbology::MicroQr => micro_qr_bitmap(bytes, micro_version, level),
+        CodeSymbology::Code128 | CodeSymbology::Aztec => Err(RenderError::Code(format!(
+            "{} пока не поддерживается",
+            symbology.label()
+        ))),
+    }
+}
+
+/// Number of modules per side of the square symbol for these settings.
+pub fn code_modules(
+    symbology: CodeSymbology,
+    bytes: &[u8],
+    level: QrEcLevel,
+    micro_version: MicroQrVersion,
+) -> Result<u32, RenderError> {
+    Ok(bitmap_for(symbology, bytes, level, micro_version)?.width)
+}
+
+/// Backwards-compatible helper used by the DataMatrix-only paths.
+pub fn data_matrix_modules(bytes: &[u8]) -> Result<u32, RenderError> {
+    code_modules(
+        CodeSymbology::DataMatrix,
+        bytes,
+        QrEcLevel::M,
+        MicroQrVersion::Auto,
+    )
+}
+
+/// Expands a module grid into printer dots, including `quiet_zone_modules`
+/// white modules on every side. `max_side_dots` is usually `min(head, height)`.
+fn rasterize_modules(
+    bitmap: &ModuleBitmap,
+    module_dots: u32,
+    quiet_zone_modules: u32,
+    max_side_dots: u32,
+) -> Result<GrayImage, RenderError> {
+    if module_dots == 0 {
+        return Err(RenderError::BadParams(
+            "модуль должен быть не менее 1 точки".into(),
+        ));
+    }
+    if quiet_zone_modules > 8 {
+        return Err(RenderError::BadParams("тихая зона более 8 модулей".into()));
+    }
+    let modules = bitmap.width;
+    let quiet = quiet_zone_modules;
+    let side_modules = modules
+        .checked_add(
+            quiet
+                .checked_mul(2)
+                .ok_or_else(|| RenderError::BadParams("переполнение стороны в модулях".into()))?,
+        )
+        .ok_or_else(|| RenderError::BadParams("переполнение стороны в модулях".into()))?;
+    let side_dots = side_modules
+        .checked_mul(module_dots)
+        .ok_or_else(|| RenderError::BadParams("переполнение стороны в точках".into()))?;
+    let limit = max_side_dots.min(MAX_CODE_SIDE_DOTS);
+    if side_dots == 0 || side_dots > limit {
+        return Err(RenderError::BadParams(format!(
+            "сторона кода {side_dots} точек больше допустимых {limit}"
+        )));
+    }
+    let side = side_dots as usize;
+    side.checked_mul(side)
+        .ok_or_else(|| RenderError::BadParams("переполнение буфера растра".into()))?;
+
+    let mut img = GrayImage::new_white(side_dots, side_dots);
+    let scale = module_dots as usize;
+    let off = quiet as usize * scale;
+    for (i, &dark) in bitmap.dark.iter().enumerate() {
+        if !dark {
+            continue;
+        }
+        let mx = (i % bitmap.width as usize) * scale + off;
+        let my = (i / bitmap.width as usize) * scale + off;
+        for dy in 0..scale {
+            let start = (my + dy) * side + mx;
+            img.data[start..start + scale].fill(0);
+        }
+    }
+    Ok(img)
+}
+
+/// Encodes and rasterizes any supported symbology with the shared module grid.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_code(
+    symbology: CodeSymbology,
+    bytes: &[u8],
+    module_dots: u32,
+    quiet_zone_modules: u32,
+    max_side_dots: u32,
+    level: QrEcLevel,
+    micro_version: MicroQrVersion,
+) -> Result<GrayImage, RenderError> {
+    let bitmap = bitmap_for(symbology, bytes, level, micro_version)?;
+    rasterize_modules(&bitmap, module_dots, quiet_zone_modules, max_side_dots)
+}
+
+/// Backwards-compatible DataMatrix entry point used by tests and docs.
+pub fn rasterize_data_matrix(
+    bytes: &[u8],
+    module_dots: u32,
+    quiet_zone_modules: u32,
+    max_side_dots: u32,
+) -> Result<GrayImage, RenderError> {
+    rasterize_code(
+        CodeSymbology::DataMatrix,
+        bytes,
+        module_dots,
+        quiet_zone_modules,
+        max_side_dots,
+        QrEcLevel::M,
+        MicroQrVersion::Auto,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modules_are_always_square_for_various_payload_lengths() {
+        for len in [1, 8, 24, 64, 128, 256] {
+            let bytes = vec![b'A'; len];
+            let modules = data_matrix_modules(&bytes).unwrap();
+            assert!(modules >= 10 && modules.is_multiple_of(2));
+        }
+        assert!(data_matrix_modules(&[]).is_err());
+    }
+
+    #[test]
+    fn raster_has_quiet_zone_and_uniform_module_blocks() {
+        let bytes = b"HELLO";
+        let modules = data_matrix_modules(bytes).unwrap();
+        let dot = 3u32;
+        let quiet = 2u32;
+        let img = rasterize_data_matrix(bytes, dot, quiet, 512).unwrap();
+        let side = (modules + 2 * quiet) * dot;
+        assert_eq!((img.width, img.height), (side, side));
+        assert!(img.data.iter().all(|v| *v == 0 || *v == 255));
+
+        let border = (quiet * dot) as usize;
+        for y in 0..border {
+            for x in 0..side as usize {
+                assert_eq!(img.data[y * side as usize + x], 255);
+                assert_eq!(img.data[x * side as usize + y], 255);
+            }
+        }
+        let bitmap = data_matrix_bitmap(bytes).unwrap();
+        for (my, row) in bitmap.dark.chunks(bitmap.width as usize).enumerate() {
+            for (mx, &dark) in row.iter().enumerate() {
+                let x0 = (quiet as usize + mx) * dot as usize;
+                let y0 = (quiet as usize + my) * dot as usize;
+                let color = img.data[y0 * side as usize + x0];
+                for dy in 0..dot as usize {
+                    for dx in 0..dot as usize {
+                        assert_eq!(
+                            img.data[(y0 + dy) * side as usize + x0 + dx],
+                            color,
+                            "module {mx},{my} is not uniform"
+                        );
+                    }
+                }
+                assert_eq!(color, if dark { 0 } else { 255 });
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_module_dots_and_tiny_canvas_are_rejected() {
+        let bytes = b"HELLO";
+        assert!(rasterize_data_matrix(bytes, 0, 1, 384).is_err());
+        assert!(rasterize_data_matrix(bytes, 3, 9, 384).is_err());
+        assert!(rasterize_data_matrix(bytes, 1000, 1, 384).is_err());
+        assert!(rasterize_data_matrix(bytes, 1, 1, 8).is_err());
+    }
+
+    #[test]
+    fn encoded_pixels_decode_back_to_the_same_bytes() {
+        let bytes = b"Hello, DataMatrix!";
+        let bitmap = data_matrix_bitmap(bytes).unwrap();
+        let decoded = DataMatrix::decode(&bitmap.dark, bitmap.width as usize).unwrap();
+        assert_eq!(decoded, bytes);
+    }
+
+    #[test]
+    fn qr_and_micro_qr_use_the_expected_module_counts() {
+        let bytes = b"HELLO";
+        assert_eq!(
+            code_modules(CodeSymbology::Qr, bytes, QrEcLevel::M, MicroQrVersion::Auto).unwrap(),
+            21
+        );
+        for (version, side) in [
+            (MicroQrVersion::M2, 13),
+            (MicroQrVersion::M3, 15),
+            (MicroQrVersion::M4, 17),
+        ] {
+            assert_eq!(
+                code_modules(CodeSymbology::MicroQr, bytes, QrEcLevel::L, version).unwrap(),
+                side
+            );
+        }
+        // M1 is numeric-only; byte payloads must be rejected, digits accepted.
+        assert!(code_modules(
+            CodeSymbology::MicroQr,
+            bytes,
+            QrEcLevel::L,
+            MicroQrVersion::M1
+        )
+        .is_err());
+        assert_eq!(
+            code_modules(
+                CodeSymbology::MicroQr,
+                b"12345",
+                QrEcLevel::L,
+                MicroQrVersion::M1
+            )
+            .unwrap(),
+            11
+        );
+        assert!(code_modules(
+            CodeSymbology::MicroQr,
+            bytes,
+            QrEcLevel::H,
+            MicroQrVersion::Auto
+        )
+        .is_err());
+        assert!(code_modules(
+            CodeSymbology::Code128,
+            bytes,
+            QrEcLevel::M,
+            MicroQrVersion::Auto
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn qr_rasters_are_black_and_white_with_uniform_blocks() {
+        for (symbology, level, version) in [
+            (CodeSymbology::Qr, QrEcLevel::M, MicroQrVersion::Auto),
+            (CodeSymbology::MicroQr, QrEcLevel::L, MicroQrVersion::M3),
+        ] {
+            let img = rasterize_code(symbology, b"HELLO", 2, 1, 256, level, version).unwrap();
+            assert_eq!(img.width, img.height);
+            assert!(img.data.iter().all(|v| *v == 0 || *v == 255));
+            let side = img.width as usize;
+            let border = 2usize; // one quiet module × two dots
+            for y in 0..border {
+                for x in 0..side {
+                    assert_eq!(img.data[y * side + x], 255);
+                    assert_eq!(img.data[x * side + y], 255);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod datamatrix_golden {
+    use super::*;
+
+    /// Frozen ECC-200 module pattern for "HELLO" with a one-module quiet zone.
+    /// A change here must be deliberate: it changes what the printer receives.
+    #[test]
+    fn known_payload_has_a_stable_raster() {
+        let img = rasterize_data_matrix(b"HELLO", 1, 1, 64).unwrap();
+        let hex: String = img.data.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(img.width, 14);
+        assert_eq!(img.height, 14);
+        assert_eq!(
+            hex,
+            "ffffffffffffffffffffffffffffff00ff00ff00ff00ff00ff00ffffff00ff0000ff00ffff00ff0000ffff00ffffffff0000ff00ffffffffff000000ffff00ffff00ffff00ffff0000ffffffffff00ff0000ffffff0000ffffff00ffffffff0000ffff0000ffffffffff00ff00ffffffff0000ff00ffff00ff00000000ffff000000ff00ff0000ffff00ffffff00ff00ff0000ff000000ff00ffff00ffff00ff00ff0000ff00ffffff000000000000000000000000ffffffffffffffffffffffffffffff"
+        );
+    }
+
+    #[test]
+    fn qr_and_micro_qr_have_stable_rasters() {
+        let qr = rasterize_code(
+            CodeSymbology::Qr,
+            b"HELLO",
+            1,
+            1,
+            64,
+            QrEcLevel::M,
+            MicroQrVersion::Auto,
+        )
+        .unwrap();
+        let micro = rasterize_code(
+            CodeSymbology::MicroQr,
+            b"HELLO",
+            1,
+            1,
+            64,
+            QrEcLevel::L,
+            MicroQrVersion::M3,
+        )
+        .unwrap();
+        assert_eq!((qr.width, qr.height), (23, 23));
+        assert_eq!((micro.width, micro.height), (17, 17));
+        let signature = |img: &GrayImage| -> String {
+            img.data
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            signature(&qr),
+            "ffffffffffffffffffffffffffffffffffffffffffffffff00000000000000ff00ffff00ffff00000000000000ffff00ffffffffff00ff00000000ffff00ffffffffff00ffff00ff000000ff00ffffff00ff00ff00ff000000ff00ffff00ff000000ff00ff00ff00ff00ff00ff000000ff00ffff00ff000000ff00ffffffff00ffff00ff000000ff00ffff00ffffffffff00ffffffff0000ff00ffffffffff00ffff00000000000000ff00ff00ff00ff00000000000000ffffffffffffffffffff00ffff0000ffffffffffffffffffff00ff0000ff000000ff00ff0000ff00ffff00ff0000ffffff0000ff0000ff00ff000000000000ffff0000ffffffff00ffffff00ff00ffff00ff00ffffffffffffff0000ffff00ff0000ffffff00ffffff00ffff00000000ff00ffffffff00ff000000000000ffffff00ffff00ffff00ff00ffffffffffffffffffff00000000ffff00ffffff00ff00ffff00000000000000ff00ffff0000ffff00ffffffffffffff00ffffffffff00ff00ff00ffffffff0000000000ffffff00ff000000ff00ffffffffff000000000000ff0000ffff00ff000000ff00ff00ff0000ffff00ff00000000ffffff00ff000000ff00ff0000ffff00ff0000ffff00ffffffff00ffffffffff00ffffff00ffff00ff0000ffffff00ffff00000000000000ff00ff00ffff00ff00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        );
+        assert_eq!(
+            signature(&micro),
+            "ffffffffffffffffffffffffffffffffffff00000000000000ff00ff00ff00ff00ffff00ffffffffff00ffffffff00ffff00ffff00ff000000ff00ffff000000ffff00ffff00ff000000ff00ffff00ffffffffffffff00ff000000ff00ff0000000000ffffffff00ffffffffff00ff0000ffffff0000ffff00000000000000ff000000000000ffffffffffffffffffffff00ffffffff00ffffff00000000ff0000ffffffff0000ff00ffffffffff00ffffffff00ff00ffffffffffff00ff0000ff000000ffffff000000ffffffff0000ffffff00ffff00ff000000ffffff00ff00ffff0000ffff000000ffff00ffffffff000000ffff00ff00ff000000ffffff0000ffff00ff00000000000000ff00ffffffffffffffffffffffffffffffffffff"
+        );
+    }
+}

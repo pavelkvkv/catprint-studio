@@ -251,3 +251,136 @@ mod paint_roundtrip {
         }
     }
 }
+
+#[cfg(test)]
+mod code_roundtrip {
+    use super::*;
+    use crate::{
+        CodeInputFormat, CodeObject, CodePrefix, CodeSymbology, ObjectKind, SceneObject, Transform,
+    };
+
+    #[test]
+    fn code_object_survives_project_roundtrip() {
+        let mut doc = Document::new();
+        let code = CodeObject {
+            symbology: CodeSymbology::DataMatrix,
+            input_format: CodeInputFormat::Base64,
+            prefix: CodePrefix::Wifi,
+            input: "MyNet".into(),
+            fields: [("password".to_owned(), "secret".to_owned())].into(),
+            bytes: b"WIFI:T:WPA;S:MyNet;P:secret;;".to_vec(),
+            module_dots: 5,
+            quiet_zone_modules: 2,
+            qr_ec_level: crate::QrEcLevel::Q,
+            micro_qr_version: crate::MicroQrVersion::M3,
+        };
+        doc.add_object(SceneObject::new(
+            0,
+            "Код",
+            Transform::new(8.0, 12.0, 180.0, 180.0),
+            ObjectKind::Code(code.clone()),
+        ));
+        let loaded = project_from_bytes(&project_to_bytes(&doc).unwrap()).unwrap();
+        let got = match &loaded.objects[0].kind {
+            ObjectKind::Code(code) => code.clone(),
+            other => panic!("unexpected kind {other:?}"),
+        };
+        assert_eq!(got, code);
+        assert!(loaded.assets.is_empty());
+        assert_eq!(loaded.format_version, FORMAT_VERSION);
+    }
+
+    #[test]
+    fn old_json_with_minimal_code_uses_defaults() {
+        let doc: Document = serde_json::from_str(
+            r#"{"format_version":1,"paper_profile_id":"paper-57","canvas_height_dots":960,"assets":{},"objects":[{"id":1,"name":"Код","visible":true,"locked":false,"transform":{"x":0.0,"y":0.0,"w":90.0,"h":90.0,"rotation_deg":0.0,"flip_h":false,"flip_v":false},"kind":"code","input":"CAFE"}],"next_object_id":2,"next_asset_id":1}"#,
+        )
+        .unwrap();
+        let code = match &doc.objects[0].kind {
+            ObjectKind::Code(code) => code.clone(),
+            other => panic!("unexpected kind {other:?}"),
+        };
+        assert_eq!(code.input, "CAFE");
+        assert_eq!(code.module_dots, 3);
+        assert_eq!(code.quiet_zone_modules, 1);
+        assert_eq!(code.input_format, CodeInputFormat::Auto);
+        assert_eq!(code.symbology, CodeSymbology::DataMatrix);
+        assert_eq!(code.prefix, CodePrefix::None);
+        assert_eq!(code.qr_ec_level, crate::QrEcLevel::M);
+        assert_eq!(code.micro_qr_version, crate::MicroQrVersion::Auto);
+        assert!(code.bytes.is_empty());
+    }
+
+    #[test]
+    fn qr_settings_survive_project_roundtrip() {
+        let mut doc = Document::new();
+        for (symbology, level, version) in [
+            (
+                CodeSymbology::Qr,
+                crate::QrEcLevel::H,
+                crate::MicroQrVersion::Auto,
+            ),
+            (
+                CodeSymbology::MicroQr,
+                crate::QrEcLevel::Q,
+                crate::MicroQrVersion::M4,
+            ),
+        ] {
+            doc.add_object(SceneObject::new(
+                0,
+                "Код",
+                crate::Transform::new(0.0, 0.0, 100.0, 100.0),
+                ObjectKind::Code(CodeObject {
+                    input: "HELLO".into(),
+                    bytes: b"HELLO".to_vec(),
+                    symbology,
+                    qr_ec_level: level,
+                    micro_qr_version: version,
+                    ..Default::default()
+                }),
+            ));
+        }
+        let loaded = project_from_bytes(&project_to_bytes(&doc).unwrap()).unwrap();
+        for (obj, (symbology, level, version)) in loaded.objects.iter().zip([
+            (
+                CodeSymbology::Qr,
+                crate::QrEcLevel::H,
+                crate::MicroQrVersion::Auto,
+            ),
+            (
+                CodeSymbology::MicroQr,
+                crate::QrEcLevel::Q,
+                crate::MicroQrVersion::M4,
+            ),
+        ]) {
+            let ObjectKind::Code(code) = &obj.kind else {
+                panic!("unexpected kind");
+            };
+            assert_eq!(code.symbology, symbology);
+            assert_eq!(code.qr_ec_level, level);
+            assert_eq!(code.micro_qr_version, version);
+        }
+    }
+
+    #[test]
+    fn invalid_draft_is_preserved_alongside_last_valid_bytes() {
+        let mut doc = Document::new();
+        let code = CodeObject {
+            input: "CAF".into(),
+            bytes: vec![0xca, 0xfe],
+            ..Default::default()
+        };
+        doc.add_object(SceneObject::new(
+            0,
+            "Код",
+            Transform::new(0.0, 0.0, 90.0, 90.0),
+            ObjectKind::Code(code),
+        ));
+        let loaded = project_from_bytes(&project_to_bytes(&doc).unwrap()).unwrap();
+        let ObjectKind::Code(got) = &loaded.objects[0].kind else {
+            panic!("code object was lost");
+        };
+        assert_eq!(got.input, "CAF");
+        assert_eq!(got.bytes, [0xca, 0xfe]);
+    }
+}

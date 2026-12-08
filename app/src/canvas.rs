@@ -37,6 +37,9 @@ pub enum CanvasDrag {
         start: Pos2,
         is_text: bool,
         original_text_height: Option<f32>,
+        /// Module count for a code object: resizing must stay square and on
+        /// whole printer dots.
+        code_modules: Option<u32>,
     },
     Rotate {
         id: ObjectId,
@@ -641,6 +644,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 ObjectKind::Text(t) => Some(t.height_dots),
                                 _ => None,
                             };
+                            let code_modules = match &obj.kind {
+                                ObjectKind::Code(code) => {
+                                    let bytes =
+                                        code.resolve().unwrap_or_else(|_| code.bytes.clone());
+                                    crate::util::code_modules(code, &bytes).ok().or_else(|| {
+                                        // Invalid draft: keep the last
+                                        // known grid instead of unlocking
+                                        // the square aspect.
+                                        let dots = code.module_dots.max(1) as f32;
+                                        let units =
+                                            (obj.transform.w / dots).round().max(1.0) as u32;
+                                        // `units` includes the quiet zone;
+                                        // the encoder reports symbol modules.
+                                        Some(
+                                            units
+                                                .saturating_sub(2 * code.quiet_zone_modules.min(8))
+                                                .max(1),
+                                        )
+                                    })
+                                }
+                                _ => None,
+                            };
                             app.canvas_drag = Some(CanvasDrag::Resize {
                                 id,
                                 handle,
@@ -648,6 +673,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 start: to_canvas(press),
                                 is_text,
                                 original_text_height,
+                                code_modules,
                             });
                         }
                     }
@@ -778,6 +804,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     start,
                     is_text,
                     original_text_height,
+                    code_modules,
                 } => {
                     let cur = to_canvas(p);
                     let res = resize_transform(
@@ -787,11 +814,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         *is_text,
                         min_text_height(app),
                         shift,
+                        code_modules.is_some(),
                     );
                     // Resize keeps its own anchor-preserving local-axis math;
                     // snapping is applied to moves, where rotated bounds are
                     // available and cannot corrupt the preserved edge.
-                    let t = res.transform;
+                    let mut t = res.transform;
+                    // Mouse resize must respect the same page/head limit as
+                    // the numeric field; otherwise the code silently vanishes
+                    // from the printed raster.
+                    let code_limit = app.head_width_dots().min(app.doc.canvas_height_dots);
                     if let Some(obj) = app.doc.object_mut(*id) {
                         if *is_text && res.clamped_min {
                             app.min_text_warn_until = Some(
@@ -823,6 +855,45 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        if let Some(modules) = code_modules {
+                            if let ObjectKind::Code(code) = &mut obj.kind {
+                                let total = modules
+                                    .saturating_add(
+                                        code.quiet_zone_modules.min(8).saturating_mul(2),
+                                    )
+                                    .max(1);
+                                let max_dots = (code_limit / total).max(1);
+                                let dots =
+                                    ((t.w / total as f32).round().max(1.0) as u32).min(max_dots);
+                                code.module_dots = dots;
+                                let side = total.saturating_mul(dots) as f32;
+                                // Quantising the side changes the anchor too.
+                                // Shift the centre in local axes so the
+                                // opposite edge/corner stays where it was.
+                                let delta = side - t.w;
+                                let (cx, cy) = t.center();
+                                let rad = original.rotation_deg.to_radians();
+                                let (s, c) = rad.sin_cos();
+                                let (lx, ly) = match *handle {
+                                    Handle::E => (0.5, 0.0),
+                                    Handle::W => (-0.5, 0.0),
+                                    Handle::N => (0.0, -0.5),
+                                    Handle::S => (0.0, 0.5),
+                                    Handle::SE => (0.5, 0.5),
+                                    Handle::SW => (-0.5, 0.5),
+                                    Handle::NE => (0.5, -0.5),
+                                    Handle::NW | Handle::Rotate => (-0.5, -0.5),
+                                };
+                                let (wx, wy) = (
+                                    (lx * delta) * c - (ly * delta) * s,
+                                    (lx * delta) * s + (ly * delta) * c,
+                                );
+                                t.x = cx + wx - side * 0.5;
+                                t.y = cy + wy - side * 0.5;
+                                t.w = side;
+                                t.h = side;
                             }
                         }
                         obj.transform = t;
@@ -1564,6 +1635,7 @@ fn resize_transform(
     is_text: bool,
     min_h: f32,
     keep_aspect: bool,
+    square: bool,
 ) -> ResizeResult {
     // Convert the pointer delta into the object's local axes.
     let rad = original.rotation_deg.to_radians();
@@ -1620,6 +1692,29 @@ fn resize_transform(
         };
         w = (original.w * scale).max(1.0);
         h = (original.h * scale).max(1.0);
+    }
+    // Codes are square regardless of which handle is dragged or whether
+    // Shift is held; the anchor math below uses these final w/h values.
+    if square && !is_text {
+        // Take the side from the handle the user actually moved: using
+        // max(w,h) would make inward drags on edge handles a no-op.
+        let side = match handle {
+            Handle::E | Handle::W => w,
+            Handle::N | Handle::S => h,
+            _ if original.w > 0.0 && original.h > 0.0 => {
+                let sx = w / original.w;
+                let sy = h / original.h;
+                let scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() {
+                    sx
+                } else {
+                    sy
+                };
+                (original.w * scale).max(1.0)
+            }
+            _ => w.max(h),
+        };
+        w = side;
+        h = side;
     }
 
     let mut clamped_min = false;
@@ -1694,8 +1789,18 @@ pub fn resize_preview(
     is_text: bool,
     min_h: f32,
     keep_aspect: bool,
+    square: bool,
 ) -> Transform {
-    resize_transform(original, handle, delta_local, is_text, min_h, keep_aspect).transform
+    resize_transform(
+        original,
+        handle,
+        delta_local,
+        is_text,
+        min_h,
+        keep_aspect,
+        square,
+    )
+    .transform
 }
 
 #[cfg(test)]
@@ -1716,6 +1821,7 @@ mod tests {
             false,
             12.0,
             false,
+            false,
         );
         assert!((res.transform.x - 80.0).abs() < 0.01);
         assert!((res.transform.y - 80.0).abs() < 0.01);
@@ -1729,7 +1835,15 @@ mod tests {
     #[test]
     fn text_resize_clamps_min_height() {
         let orig = t(0.0, 0.0, 100.0, 20.0);
-        let res = resize_transform(&orig, Handle::S, Vec2::new(0.0, -15.0), true, 12.0, false);
+        let res = resize_transform(
+            &orig,
+            Handle::S,
+            Vec2::new(0.0, -15.0),
+            true,
+            12.0,
+            false,
+            false,
+        );
         assert!(res.clamped_min);
         assert!((res.transform.h - 12.0).abs() < 0.01);
         assert!((res.transform.w - 100.0).abs() < 0.01);
@@ -1739,7 +1853,15 @@ mod tests {
     #[test]
     fn text_width_handle_does_not_stretch_glyphs() {
         let orig = t(0.0, 0.0, 100.0, 20.0);
-        let res = resize_transform(&orig, Handle::E, Vec2::new(30.0, 0.0), true, 12.0, false);
+        let res = resize_transform(
+            &orig,
+            Handle::E,
+            Vec2::new(30.0, 0.0),
+            true,
+            12.0,
+            false,
+            false,
+        );
         assert!((res.transform.w - 130.0).abs() < 0.01);
         assert!((res.transform.h - 20.0).abs() < 0.01);
     }
@@ -2084,5 +2206,102 @@ mod tests {
         // Rotated 90° around (50,10): point (50, 50) is inside the long axis.
         assert!(t.contains_point(50.0, 50.0));
         assert!(!t.contains_point(10.0, 10.0));
+    }
+
+    #[test]
+    fn code_corner_resize_is_square_without_shift() {
+        let orig = t(10.0, 10.0, 90.0, 90.0);
+        let got = resize_preview(
+            &orig,
+            Handle::SE,
+            Vec2::new(30.0, 12.0),
+            false,
+            12.0,
+            false,
+            true,
+        );
+        assert!((got.w - got.h).abs() < 0.01);
+        assert!(got.w > 90.0);
+        // SE keeps the opposite corner fixed.
+        assert!((got.x - 10.0).abs() < 0.01);
+        assert!((got.y - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn code_edge_resize_keeps_square_and_anchor() {
+        let orig = t(0.0, 0.0, 90.0, 90.0);
+        let got = resize_preview(
+            &orig,
+            Handle::E,
+            Vec2::new(30.0, 0.0),
+            false,
+            12.0,
+            false,
+            true,
+        );
+        assert!((got.w - 120.0).abs() < 0.01);
+        assert!((got.h - 120.0).abs() < 0.01);
+        assert!(got.x.abs() < 0.01, "the left edge must stay anchored");
+    }
+
+    #[test]
+    fn code_edge_resize_can_shrink_and_keeps_the_anchor() {
+        let orig = t(0.0, 0.0, 90.0, 90.0);
+        let got = resize_preview(
+            &orig,
+            Handle::E,
+            Vec2::new(-20.0, 0.0),
+            false,
+            12.0,
+            false,
+            true,
+        );
+        assert!((got.w - 70.0).abs() < 0.01);
+        assert!((got.h - 70.0).abs() < 0.01);
+        assert!(got.x.abs() < 0.01, "the left edge must stay anchored");
+
+        let got = resize_preview(
+            &orig,
+            Handle::NW,
+            Vec2::new(8.0, 0.0),
+            false,
+            12.0,
+            false,
+            true,
+        );
+        assert!((got.w - 82.0).abs() < 0.01);
+        assert!((got.h - 82.0).abs() < 0.01);
+        assert!(
+            (got.x + got.w - 90.0).abs() < 0.01,
+            "the SE corner must stay anchored"
+        );
+    }
+
+    #[test]
+    fn micro_qr_side_with_odd_module_total_stays_square() {
+        // M3: 15 modules + 2 quiet modules = 17 units × 3 dots.
+        let orig = t(0.0, 0.0, 51.0, 51.0);
+        let grown = resize_preview(
+            &orig,
+            Handle::E,
+            Vec2::new(9.0, 0.0),
+            false,
+            12.0,
+            false,
+            true,
+        );
+        assert!((grown.w - 60.0).abs() < 0.01);
+        assert!((grown.h - 60.0).abs() < 0.01);
+        let shrunk = resize_preview(
+            &orig,
+            Handle::S,
+            Vec2::new(0.0, -12.0),
+            false,
+            12.0,
+            false,
+            true,
+        );
+        assert!((shrunk.w - 39.0).abs() < 0.01);
+        assert!((shrunk.h - 39.0).abs() < 0.01);
     }
 }

@@ -5,6 +5,7 @@
 //! last step, so no object can ever leak dots outside the head's safe area.
 
 pub mod calibration;
+pub mod code;
 pub mod dither;
 pub mod effects;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod stagger;
 pub mod text;
 
 pub use calibration::{feed_pattern, margins_pattern, stagger_pattern, PatternGeometry};
+pub use code::{code_modules, data_matrix_modules, rasterize_code, rasterize_data_matrix};
 pub use dither::{quantize, quantize_at};
 pub use effects::apply_effects;
 pub use error::RenderError;

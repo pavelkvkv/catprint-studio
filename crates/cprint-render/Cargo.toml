@@ -12,6 +12,9 @@ fontdb = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+datamatrix = "0.3.3"
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
+qrcode-generator = { version = "6.1.2", default-features = false, features = ["micro-qr"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

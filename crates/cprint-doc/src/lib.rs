@@ -4,12 +4,17 @@
 //! undo history and the `.cprint` (ZIP) project container. The only contract
 //! shared with the printer is [`PackedRaster`].
 
+pub mod code;
 pub mod document;
 pub mod error;
 pub mod project;
 pub mod types;
 pub mod undo;
 
+pub use code::{
+    decode_input, expand_prefix, CodeInputError, CodeInputFormat, CodeObject, CodePrefix,
+    CodeSymbology, MicroQrVersion, QrEcLevel,
+};
 pub use document::{
     Document, ImageAsset, DEFAULT_CANVAS_HEIGHT_DOTS, DEFAULT_PAPER_PROFILE_ID, FORMAT_VERSION,
     MAX_CANVAS_HEIGHT_DOTS, MIN_CANVAS_HEIGHT_DOTS,

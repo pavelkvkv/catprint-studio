@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::code::CodeObject;
+
 pub type ObjectId = u64;
 pub type AssetId = u64;
 
@@ -372,6 +374,8 @@ pub enum ObjectKind {
         #[serde(default)]
         paint: Vec<PaintStroke>,
     },
+    /// Machine-readable code: square DataMatrix, QR and Micro QR.
+    Code(CodeObject),
 }
 
 fn default_scale() -> u32 {

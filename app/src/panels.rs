@@ -2,8 +2,9 @@
 
 use cprint_config::BatteryLevel;
 use cprint_doc::{
-    Align, BayerSize, CoalesceKey, Crop, EffectStack, FontStyle, ObjectKind, QuantSettings,
-    SceneObject, ShapeKind, TextObject,
+    Align, BayerSize, CoalesceKey, CodeInputFormat, CodeObject, CodePrefix, CodeSymbology, Crop,
+    EffectStack, FontStyle, MicroQrVersion, ObjectId, ObjectKind, QrEcLevel, QuantSettings,
+    SceneObject, ShapeKind, TextObject, Transform,
 };
 use cprint_printer::PrinterState;
 use cprint_render::RenderWarning;
@@ -315,6 +316,10 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                         app.add_shape();
                         ui.close();
                     }
+                    if ui.button("Код").clicked() {
+                        app.add_code();
+                        ui.close();
+                    }
                     if ui.button("Pix-to-pix…").clicked() {
                         app.add_image_dialog(true);
                         ui.close();
@@ -456,6 +461,9 @@ pub fn view_toolbar(app: &mut App, ctx: &egui::Context) {
                 if ui.button("+ Фигура").clicked() {
                     app.add_shape();
                 }
+                if ui.button("+ Код").clicked() {
+                    app.add_code();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
@@ -513,6 +521,9 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                 }
                 if ui.button("+ Фигура").clicked() {
                     app.add_shape();
+                }
+                if ui.button("+ Код").clicked() {
+                    app.add_code();
                 }
                 if ui.button("Pix-to-pix").clicked() {
                     app.add_image_dialog(true);
@@ -902,6 +913,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         ObjectKind::Text(_) => "Текст",
         ObjectKind::Shape(_) => "Фигура",
         ObjectKind::PixToPix { .. } => "Pix-to-pix",
+        ObjectKind::Code(_) => "Код",
     };
     ui.label(RichText::new(kind_label).small().weak());
     ui.horizontal(|ui| {
@@ -935,7 +947,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 edit_key = Some(CoalesceKey::new(Some(id), "transform-y"));
             }
             ui.label("Ш:");
-            let w_editable = !matches!(&obj.kind, ObjectKind::Text(_));
+            let w_editable = !matches!(&obj.kind, ObjectKind::Text(_) | ObjectKind::Code(_));
             if w_editable {
                 if length_drag(ui, &mut obj.transform.w, dpi, app.units, 0.1) {
                     edited = true;
@@ -948,7 +960,7 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 ));
             }
             ui.label("В:");
-            let h_editable = !matches!(&obj.kind, ObjectKind::Text(_));
+            let h_editable = !matches!(&obj.kind, ObjectKind::Text(_) | ObjectKind::Code(_));
             if h_editable {
                 if length_drag(ui, &mut obj.transform.h, dpi, app.units, 0.1) {
                     edited = true;
@@ -1100,6 +1112,19 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 edited = true;
             }
         }
+        ObjectKind::Code(code) => {
+            let mut transform = obj.transform;
+            code_properties(
+                app,
+                ui,
+                id,
+                code,
+                &mut transform,
+                &mut edited,
+                &mut edit_key,
+            );
+            obj.transform = transform;
+        }
     }
 
     if edited {
@@ -1111,17 +1136,283 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
                 *w = w.max(1.0);
             }
         }
+        // `code.bytes` is owned by code_properties: only bytes that actually
+        // encode and fit become the fallback. Other edits must not touch it.
         if let Some(dst) = app.doc.object_mut(id) {
             *dst = obj;
         }
-        if matches!(
-            &app.doc.object(id).map(|o| &o.kind),
-            Some(ObjectKind::Text(_))
-        ) {
-            app.sync_text_bounds(id);
+        match &app.doc.object(id).map(|o| &o.kind) {
+            Some(ObjectKind::Text(_)) => app.sync_text_bounds(id),
+            Some(ObjectKind::Code(_)) => app.sync_code_bounds(id),
+            _ => {}
         }
         app.record_edit(edit_key);
+    } else {
+        // A project saved without `bytes` must still acquire the fallback as
+        // soon as the properties panel decodes a valid draft — no undo entry.
+        let decoded = match &obj.kind {
+            ObjectKind::Code(code) => Some(code.bytes.clone()),
+            _ => None,
+        };
+        let mut changed = false;
+        if let Some(bytes) = decoded {
+            if let Some(dst) = app.doc.object_mut(id) {
+                if let ObjectKind::Code(saved) = &mut dst.kind {
+                    if saved.bytes != bytes {
+                        saved.bytes = bytes;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            app.render_dirty = true;
+        }
     }
+}
+
+fn code_properties(
+    app: &mut App,
+    ui: &mut Ui,
+    id: ObjectId,
+    code: &mut CodeObject,
+    transform: &mut Transform,
+    edited: &mut bool,
+    edit_key: &mut Option<CoalesceKey>,
+) {
+    ui.label(RichText::new(format!("Код ({})", code.symbology.label())).strong());
+
+    let mut symbology = code.symbology;
+    egui::ComboBox::from_id_salt("code_symbology")
+        .selected_text(symbology.label())
+        .show_ui(ui, |ui| {
+            for value in [
+                CodeSymbology::DataMatrix,
+                CodeSymbology::Qr,
+                CodeSymbology::MicroQr,
+            ] {
+                ui.selectable_value(&mut symbology, value, value.label());
+            }
+        });
+    if symbology != code.symbology {
+        code.symbology = symbology;
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "code-symbology"));
+    }
+
+    if matches!(code.symbology, CodeSymbology::Qr | CodeSymbology::MicroQr) {
+        let mut level = code.qr_ec_level;
+        let ec_label = if code.symbology == CodeSymbology::MicroQr
+            && code.micro_qr_version == MicroQrVersion::M1
+        {
+            "M1 — только обнаружение ошибок"
+        } else {
+            level.label()
+        };
+        egui::ComboBox::from_id_salt("code_ec")
+            .selected_text(ec_label)
+            .show_ui(ui, |ui| {
+                for value in [QrEcLevel::L, QrEcLevel::M, QrEcLevel::Q, QrEcLevel::H] {
+                    ui.selectable_value(&mut level, value, value.label());
+                }
+            });
+        if level != code.qr_ec_level {
+            code.qr_ec_level = level;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "code-ec"));
+        }
+        if code.symbology == CodeSymbology::MicroQr {
+            let mut version = code.micro_qr_version;
+            egui::ComboBox::from_id_salt("code_micro_version")
+                .selected_text(version.label())
+                .show_ui(ui, |ui| {
+                    for value in [
+                        MicroQrVersion::Auto,
+                        MicroQrVersion::M1,
+                        MicroQrVersion::M2,
+                        MicroQrVersion::M3,
+                        MicroQrVersion::M4,
+                    ] {
+                        ui.selectable_value(&mut version, value, value.label());
+                    }
+                });
+            if version != code.micro_qr_version {
+                code.micro_qr_version = version;
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "code-micro-version"));
+            }
+        }
+    }
+
+    let mut prefix = code.prefix;
+    egui::ComboBox::from_id_salt("code_prefix")
+        .selected_text(prefix.label())
+        .show_ui(ui, |ui| {
+            for value in [
+                CodePrefix::None,
+                CodePrefix::VCard,
+                CodePrefix::Mailto,
+                CodePrefix::Wifi,
+                CodePrefix::Tel,
+                CodePrefix::Url,
+            ] {
+                ui.selectable_value(&mut prefix, value, value.label());
+            }
+        });
+    if prefix != code.prefix {
+        code.prefix = prefix;
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "code-prefix"));
+    }
+
+    if prefix == CodePrefix::None {
+        let mut format = code.input_format;
+        egui::ComboBox::from_id_salt("code_format")
+            .selected_text(format.label())
+            .show_ui(ui, |ui| {
+                for value in [
+                    CodeInputFormat::Auto,
+                    CodeInputFormat::Hex,
+                    CodeInputFormat::Base64,
+                    CodeInputFormat::Text,
+                ] {
+                    ui.selectable_value(&mut format, value, value.label());
+                }
+            });
+        if format != code.input_format {
+            code.input_format = format;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "code-format"));
+        }
+    }
+
+    let resp = ui.add(
+        egui::TextEdit::multiline(&mut code.input)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .hint_text(prefix.example()),
+    );
+    if resp.changed() {
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "code-input"));
+    }
+    if app.focus_text_request {
+        resp.request_focus();
+        app.focus_text_request = false;
+    }
+
+    for (key, label, example) in prefix.fields() {
+        let mut value = code.fields.get(*key).cloned().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(*label).small());
+            if ui
+                .add(egui::TextEdit::singleline(&mut value).hint_text(*example))
+                .changed()
+            {
+                code.fields.insert((*key).to_owned(), value.clone());
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "code-field"));
+            }
+        });
+    }
+
+    // The renderer rejects a code wider than the head or the page. Keep the
+    // numeric field inside that range so an oversized code cannot silently
+    // disappear from the printout.
+    let limit = app.head_width_dots().min(app.doc.canvas_height_dots);
+    let pre_modules = code
+        .resolve()
+        .ok()
+        .and_then(|bytes| util::code_modules(code, &bytes).ok());
+    let max_dots = pre_modules
+        .map(|m| {
+            limit
+                / m.saturating_add(code.quiet_zone_modules.saturating_mul(2))
+                    .max(1)
+        })
+        .unwrap_or(4096)
+        .clamp(1, 4096);
+    ui.horizontal(|ui| {
+        ui.label("Модуль, точек:");
+        let mut dots = code.module_dots.max(1);
+        if ui
+            .add(
+                egui::DragValue::new(&mut dots)
+                    .speed(1.0)
+                    .range(1..=max_dots),
+            )
+            .changed()
+        {
+            code.module_dots = dots;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "code-module"));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Тихая зона, модулей:");
+        let mut quiet = code.quiet_zone_modules;
+        if ui
+            .add(egui::DragValue::new(&mut quiet).speed(1.0).range(0..=8))
+            .changed()
+        {
+            code.quiet_zone_modules = quiet;
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "code-quiet"));
+        }
+    });
+
+    // Non-blocking validation: the draft stays editable, the last valid bytes
+    // remain printable, and the error is shown inline in red.
+    let error_color = Color32::from_rgb(235, 100, 100);
+    if let Some(e) = code.settings_error() {
+        ui.colored_label(error_color, e.to_string());
+    }
+    match code.resolve() {
+        Ok(bytes) => match util::code_modules(code, &bytes) {
+            Ok(modules) => {
+                let raster = cprint_render::code::rasterize_code(
+                    code.symbology,
+                    &bytes,
+                    code.module_dots.max(1),
+                    code.quiet_zone_modules,
+                    limit,
+                    code.qr_ec_level,
+                    code.micro_qr_version,
+                );
+                match raster {
+                    Ok(raster) => {
+                        // Only bytes that actually fit and encode become the
+                        // fallback; oversized data must not poison it.
+                        code.bytes = bytes;
+                        transform.w = raster.width as f32;
+                        transform.h = raster.height as f32;
+                        ui.label(
+                            RichText::new(format!(
+                                "{modules}×{modules} модулей, сторона {} точек; тихая зона {} модуль(ей); максимум {max_dots} точек на модуль",
+                                raster.width, code.quiet_zone_modules
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    Err(e) => {
+                        ui.colored_label(error_color, format!("Код не печатается: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                ui.colored_label(error_color, e.to_string());
+            }
+        },
+        Err(e) => {
+            ui.colored_label(error_color, e.to_string());
+        }
+    }
+    ui.label(
+        RichText::new("Для читаемости поворот 0/90/180/270°; тихая зона остаётся белой.")
+            .small()
+            .weak(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

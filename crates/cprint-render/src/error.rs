@@ -17,4 +17,7 @@ pub enum RenderError {
     /// Rendering parameters are unusable (zero size, no paper area, …).
     #[error("некорректные параметры рендера: {0}")]
     BadParams(String),
+    /// A barcode could not be encoded.
+    #[error("ошибка кодирования кода: {0}")]
+    Code(String),
 }
