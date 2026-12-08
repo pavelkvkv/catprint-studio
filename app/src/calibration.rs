@@ -86,23 +86,29 @@ impl CalibrationWizard {
         let geometry = app.paper_geometry();
         let dpm = app.dots_per_mm();
         let width_mm = geometry.width_dots as f32 / dpm;
-        let paper_width_mm = app
-            .profile
-            .calibration
-            .paper(&app.paper.id)
+        let saved = app.profile.calibration.paper(&app.paper.id);
+        let paper_width_mm = saved
             .filter(|value| value.paper_width_mm > 0.0)
             .map(|value| value.paper_width_mm)
             .unwrap_or(app.paper.paper_width_mm)
             .max(width_mm);
-        let margin = ((paper_width_mm - width_mm) / 2.0).max(0.0);
+        let (left_mm, right_mm, safety_mm) = match saved {
+            Some(value) if value.left_mm + value.right_mm > 0.0 => {
+                (value.left_mm, value.right_mm, value.safety_mm)
+            }
+            _ => {
+                let margin = ((paper_width_mm - width_mm) / 2.0).max(0.0);
+                (margin, margin, DEFAULT_SAFETY_MARGIN_MM)
+            }
+        };
         Self {
             profile_id: app.profile.id.clone(),
             paper_id: app.paper.id.clone(),
             stage: CalibrationStage::Margins,
             paper_width_mm,
-            left_mm: margin,
-            right_mm: margin,
-            safety_mm: DEFAULT_SAFETY_MARGIN_MM,
+            left_mm,
+            right_mm,
+            safety_mm,
             measured_feed_mm: FEED_TEST_LENGTH_MM,
             stagger: app.profile.calibration.stagger,
             printed: [false; 3],
@@ -295,11 +301,8 @@ impl App {
         self.calibration.safety_mm = safety_mm;
         self.calibration.paper_width_mm = paper_width_mm;
         self.calibration.measured_feed_mm = measured_feed_mm;
-        // Predicted margins of the new strip on the measured tape.
-        let width_mm = self.paper_width_dots() as f32 / self.dots_per_mm();
-        let margin_mm = ((paper_width_mm - width_mm) / 2.0).max(0.0);
-        self.calibration.left_mm = margin_mm;
-        self.calibration.right_mm = margin_mm;
+        // `from_app` restored the stored margins; do not replace them with a
+        // symmetric guess — the user may intentionally want an offset strip.
         self.calibration_tex = None;
         self.pending_calibration_stage = None;
     }

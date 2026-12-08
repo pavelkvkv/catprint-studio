@@ -1724,11 +1724,12 @@ mod tests {
             "calibration does not dirty the project"
         );
 
-        // 30 mm tape with 1 mm safety margins: 28 mm = 224 dots at 203 dpi.
-        assert_eq!(app.paper_width_dots(), 224);
-        assert_eq!(app.paper_offset_dots(), 80);
-        assert_eq!(app.render_params().paper_width_dots, 224);
-        assert_eq!(app.render_params().paper_offset_dots, 80);
+        // Tape 30 mm minus 3/3 mm margins and a 1 mm safety inset leaves
+        // 22 mm = 176 dots; the left edge moves to 13 mm from the head edge.
+        assert_eq!(app.paper_width_dots(), 176);
+        assert_eq!(app.paper_offset_dots(), 104);
+        assert_eq!(app.render_params().paper_width_dots, 176);
+        assert_eq!(app.render_params().paper_offset_dots, 104);
         let saved = app
             .config
             .user_profiles
@@ -1736,9 +1737,12 @@ mod tests {
             .find(|profile| profile.id == app.profile.id)
             .expect("calibration creates a user override");
         let paper = saved.calibration.paper("paper-30").expect("paper entry");
-        assert!((paper.width_mm - 28.0).abs() < 0.001);
+        assert!((paper.width_mm - 22.0).abs() < 0.001);
         // 192 preset dots at 203 dpi are 24.02 mm, not exactly 24 mm.
-        assert!((paper.offset_mm - 10.0).abs() < 0.05);
+        assert!((paper.offset_mm - 13.0).abs() < 0.05);
+        assert!((paper.left_mm - 3.0).abs() < 0.001);
+        assert!((paper.right_mm - 3.0).abs() < 0.001);
+        assert!((paper.safety_mm - 1.0).abs() < 0.001);
     }
 
     #[test]
@@ -1761,10 +1765,12 @@ mod tests {
         assert!(!app.calibration.printed[2]);
         // The vertical feed ruler does not depend on the strip width.
         assert!(app.calibration.printed[1]);
-        // Inputs now describe the new strip, so an immediate mismatch check
-        // does not compare old readings with new geometry.
-        assert!(app.margins_mismatch_mm() < 2.0);
-        assert_eq!(app.paper_width_dots(), 224);
+        // The entered margins are stored verbatim and reappear after re-anchor.
+        assert!((app.calibration.left_mm - 3.0).abs() < 0.001);
+        assert!((app.calibration.right_mm - 3.0).abs() < 0.001);
+        assert!((app.calibration.safety_mm - 1.0).abs() < 0.001);
+        assert!(app.margins_mismatch_mm() <= 2.01);
+        assert_eq!(app.paper_width_dots(), 176);
     }
 
     #[test]

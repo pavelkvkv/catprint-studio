@@ -60,6 +60,11 @@ pub struct PaperCalibration {
     /// the paper preset". Persisted so the wizard reopens with the value the
     /// user actually entered instead of the preset default.
     pub paper_width_mm: f32,
+    /// Entered margins and safety inset, mm. Stored verbatim so the fields
+    /// reappear unchanged after a restart or a re-apply.
+    pub left_mm: f32,
+    pub right_mm: f32,
+    pub safety_mm: f32,
 }
 
 impl Default for PaperCalibration {
@@ -68,6 +73,9 @@ impl Default for PaperCalibration {
             offset_mm: 0.0,
             width_mm: 0.0,
             paper_width_mm: 0.0,
+            left_mm: 0.0,
+            right_mm: 0.0,
+            safety_mm: 0.0,
         }
     }
 }
@@ -100,6 +108,21 @@ impl PaperCalibration {
             } else {
                 0.0
             },
+            left_mm: if self.left_mm.is_finite() {
+                self.left_mm.clamp(0.0, 1000.0)
+            } else {
+                0.0
+            },
+            right_mm: if self.right_mm.is_finite() {
+                self.right_mm.clamp(0.0, 1000.0)
+            } else {
+                0.0
+            },
+            safety_mm: if self.safety_mm.is_finite() {
+                self.safety_mm.clamp(0.0, 1000.0)
+            } else {
+                0.0
+            },
         }
     }
 
@@ -108,6 +131,16 @@ impl PaperCalibration {
     pub fn with_paper_width(mut self, paper_width_mm: f32) -> Self {
         if paper_width_mm.is_finite() && (5.0..=500.0).contains(&paper_width_mm) {
             self.paper_width_mm = paper_width_mm;
+        }
+        self
+    }
+
+    /// Records the entered margins and safety inset verbatim.
+    pub fn with_margins(mut self, left_mm: f32, right_mm: f32, safety_mm: f32) -> Self {
+        if left_mm.is_finite() && right_mm.is_finite() && safety_mm.is_finite() {
+            self.left_mm = left_mm;
+            self.right_mm = right_mm;
+            self.safety_mm = safety_mm;
         }
         self
     }
@@ -287,8 +320,10 @@ pub fn paper_geometry(
 /// Turns ruler measurements into calibrated millimetres.
 ///
 /// `current_offset_mm`/`current_width_mm` describe the frame that was printed
-/// (the current effective geometry). The new strip is centred on the tape with
-/// `safety_mm` on both sides, capped by the head width.
+/// (the current effective geometry). The entered margins are kept as the
+/// margins of the new strip: its width is `tape - left - right - 2*safety`,
+/// and its left edge is placed `left + safety` from the measured tape edge.
+/// If the tape overhangs the head, the strip is clipped to the intersection.
 pub fn calibration_from_margins(
     current_offset_mm: f32,
     current_width_mm: f32,
@@ -328,15 +363,20 @@ pub fn calibration_from_margins(
     if visible_right - visible_left < 1.0 {
         return None;
     }
-    let width_mm = (measured.paper_width_mm - 2.0 * measured.safety_mm)
-        .min(head_width_mm)
-        .min(visible_right - visible_left);
+    let width_mm =
+        (measured.paper_width_mm - measured.left_mm - measured.right_mm - 2.0 * measured.safety_mm)
+            .min(head_width_mm)
+            .min(visible_right - visible_left);
     if width_mm < 1.0 {
         return None;
     }
-    let centre_mm = (visible_left + visible_right) / 2.0;
-    let offset_mm = (centre_mm - width_mm / 2.0).clamp(visible_left, visible_right - width_mm);
-    Some(PaperCalibration::new(offset_mm, width_mm).with_paper_width(measured.paper_width_mm))
+    let desired_left_mm = paper_left_mm + measured.left_mm + measured.safety_mm;
+    let offset_mm = desired_left_mm.clamp(visible_left, visible_right - width_mm);
+    Some(
+        PaperCalibration::new(offset_mm, width_mm)
+            .with_paper_width(measured.paper_width_mm)
+            .with_margins(measured.left_mm, measured.right_mm, measured.safety_mm),
+    )
 }
 
 /// How far the measured margins disagree with the tape width, mm. A value
@@ -467,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn symmetric_margins_widen_the_strip_and_keep_it_centred() {
+    fn symmetric_margins_are_kept_with_the_safety_inset() {
         // 30 mm tape, 24 mm frame at 12 mm from the head edge: 3 mm margins.
         let measured = MarginMeasurements {
             paper_width_mm: 30.0,
@@ -477,32 +517,35 @@ mod tests {
         };
         let calibration =
             calibration_from_margins(12.0, 24.0, measured, 48.0).expect("calibration");
-        assert!((calibration.offset_mm - 10.0).abs() < 0.001);
-        assert!((calibration.width_mm - 28.0).abs() < 0.001);
+        assert!((calibration.offset_mm - 13.0).abs() < 0.001);
+        assert!((calibration.width_mm - 22.0).abs() < 0.001);
+        assert_eq!(calibration.left_mm, 3.0);
+        assert_eq!(calibration.right_mm, 3.0);
+        assert_eq!(calibration.safety_mm, 1.0);
     }
 
     #[test]
-    fn shifted_tape_moves_the_strip_towards_the_centre() {
-        // Frame is 4 mm from the left tape edge and 2 mm from the right edge:
-        // the tape sits 1 mm to the left of the head centre.
+    fn entered_asymmetric_margins_are_preserved() {
+        // The user wants 4.9 mm on the left and 3.1 mm on the right; the
+        // calibrated strip must keep that asymmetry instead of being centred.
         let measured = MarginMeasurements {
-            paper_width_mm: 30.0,
-            left_mm: 4.0,
-            right_mm: 2.0,
-            safety_mm: 1.0,
+            paper_width_mm: 56.1,
+            left_mm: 4.9,
+            right_mm: 3.1,
+            safety_mm: 0.0,
         };
-        let calibration =
-            calibration_from_margins(12.0, 24.0, measured, 48.0).expect("calibration");
-        assert!((calibration.offset_mm - 9.0).abs() < 0.001);
-        assert!((calibration.width_mm - 28.0).abs() < 0.001);
-        assert!(margins_mismatch_mm(24.0, measured) < 0.001);
+        let calibration = calibration_from_margins(0.0, 48.0, measured, 48.0).expect("calibration");
+        assert!((calibration.width_mm - 48.0).abs() < 0.001); // head cap
+        assert!((calibration.offset_mm - 0.0).abs() < 0.001);
+        assert!((calibration.left_mm - 4.9).abs() < 0.001);
+        assert!((calibration.right_mm - 3.1).abs() < 0.001);
+        assert_eq!(calibration.safety_mm, 0.0);
     }
 
     #[test]
     fn strip_is_clipped_to_the_tape_when_it_overhangs_the_head() {
-        // 40 mm tape starts 3 mm left of the head; a naive offset clamp to 0
-        // would leave the 38 mm strip ending at 38 mm although the tape ends
-        // at 37 mm. The width must shrink to the visible 37 mm.
+        // 40 mm tape starts 3 mm left of the head; the strip must stay inside
+        // both the tape and the head even after applying the entered margins.
         let measured = MarginMeasurements {
             paper_width_mm: 40.0,
             left_mm: 3.0,
@@ -510,8 +553,8 @@ mod tests {
             safety_mm: 1.0,
         };
         let calibration = calibration_from_margins(0.0, 16.0, measured, 48.0).expect("calibration");
-        assert!((calibration.width_mm - 37.0).abs() < 0.001);
-        assert!((calibration.offset_mm - 0.0).abs() < 0.001);
+        assert!((calibration.width_mm - 14.0).abs() < 0.001);
+        assert!((calibration.offset_mm - 1.0).abs() < 0.001);
     }
 
     #[test]
@@ -528,12 +571,12 @@ mod tests {
     }
 
     #[test]
-    fn margins_never_exceed_the_head_width() {
+    fn requested_width_never_exceeds_the_head() {
         let measured = MarginMeasurements {
             paper_width_mm: 57.0,
-            left_mm: 4.5,
-            right_mm: 4.5,
-            safety_mm: 1.0,
+            left_mm: 0.0,
+            right_mm: 0.0,
+            safety_mm: 0.0,
         };
         let calibration = calibration_from_margins(0.0, 48.0, measured, 48.0).expect("calibration");
         assert!((calibration.width_mm - 48.0).abs() < 0.001);
@@ -590,6 +633,9 @@ mod tests {
                 offset_mm: f32::INFINITY,
                 width_mm: 28.0,
                 paper_width_mm: 30.0,
+                left_mm: 1.0,
+                right_mm: 1.0,
+                safety_mm: 0.0,
             },
         );
         let clean = calibration.sanitized();
