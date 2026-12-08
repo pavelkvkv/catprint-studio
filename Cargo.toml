@@ -44,3 +44,5 @@ lto = "thin"
 # without a text MIME type (YHK/WalkPrint editor pastes images via arboard).
 [patch.crates-io]
 egui-winit = { path = "vendor/egui-winit" }
+# Stable toolchain: upstream pdf417 0.2.1 has an obsolete nightly feature line.
+pdf417 = { path = "vendor/pdf417" }

@@ -142,6 +142,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "awint_core"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2785d65c4c05d1c323506e8e8b64f855e99ecfb13e129655bc74a68b41cc6bca"
+dependencies = [
+ "awint_internals",
+ "const_fn",
+]
+
+[[package]]
+name = "awint_internals"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f66860693f788a4aa8917c99a37f9b6bb755243e6e7530777abed81a7698894"
+
+[[package]]
+name = "barcodes"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ec65ca641a2cdd58be465a97459c794097bf90f0e7d6a7045539710bb20ac17"
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -380,6 +402,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "const_fn"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
+
+[[package]]
 name = "constant_time_eq"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -479,11 +507,13 @@ dependencies = [
 name = "cprint-render"
 version = "0.3.0"
 dependencies = [
+ "barcodes",
  "cprint-doc",
  "datamatrix",
  "fontdb",
  "fontdue",
  "image",
+ "pdf417",
  "qrcode",
  "qrcode-generator",
  "rayon",
@@ -2064,6 +2094,13 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pdf417"
+version = "0.2.1"
+dependencies = [
+ "awint_core",
 ]
 
 [[package]]

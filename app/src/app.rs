@@ -2316,6 +2316,27 @@ mod tests {
     }
 
     #[test]
+    fn pdf417_symbologies_resync_non_square_bounds() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        for (symbology, expected) in [
+            (cprint_doc::CodeSymbology::Pdf417, (366.0, 33.0)),
+            (cprint_doc::CodeSymbology::MicroPdf417, (120.0, 90.0)),
+        ] {
+            app.add_code();
+            let id = app.primary_selection().unwrap();
+            if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+                code.symbology = symbology;
+            }
+            app.sync_code_bounds(id);
+            let obj = app.doc.object(id).unwrap();
+            assert!((obj.transform.w - expected.0).abs() < 0.01, "{symbology:?}");
+            assert!((obj.transform.h - expected.1).abs() < 0.01, "{symbology:?}");
+        }
+    }
+
+    #[test]
     fn a_code_may_be_taller_than_the_sheet_and_drive_canvas_growth() {
         use_temp_xdg();
         let ctx = egui::Context::default();

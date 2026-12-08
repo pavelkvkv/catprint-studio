@@ -1,14 +1,14 @@
 //! Machine-readable codes as crisp grayscale rasters.
 //!
-//! `datamatrix` produces square or rectangular ECC-200 grids and `qrcode`
-//! produces QR / Micro QR grids from raw bytes. Both are converted into one
-//! private `cols × rows` module bitmap, then expanded into blocks of printer
-//! dots plus a quiet zone. Values are strictly 0/255: preview antialiasing,
-//! dithering and tonal effects must never touch a code. Code 128 / Aztec are
-//! reserved for a later stage.
+//! `datamatrix`, `qrcode` and `pdf417` produce grids from raw bytes. All are
+//! converted into one private `cols × rows` module bitmap, then expanded into
+//! blocks of printer dots plus a quiet zone. Values are strictly 0/255:
+//! preview antialiasing, dithering and tonal effects must never touch a code.
+//! Code 128 / Aztec are reserved for a later stage.
 
 use cprint_doc::{CodeSymbology, DataMatrixSymbol, MicroQrVersion, ModuleGrid, QrEcLevel};
 use datamatrix::{DataMatrix, SymbolList, SymbolSize};
+use pdf417::{pdf417_height, pdf417_width, MicroPDF417, PDF417Encoder, PDF417};
 use qrcode::{bits::Bits, EcLevel, QrCode, Version};
 use qrcode_generator::micro::{
     Encoder as MicroEncoder, ErrorCorrection as MicroEc, Version as MicroVersionCode,
@@ -103,6 +103,102 @@ fn data_matrix_bitmap(bytes: &[u8], symbol: DataMatrixSymbol) -> Result<ModuleBi
     ModuleBitmap::new(bitmap.width(), bitmap.height(), bitmap.bits().to_vec())
 }
 
+const MAX_PDF417_INPUT_BYTES: usize = 3000;
+
+/// Smallest symbols first, then the layout closest to a 2.5:1 row/column
+/// ratio. The encoder decides EC automatically; no extra document fields.
+fn pdf417_layouts() -> &'static [(usize, u8, u8)] {
+    use std::sync::OnceLock;
+    static LAYOUTS: OnceLock<Vec<(usize, u8, u8)>> = OnceLock::new();
+    LAYOUTS.get_or_init(|| {
+        let mut layouts = Vec::new();
+        for cols in 1..=30u8 {
+            for rows in 3..=90u8 {
+                layouts.push((rows as usize * cols as usize, rows, cols));
+            }
+        }
+        layouts.sort_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                let pa = (a.1 as f32 / a.2 as f32 - 2.5).abs();
+                let pb = (b.1 as f32 / b.2 as f32 - 2.5).abs();
+                pa.total_cmp(&pb)
+            })
+        });
+        layouts
+    })
+}
+
+fn check_pdf417_input(bytes: &[u8]) -> Result<(), RenderError> {
+    if bytes.is_empty() {
+        return Err(RenderError::BadParams("пустые данные кода".into()));
+    }
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(RenderError::Code(
+            "PDF417 требует UTF-8: HEX/base64 с произвольными байтами не поддерживаются".into(),
+        ));
+    }
+    if bytes.len() > MAX_PDF417_INPUT_BYTES {
+        return Err(RenderError::Code("PDF417: данные слишком длинные".into()));
+    }
+    Ok(())
+}
+
+fn pdf417_bitmap(bytes: &[u8]) -> Result<ModuleBitmap, RenderError> {
+    check_pdf417_input(bytes)?;
+    let mut probe = vec![0u16; MAX_PDF417_INPUT_BYTES];
+    let used = PDF417Encoder::new(&mut probe, false)
+        .append_bytes(bytes)
+        .count();
+    for &(total, rows, cols) in pdf417_layouts() {
+        if total < used {
+            continue;
+        }
+        let mut codewords = vec![0u16; total];
+        let encoder = PDF417Encoder::new(&mut codewords, false).append_bytes(bytes);
+        let Some((level, sealed)) = encoder.fit_seal() else {
+            continue;
+        };
+        let width = pdf417_width!(cols);
+        let height = pdf417_height!(rows, 3);
+        let mut dark = vec![false; width * height];
+        PDF417::new(sealed, rows, cols, level)
+            .scaled((1, 3))
+            .render(&mut dark[..]);
+        return ModuleBitmap::new(width, height, dark);
+    }
+    Err(RenderError::Code(
+        "PDF417: данные не помещаются в символ".into(),
+    ))
+}
+
+fn micro_pdf417_bitmap(bytes: &[u8]) -> Result<ModuleBitmap, RenderError> {
+    check_pdf417_input(bytes)?;
+    let mut probe = vec![0u16; MAX_PDF417_INPUT_BYTES];
+    let used = PDF417Encoder::new(&mut probe, true)
+        .append_bytes(bytes)
+        .count();
+    let variant = pdf417::find_variant(used)
+        .ok_or_else(|| RenderError::Code("Микро-PDF417: данные не помещаются".into()))?;
+    let (rows, cols) = pdf417::variant_dim(variant);
+    let mut codewords = vec![0u16; rows as usize * cols as usize];
+    let sealed = PDF417Encoder::new(&mut codewords, true)
+        .append_bytes(bytes)
+        .seal(variant);
+    let symbol = MicroPDF417::new(sealed, variant);
+    // The renderer writes start/side patterns and 17-module codewords, not
+    // one pixel per data column. `cols()` counts codeword columns.
+    let columns = symbol.cols() as usize;
+    // The centre pattern is ten modules wide, not one: variants with three
+    // or more data columns need the extra nine modules in every row.
+    let bits_per_row = 21 + 17 * columns + if columns > 2 { 10 } else { 0 };
+    let (scale_x, scale_y) = symbol.scale();
+    let width = bits_per_row * scale_x as usize;
+    let height = symbol.rows() as usize * scale_y as usize;
+    let mut dark = vec![false; width * height];
+    symbol.render(&mut dark[..]);
+    ModuleBitmap::new(width, height, dark)
+}
+
 fn qr_bitmap(bytes: &[u8], level: QrEcLevel) -> Result<ModuleBitmap, RenderError> {
     if bytes.is_empty() {
         return Err(RenderError::BadParams("пустые данные кода".into()));
@@ -180,6 +276,8 @@ fn bitmap_for(
         CodeSymbology::DataMatrix => data_matrix_bitmap(bytes, data_matrix_symbol),
         CodeSymbology::Qr => qr_bitmap(bytes, level),
         CodeSymbology::MicroQr => micro_qr_bitmap(bytes, micro_version, level),
+        CodeSymbology::Pdf417 => pdf417_bitmap(bytes),
+        CodeSymbology::MicroPdf417 => micro_pdf417_bitmap(bytes),
         CodeSymbology::Code128 | CodeSymbology::Aztec => Err(RenderError::Code(format!(
             "{} пока не поддерживается",
             symbology.label()
@@ -627,5 +725,114 @@ mod datamatrix_golden {
             signature(&micro),
             "ffffffffffffffffffffffffffffffffffff00000000000000ff00ff00ff00ff00ffff00ffffffffff00ffffffff00ffff00ffff00ff000000ff00ffff000000ffff00ffff00ff000000ff00ffff00ffffffffffffff00ff000000ff00ff0000000000ffffffff00ffffffffff00ff0000ffffff0000ffff00000000000000ff000000000000ffffffffffffffffffffff00ffffffff00ffffff00000000ff0000ffffffff0000ff00ffffffffff00ffffffff00ff00ffffffffffff00ff0000ff000000ffffff000000ffffffff0000ffffff00ffff00ff000000ffffff00ff00ffff0000ffff000000ffff00ffffffff000000ffff00ff00ff000000ffffff0000ffff00ff00000000000000ff00ffffffffffffffffffffffffffffffffffff"
         );
+    }
+}
+
+#[cfg(test)]
+mod pdf417_tests {
+    use super::*;
+
+    #[test]
+    fn both_pdf417_families_use_their_expected_grids() {
+        let grid = code_grid(
+            CodeSymbology::Pdf417,
+            b"HELLO",
+            QrEcLevel::H,
+            MicroQrVersion::M4,
+            DataMatrixSymbol::Rect16x48,
+        )
+        .unwrap();
+        assert_eq!((grid.cols, grid.rows), (120, 9));
+        assert_eq!((grid.cols as usize - 69) % 17, 0);
+        assert_eq!(grid.rows % 3, 0);
+
+        let micro = code_grid(
+            CodeSymbology::MicroPdf417,
+            b"HELLO",
+            QrEcLevel::H,
+            MicroQrVersion::M4,
+            DataMatrixSymbol::Rect16x48,
+        )
+        .unwrap();
+        assert_eq!((micro.cols, micro.rows), (38, 28));
+        assert!(!micro.is_square());
+    }
+
+    #[test]
+    fn micro_pdf417_handles_variants_with_a_centre_pattern() {
+        // Variants with three or more data columns add a ten-module centre
+        // pattern. A one-module allowance used to panic at 44 ASCII bytes.
+        for len in 1..=150usize {
+            let bytes = vec![b'A'; len];
+            if let Ok(grid) = code_grid(
+                CodeSymbology::MicroPdf417,
+                &bytes,
+                QrEcLevel::M,
+                MicroQrVersion::Auto,
+                DataMatrixSymbol::Square,
+            ) {
+                assert!(grid.cols > 0 && grid.rows > 0);
+                if len >= 44 {
+                    assert_eq!((grid.cols - 31) % 17, 0, "len={len}, cols={}", grid.cols);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pdf417_rejects_empty_and_non_utf8_bytes() {
+        assert!(code_grid(
+            CodeSymbology::Pdf417,
+            b"",
+            QrEcLevel::M,
+            MicroQrVersion::Auto,
+            DataMatrixSymbol::Square
+        )
+        .is_err());
+        for symbology in [CodeSymbology::Pdf417, CodeSymbology::MicroPdf417] {
+            let err = code_grid(
+                symbology,
+                &[0xff, 0xfe],
+                QrEcLevel::M,
+                MicroQrVersion::Auto,
+                DataMatrixSymbol::Square,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("UTF-8"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pdf417_rasters_are_black_and_white_with_a_quiet_zone() {
+        for (symbology, expected) in [
+            (CodeSymbology::Pdf417, (122, 11)),
+            (CodeSymbology::MicroPdf417, (40, 30)),
+        ] {
+            let img = rasterize_code(
+                symbology,
+                b"HELLO",
+                1,
+                1,
+                QrEcLevel::M,
+                MicroQrVersion::Auto,
+            )
+            .unwrap();
+            assert_eq!((img.width, img.height), expected);
+            assert!(img.data.iter().all(|v| *v == 0 || *v == 255));
+            for x in 0..img.width as usize {
+                assert_eq!(img.data[x], 255);
+                assert_eq!(
+                    img.data[(img.height as usize - 1) * img.width as usize + x],
+                    255
+                );
+            }
+            for y in 0..img.height as usize {
+                assert_eq!(img.data[y * img.width as usize], 255);
+                assert_eq!(
+                    img.data[y * img.width as usize + img.width as usize - 1],
+                    255
+                );
+            }
+        }
     }
 }

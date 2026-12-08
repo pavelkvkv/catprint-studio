@@ -375,7 +375,7 @@ pub enum ObjectKind {
         paint: Vec<PaintStroke>,
     },
     /// Machine-readable code: DataMatrix (square or rectangular ECC-200),
-    /// QR and Micro QR.
+    /// QR, Micro QR, PDF417 and MicroPDF417.
     Code(CodeObject),
 }
 

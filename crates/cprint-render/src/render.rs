@@ -9,7 +9,7 @@ use crate::effects::apply_effects;
 use crate::error::RenderError;
 use crate::gray::GrayImage;
 use crate::pack::{mask_bits, pack_raster};
-use crate::resize::{resize_gray, transform_gray, transform_gray_swapped, ResizeMode};
+use crate::resize::{resize_gray, transform_gray, transform_gray_preserving, ResizeMode};
 use crate::shape;
 use crate::text::FontBook;
 
@@ -430,14 +430,29 @@ impl Renderer {
                 object.transform.h.round().max(1.0) as u32,
             )
         };
-        // A 90°/270° turn makes the axis-aligned frame swap its sides. Codes
-        // and pix-to-pix art must keep every module, so render into that
-        // swapped frame instead of clipping the rotated raster.
-        let turn = object.transform.rotation_deg.rem_euclid(360.0);
-        let quarter_turn =
-            pix_to_pix && ((turn - 90.0).abs() < 1e-3 || (turn - 270.0).abs() < 1e-3);
-        let (target_w, target_h) = if quarter_turn {
-            (frame_h, frame_w)
+        // Codes and pix-to-pix art are rendered into the axis-aligned
+        // bounding box of the rotated frame. A same-size frame would cut off
+        // the corners of any non-right angle. Snap the trigonometric values so
+        // exact 0/90/180/270 keep their previous integer dimensions.
+        let rad = object.transform.rotation_deg.to_radians().abs();
+        let snap = |v: f32| {
+            if v < 1e-6 {
+                0.0
+            } else if (v - 1.0).abs() < 1e-6 {
+                1.0
+            } else {
+                v
+            }
+        };
+        let c = snap(rad.cos().abs());
+        let s = snap(rad.sin().abs());
+        let (target_w, target_h) = if pix_to_pix {
+            let fw = frame_w as f32;
+            let fh = frame_h as f32;
+            (
+                (fw * c + fh * s).ceil().max(1.0) as u32,
+                (fw * s + fh * c).ceil().max(1.0) as u32,
+            )
         } else {
             (frame_w, frame_h)
         };
@@ -460,20 +475,20 @@ impl Renderer {
         } else {
             resize_gray(&local, frame_w, frame_h, ResizeMode::Bilinear)
         };
-        let mut transformed = if quarter_turn {
-            transform_gray_swapped(&resized, target_w, target_h, &object.transform, pix_to_pix)
+        let mut transformed = if pix_to_pix {
+            transform_gray_preserving(&resized, target_w, target_h, &object.transform, true)
         } else {
-            transform_gray(&resized, frame_w, frame_h, &object.transform, pix_to_pix)
+            transform_gray(&resized, frame_w, frame_h, &object.transform, false)
         };
         // Tonal effects are applied after geometry (spec §5 order).
         apply_effects(&mut transformed, effects);
         let bit_stride = bytes_per_row(target_w);
-        // The swapped frame shares the unrotated centre, so its top-left
+        // The enlarged frame shares the unrotated centre, so its top-left
         // corner moves by half the difference between the sides.
-        let (origin_x, origin_y) = if quarter_turn {
+        let (origin_x, origin_y) = if pix_to_pix {
             (
-                object.transform.x + (frame_w as f32 - frame_h as f32) * 0.5,
-                object.transform.y + (frame_h as f32 - frame_w as f32) * 0.5,
+                object.transform.x + (frame_w as f32 - target_w as f32) * 0.5,
+                object.transform.y + (frame_h as f32 - target_h as f32) * 0.5,
             )
         } else {
             (object.transform.x, object.transform.y)
@@ -1382,6 +1397,95 @@ mod code_render_tests {
                 "{angle}° raster must be taller than wide"
             );
         }
+    }
+
+    #[test]
+    fn arbitrary_rotation_of_a_rectangular_code_keeps_all_modules() {
+        let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+        if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+            code.data_matrix_symbol = cprint_doc::DataMatrixSymbol::Rect8x18;
+        }
+        let base = Renderer::new().render(&doc, &params()).unwrap();
+        let ink = |out: &RenderOutput| out.packed.data.iter().map(|b| b.count_ones()).sum::<u32>();
+        let ink_base = ink(&base);
+        assert!(ink_base > 0);
+
+        for angle in [30.0, -30.0, 137.0] {
+            let mut rotated = doc.clone();
+            rotated.objects[0].transform.rotation_deg = angle;
+            let out = Renderer::new().render(&rotated, &params()).unwrap();
+            let kept = ink(&out) as f32 / ink_base as f32;
+            assert!(
+                (0.95..=1.05).contains(&kept),
+                "{angle}° kept only {kept:.3} of the ink; the rotated frame clipped modules"
+            );
+        }
+    }
+
+    #[test]
+    fn both_pdf417_families_reach_the_shared_packaging_pipeline() {
+        for symbology in [
+            cprint_doc::CodeSymbology::Pdf417,
+            cprint_doc::CodeSymbology::MicroPdf417,
+        ] {
+            let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+            if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+                code.symbology = symbology;
+            }
+            let out = Renderer::new().render(&doc, &params()).unwrap();
+            assert!(!out.packed.is_empty(), "{symbology:?}");
+            assert!(raster_is_valid(&out.packed, 384, 256));
+            assert!(!out
+                .warnings
+                .iter()
+                .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+            assert!(out.original.data.contains(&0));
+        }
+    }
+
+    #[test]
+    fn non_utf8_pdf417_warns_without_panicking() {
+        let mut doc = doc_with_code("", vec![0xff, 0xfe], 2);
+        if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+            code.symbology = cprint_doc::CodeSymbology::Pdf417;
+        }
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        assert!(out.packed.is_empty());
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| matches!(w, RenderWarning::CodeInvalid { .. })));
+    }
+
+    #[test]
+    fn arbitrary_rotation_keeps_the_code_centred() {
+        let mut doc = doc_with_code("HELLO", b"HELLO".to_vec(), 2);
+        if let ObjectKind::Code(code) = &mut doc.objects[0].kind {
+            code.data_matrix_symbol = cprint_doc::DataMatrixSymbol::Rect8x18;
+        }
+        let x = doc.objects[0].transform.x;
+        let y = doc.objects[0].transform.y;
+        // 40×20 raster, so the unrotated frame centre is (x+20, y+10).
+        doc.objects[0].transform.w = 40.0;
+        doc.objects[0].transform.h = 20.0;
+        doc.objects[0].transform.rotation_deg = 30.0;
+        let out = Renderer::new().render(&doc, &params()).unwrap();
+        let mut min_x = u32::MAX;
+        let mut max_x = 0;
+        let mut min_y = u32::MAX;
+        let mut max_y = 0;
+        for row in 0..out.original.height {
+            for col in 0..out.original.width {
+                if out.original.get(col as i32, row as i32) == 0 {
+                    min_x = min_x.min(col);
+                    max_x = max_x.max(col);
+                    min_y = min_y.min(row);
+                    max_y = max_y.max(row);
+                }
+            }
+        }
+        assert!(((min_x + max_x) as f32 * 0.5 - (x + 20.0)).abs() <= 1.0);
+        assert!(((min_y + max_y) as f32 * 0.5 - (y + 10.0)).abs() <= 1.0);
     }
 
     #[test]

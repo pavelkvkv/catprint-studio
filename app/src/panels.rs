@@ -1496,6 +1496,21 @@ fn qr_option_items(
         .collect()
 }
 
+/// Only implemented symbologies are shown. `Code128`/`Aztec` stay in the
+/// model for additive `.cprint` support, not in the properties panel.
+fn symbology_items() -> Vec<(CodeSymbology, &'static str, bool, &'static str)> {
+    [
+        CodeSymbology::DataMatrix,
+        CodeSymbology::Qr,
+        CodeSymbology::MicroQr,
+        CodeSymbology::Pdf417,
+        CodeSymbology::MicroPdf417,
+    ]
+    .into_iter()
+    .map(|value| (value, value.label(), value.implemented(), ""))
+    .collect()
+}
+
 /// The shape row is shown only for DataMatrix; every standard symbol is
 /// offered and the auto-square default is always the first button.
 fn data_matrix_symbol_items() -> Vec<(DataMatrixSymbol, &'static str, bool, &'static str)> {
@@ -1537,21 +1552,7 @@ fn code_properties(
 
     // Only the types that can actually be encoded are shown; reserved values
     // stay in the model for additive .cprint support, not in the UI.
-    let symbology_items = [
-        (
-            CodeSymbology::DataMatrix,
-            "DataMatrix",
-            CodeSymbology::DataMatrix.implemented(),
-            "",
-        ),
-        (CodeSymbology::Qr, "QR", CodeSymbology::Qr.implemented(), ""),
-        (
-            CodeSymbology::MicroQr,
-            "Микро-QR",
-            CodeSymbology::MicroQr.implemented(),
-            "",
-        ),
-    ];
+    let symbology_items = symbology_items();
     if let Some(value) = selectable_row(
         ui,
         "code_symbology",
@@ -2605,6 +2606,25 @@ mod tests {
         assert!(code.settings_error().is_none());
         code.symbology = CodeSymbology::MicroQr;
         assert!(code.settings_error().is_none());
+    }
+
+    #[test]
+    fn symbology_row_shows_pdf417_and_hides_reserved_types() {
+        let items = symbology_items();
+        let shown: Vec<CodeSymbology> = items.iter().map(|item| item.0).collect();
+        assert_eq!(
+            shown,
+            vec![
+                CodeSymbology::DataMatrix,
+                CodeSymbology::Qr,
+                CodeSymbology::MicroQr,
+                CodeSymbology::Pdf417,
+                CodeSymbology::MicroPdf417,
+            ]
+        );
+        assert!(items.iter().all(|item| item.2));
+        assert!(!shown.contains(&CodeSymbology::Code128));
+        assert!(!shown.contains(&CodeSymbology::Aztec));
     }
 
     #[test]

@@ -329,6 +329,35 @@ mod code_roundtrip {
     }
 
     #[test]
+    fn pdf417_symbologies_survive_the_project_container() {
+        for symbology in [
+            crate::CodeSymbology::Pdf417,
+            crate::CodeSymbology::MicroPdf417,
+        ] {
+            let mut doc = Document::new();
+            let code = CodeObject {
+                symbology,
+                input: "HELLO".into(),
+                bytes: b"HELLO".to_vec(),
+                ..Default::default()
+            };
+            doc.add_object(SceneObject::new(
+                1,
+                "Код",
+                Transform::new(10.0, 20.0, 120.0, 40.0),
+                ObjectKind::Code(code.clone()),
+            ));
+            let bytes = project_to_bytes(&doc).unwrap();
+            let loaded = project_from_bytes(&bytes).unwrap();
+            assert_eq!(loaded.format_version, FORMAT_VERSION);
+            let ObjectKind::Code(got) = &loaded.objects[0].kind else {
+                panic!("expected a code object");
+            };
+            assert_eq!(got, &code);
+        }
+    }
+
+    #[test]
     fn qr_settings_survive_project_roundtrip() {
         let mut doc = Document::new();
         for (symbology, level, version) in [

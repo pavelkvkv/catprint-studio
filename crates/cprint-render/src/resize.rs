@@ -113,7 +113,9 @@ fn transform_gray_impl(
     dh: u32,
     transform: &Transform,
     pix_to_pix: bool,
-    swap_axes: bool,
+    // Destination may be larger than the source (a rotated bounding box):
+    // sample one source pixel per destination pixel without rescaling.
+    unit_scale: bool,
 ) -> GrayImage {
     let dw = dw.max(1);
     let dh = dh.max(1);
@@ -128,15 +130,13 @@ fn transform_gray_impl(
         let dcy = (dh - 1) as f32 * 0.5;
         let scx = (src.width - 1) as f32 * 0.5;
         let scy = (src.height - 1) as f32 * 0.5;
-        // A quarter turn maps the source x axis onto the destination y axis.
-        // Without swapping the scales the long side falls outside the frame.
-        let sx_scale = if swap_axes {
-            src.width as f32 / dh.max(1) as f32
+        let sx_scale = if unit_scale {
+            1.0
         } else {
             src.width as f32 / dw as f32
         };
-        let sy_scale = if swap_axes {
-            src.height as f32 / dw.max(1) as f32
+        let sy_scale = if unit_scale {
+            1.0
         } else {
             src.height as f32 / dh as f32
         };
@@ -162,13 +162,13 @@ fn transform_gray_impl(
         let dcy = dh as f32 * 0.5;
         let scx = src.width as f32 * 0.5;
         let scy = src.height as f32 * 0.5;
-        let sx_scale = if swap_axes {
-            src.width as f32 / dh.max(1) as f32
+        let sx_scale = if unit_scale {
+            1.0
         } else {
             src.width as f32 / dw as f32
         };
-        let sy_scale = if swap_axes {
-            src.height as f32 / dw.max(1) as f32
+        let sy_scale = if unit_scale {
+            1.0
         } else {
             src.height as f32 / dh as f32
         };
@@ -204,10 +204,11 @@ pub fn transform_gray(
     transform_gray_impl(src, dw, dh, transform, pix_to_pix, false)
 }
 
-/// Quarter-turn rotation into a frame whose sides are swapped, so no module of
-/// a rectangular code is clipped. The caller supplies `dw = src.height` and
-/// `dh = src.width` and positions the swapped frame around the same centre.
-pub fn transform_gray_swapped(
+/// Rotation into a destination that may be larger than the source, e.g. the
+/// axis-aligned bounding box of an arbitrarily rotated code. The caller keeps
+/// one source pixel per destination pixel and positions the frame around the
+/// same centre, so no module is clipped at any angle.
+pub fn transform_gray_preserving(
     src: &GrayImage,
     dw: u32,
     dh: u32,
@@ -331,7 +332,7 @@ mod tests {
             (270.0, vec![200, 210, 120, 130, 60, 70, 0, 10]),
         ] {
             t.rotation_deg = angle;
-            let out = transform_gray_swapped(&src, 2, 4, &t, true);
+            let out = transform_gray_preserving(&src, 2, 4, &t, true);
             assert_eq!((out.width, out.height), (2, 4), "{angle}°");
             assert_eq!(out.data, expected, "{angle}° must rotate the right way");
             assert!(out.data.iter().all(|v| *v != 255));

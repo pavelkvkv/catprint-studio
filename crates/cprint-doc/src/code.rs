@@ -4,8 +4,8 @@
 //! last successfully decoded `bytes`. Invalid drafts stay editable and survive
 //! `.cprint` round-trips; the renderer uses `bytes` when `resolve()` fails.
 //! Implemented: DataMatrix ECC-200 (square or one of six standard rectangles),
-//! QR and Micro QR. `Code128`/`Aztec` are reserved enumeration values for the
-//! next stage.
+//! QR, Micro QR, PDF417 and MicroPDF417. `Code128`/`Aztec` are reserved
+//! enumeration values for the next stage.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +21,8 @@ pub enum CodeSymbology {
     DataMatrix,
     Qr,
     MicroQr,
+    Pdf417,
+    MicroPdf417,
     Code128,
     Aztec,
 }
@@ -31,6 +33,8 @@ impl CodeSymbology {
             Self::DataMatrix => "DataMatrix",
             Self::Qr => "QR",
             Self::MicroQr => "Микро-QR",
+            Self::Pdf417 => "PDF417",
+            Self::MicroPdf417 => "Микро-PDF417",
             Self::Code128 => "Code 128",
             Self::Aztec => "Aztec",
         }
@@ -38,7 +42,10 @@ impl CodeSymbology {
 
     /// Whether this symbology can actually be encoded today.
     pub const fn implemented(self) -> bool {
-        matches!(self, Self::DataMatrix | Self::Qr | Self::MicroQr)
+        matches!(
+            self,
+            Self::DataMatrix | Self::Qr | Self::MicroQr | Self::Pdf417 | Self::MicroPdf417
+        )
     }
 }
 
@@ -526,7 +533,10 @@ impl CodeObject {
                 }
                 None
             }
-            CodeSymbology::DataMatrix | CodeSymbology::Qr => None,
+            CodeSymbology::DataMatrix
+            | CodeSymbology::Qr
+            | CodeSymbology::Pdf417
+            | CodeSymbology::MicroPdf417 => None,
         }
     }
 
@@ -1121,6 +1131,26 @@ mod tests {
         assert_eq!(code.settings_error(), None);
         code.symbology = CodeSymbology::MicroQr;
         assert_eq!(code.settings_error(), None);
+    }
+
+    #[test]
+    fn pdf417_symbologies_are_implemented_and_ignore_qr_settings() {
+        assert_eq!(CodeSymbology::Pdf417.label(), "PDF417");
+        assert_eq!(CodeSymbology::MicroPdf417.label(), "Микро-PDF417");
+        for symbology in [CodeSymbology::Pdf417, CodeSymbology::MicroPdf417] {
+            assert!(symbology.implemented());
+            let code = CodeObject {
+                symbology,
+                input: "HELLO".into(),
+                qr_ec_level: QrEcLevel::H,
+                micro_qr_version: MicroQrVersion::M3,
+                data_matrix_symbol: DataMatrixSymbol::Rect8x18,
+                ..Default::default()
+            };
+            assert_eq!(code.settings_error(), None);
+        }
+        assert!(!CodeSymbology::Code128.implemented());
+        assert!(!CodeSymbology::Aztec.implemented());
     }
 
     #[test]
