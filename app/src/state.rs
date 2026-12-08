@@ -105,6 +105,8 @@ pub enum Units {
 pub enum DrawTool {
     Select,
     Pencil,
+    /// One source pixel = one printer dot, no brush width.
+    PixelPencil,
     Eraser,
 }
 

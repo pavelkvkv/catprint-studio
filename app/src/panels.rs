@@ -809,13 +809,23 @@ fn tools_tab(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.selectable_value(&mut app.tool, DrawTool::Select, "Выбор");
         ui.selectable_value(&mut app.tool, DrawTool::Pencil, "Карандаш");
+        ui.selectable_value(&mut app.tool, DrawTool::PixelPencil, "Пиксель")
+            .on_hover_text("Один пиксель источника = одна печатная точка");
         ui.selectable_value(&mut app.tool, DrawTool::Eraser, "Ластик");
     });
-    ui.add(
-        egui::Slider::new(&mut app.brush_dots, 1.0..=40.0)
-            .text("кисть, точек")
-            .logarithmic(true),
-    );
+    if app.tool == DrawTool::PixelPencil {
+        ui.label(
+            RichText::new("Кисть фиксирована: 1 пиксель источника = 1 точка.")
+                .small()
+                .weak(),
+        );
+    } else {
+        ui.add(
+            egui::Slider::new(&mut app.brush_dots, 1.0..=40.0)
+                .text("кисть, точек")
+                .logarithmic(true),
+        );
+    }
     ui.label(
         RichText::new("Shift — прямая от начала мазка, Ctrl — шаг 90°.")
             .small()

@@ -70,6 +70,8 @@ pub enum CanvasDrag {
         stroke_index: usize,
         start: (f32, f32),
         erase: bool,
+        /// Pixel pencil: integer source pixels, one printer dot wide.
+        pixel: bool,
     },
     Guide {
         id: u64,
@@ -219,6 +221,39 @@ fn draw_target(app: &App, press: Pos2) -> Option<(ObjectId, (f32, f32, f32))> {
     let obj = app.doc.object(id)?;
     let source = canvas_to_source(app, obj, press)?;
     Some((id, source))
+}
+
+/// Integer pixel path between two source points (Bresenham), inclusive.
+/// The pixel pencil stores actual source pixels instead of interpolated
+/// subpixel positions, so one step is exactly one printer dot.
+fn pixel_line(from: (f32, f32), to: (f32, f32)) -> Vec<PaintPoint> {
+    let (mut x0, mut y0) = (from.0.round() as i32, from.1.round() as i32);
+    let (x1, y1) = (to.0.round() as i32, to.1.round() as i32);
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut points = Vec::new();
+    loop {
+        points.push(PaintPoint {
+            x: x0 as f32,
+            y: y0 as f32,
+        });
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    points
 }
 
 fn snap_targets(app: &App, exclude: &[ObjectId]) -> (Vec<f32>, Vec<f32>) {
@@ -608,9 +643,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         };
         if let Some((id, (sx, sy, scale))) = paint_target {
             let erase = app.tool == DrawTool::Eraser;
-            let size = (app.brush_dots / scale).max(1.0);
+            let pixel = app.tool == DrawTool::PixelPencil;
+            let size = if pixel {
+                1.0
+            } else {
+                (app.brush_dots / scale).max(1.0)
+            };
+            let start = if pixel {
+                (sx.round(), sy.round())
+            } else {
+                (sx, sy)
+            };
             let stroke = PaintStroke {
-                points: vec![PaintPoint { x: sx, y: sy }],
+                points: vec![PaintPoint {
+                    x: start.0,
+                    y: start.1,
+                }],
                 size,
                 erase,
             };
@@ -628,8 +676,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.canvas_drag = Some(CanvasDrag::Paint {
                 id,
                 stroke_index,
-                start: (sx, sy),
+                start,
                 erase,
+                pixel,
             });
             app.render_dirty = true;
             app.last_change = std::time::Instant::now();
@@ -1013,6 +1062,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     stroke_index,
                     start,
                     erase: _,
+                    pixel,
                 } => {
                     let Some(obj) = app.doc.object(*id).cloned() else {
                         return;
@@ -1029,12 +1079,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             nx = start.0;
                         }
                     }
+                    if *pixel {
+                        nx = nx.round();
+                        ny = ny.round();
+                    }
                     if let Some(obj) = app.doc.object_mut(*id) {
                         if let ObjectKind::Image { paint, .. }
                         | ObjectKind::PixToPix { paint, .. } = &mut obj.kind
                         {
                             if let Some(stroke) = paint.get_mut(*stroke_index) {
-                                if shift {
+                                if *pixel {
+                                    // Connect whole source pixels: one printer
+                                    // dot per step, no interpolated subpixels.
+                                    let target = if shift { *start } else { (nx, ny) };
+                                    if shift || stroke.points.is_empty() {
+                                        stroke.points.clear();
+                                        stroke.points.push(PaintPoint {
+                                            x: start.0,
+                                            y: start.1,
+                                        });
+                                    }
+                                    let from =
+                                        stroke.points.last().map(|p| (p.x, p.y)).unwrap_or(*start);
+                                    for point in pixel_line(from, target) {
+                                        let duplicate = stroke.points.last().is_some_and(|last| {
+                                            last.x == point.x && last.y == point.y
+                                        });
+                                        if !duplicate {
+                                            stroke.points.push(point);
+                                        }
+                                    }
+                                } else if shift {
                                     stroke.points = vec![
                                         PaintPoint {
                                             x: start.0,
@@ -1920,6 +1995,23 @@ mod tests {
 
     fn t(x: f32, y: f32, w: f32, h: f32) -> Transform {
         Transform::new(x, y, w, h)
+    }
+
+    #[test]
+    fn pixel_line_walks_whole_pixels_including_both_ends() {
+        let line = pixel_line((0.0, 0.0), (3.0, 2.0));
+        assert_eq!(line.first().map(|p| (p.x, p.y)), Some((0.0, 0.0)));
+        assert_eq!(line.last().map(|p| (p.x, p.y)), Some((3.0, 2.0)));
+        assert_eq!(line.len(), 4, "max(dx, dy) + 1 pixels");
+        for pair in line.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!((a.x - b.x).abs() <= 1.0 && (a.y - b.y).abs() <= 1.0);
+            assert_ne!((a.x, a.y), (b.x, b.y));
+        }
+        // A vertical stroke is a straight run of pixels.
+        let vertical = pixel_line((2.9, 1.2), (2.9, 4.9));
+        assert_eq!(vertical.len(), 5, "rows 1 through 5 inclusive");
+        assert!(vertical.iter().all(|p| p.x == 3.0));
     }
 
     #[test]
