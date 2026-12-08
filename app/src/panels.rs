@@ -330,6 +330,16 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                         app.add_image_dialog(true);
                         ui.close();
                     }
+                    if ui
+                        .button("Слой для рисования")
+                        .on_hover_text(
+                            "Пустой слой на всю страницу: сразу можно рисовать карандашом",
+                        )
+                        .clicked()
+                    {
+                        app.add_paint_layer();
+                        ui.close();
+                    }
                     ui.separator();
                     let has = app.primary_selection().is_some();
                     if ui
@@ -533,6 +543,13 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                 }
                 if ui.button("Pix-to-pix").clicked() {
                     app.add_image_dialog(true);
+                }
+                if ui
+                    .button("+ Слой")
+                    .on_hover_text("Пустой слой на всю страницу: сразу можно рисовать карандашом")
+                    .clicked()
+                {
+                    app.add_paint_layer();
                 }
             });
             ui.separator();

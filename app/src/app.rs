@@ -1012,6 +1012,39 @@ impl App {
         self.record_edit(None);
     }
 
+    /// Adds a blank 1:1 paint layer covering the current page.
+    ///
+    /// The pencil and eraser already paint on `PixToPix` objects, so this
+    /// gives the user a surface to draw on without importing an image first.
+    pub fn add_paint_layer(&mut self) {
+        let w = self.paper_width_dots().max(1);
+        let h = self.doc.canvas_height_dots.max(1);
+        let img = image::GrayImage::from_pixel(w, h, image::Luma([255]));
+        let mut png = Vec::new();
+        if image::DynamicImage::ImageLuma8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .is_err()
+        {
+            self.toast("Не удалось создать слой для рисования", true);
+            return;
+        }
+        let name = "Слой для рисования";
+        let asset_id = self.doc.add_asset(name, name, w, h, png);
+        let id = self.doc.add_object(SceneObject::new(
+            0,
+            name,
+            Transform::new(0.0, 0.0, w as f32, h as f32),
+            ObjectKind::PixToPix {
+                asset_id,
+                scale: 1,
+                paint: Vec::new(),
+            },
+        ));
+        self.select_only(id);
+        self.record_edit(None);
+        self.toast("Слой добавлен — рисуйте карандашом", false);
+    }
+
     pub fn add_text(&mut self) {
         let dpm = self.dots_per_mm();
         let text = TextObject {
@@ -1861,6 +1894,28 @@ mod tests {
         );
         assert!(app.can_request_print());
         assert!(!app.can_print_now());
+    }
+
+    #[test]
+    fn paint_layer_is_a_full_page_pix_to_pix_surface() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let w = app.paper_width_dots();
+        let h = app.doc.canvas_height_dots;
+        app.add_paint_layer();
+        assert_eq!(app.doc.objects.len(), 1);
+        let obj = &app.doc.objects[0];
+        assert!((obj.transform.w - w as f32).abs() < 0.5);
+        assert!((obj.transform.h - h as f32).abs() < 0.5);
+        match &obj.kind {
+            cprint_doc::ObjectKind::PixToPix { asset_id, .. } => {
+                let asset = app.doc.asset(*asset_id).expect("layer asset");
+                assert_eq!((asset.width, asset.height), (w, h));
+            }
+            other => panic!("expected PixToPix, got {other:?}"),
+        }
+        assert_eq!(app.primary_selection(), Some(obj.id));
     }
 
     #[test]

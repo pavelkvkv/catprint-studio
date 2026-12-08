@@ -107,6 +107,23 @@ fn print_dialog(app: &mut App, ctx: &egui::Context) {
                     ui.colored_label(Color32::from_rgb(255, 196, 70), format!("! {w}"));
                 }
             }
+            // A long empty tail wastes tape; offer the same one-click fit as
+            // the Paper tab instead of making the user guess the length.
+            if let Some((_, max_y, _)) = app.doc.content_vertical_span() {
+                let bottom = max_y.ceil().max(0.0) as u32;
+                let tail = app.doc.canvas_height_dots.saturating_sub(bottom);
+                let tail_mm = util::dots_to_mm(tail as f32, app.dpi());
+                if tail_mm >= 20.0 {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 196, 70),
+                        format!("Пустой хвост ленты ≈ {:.1} см", tail_mm / 10.0),
+                    );
+                    if ui.button("Подогнать длину под содержимое").clicked()
+                    {
+                        crate::panels::shrink_canvas_to_objects(app);
+                    }
+                }
+            }
 
             ui.separator();
             if let Some((sent, total)) = app.print_progress {
