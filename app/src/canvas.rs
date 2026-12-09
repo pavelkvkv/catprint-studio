@@ -282,6 +282,26 @@ fn extend_pixel_stroke(
     }
 }
 
+/// Paint target for a plain click: the selected image under the cursor, or
+/// the topmost visible image/Pix-to-pix when nothing suitable is selected.
+fn click_paint_target(app: &App, canvas: Pos2) -> Option<(ObjectId, (f32, f32, f32))> {
+    if app.tool == DrawTool::Select {
+        return None;
+    }
+    if let Some(target) = draw_target(app, canvas) {
+        return Some(target);
+    }
+    let id = hit_object(app, canvas)?;
+    let obj = app.doc.object(id)?;
+    if !matches!(
+        obj.kind,
+        ObjectKind::Image { .. } | ObjectKind::PixToPix { .. }
+    ) {
+        return None;
+    }
+    canvas_to_source(app, obj, canvas).map(|source| (id, source))
+}
+
 fn snap_targets(app: &App, exclude: &[ObjectId]) -> (Vec<f32>, Vec<f32>) {
     let w = app.paper_width_dots() as f32;
     let h = app.doc.canvas_height_dots as f32;
@@ -1311,32 +1331,77 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         || hit_guide_marker(press, &app.doc.guides, full, view, origin, zoom, 8.0).is_some();
 
     // ---------------- click (no drag) ----------------
-    if resp.clicked() && view.contains(press) && !guide_click {
+    if resp.clicked_by(egui::PointerButton::Primary) && view.contains(press) && !guide_click {
         if let Some(p) = resp.interact_pointer_pos() {
             let canvas_p = to_canvas(p);
-            let alt = ui.input(|i| i.modifiers.alt);
-            let hits = objects_at(app, canvas_p);
-            if alt && hits.len() > 1 {
-                // Cycle through overlapping objects (helps picking the right layer).
-                let current = app.primary_selection();
-                let next = hits
-                    .iter()
-                    .position(|id| Some(*id) == current)
-                    .map(|i| hits[(i + 1) % hits.len()])
-                    .unwrap_or(hits[0]);
-                app.select_only(next);
+            // A single click is a one-point stroke, not only a drag start.
+            let painted = if middle || space {
+                false
             } else {
-                match hits.first().copied() {
-                    Some(id) => {
-                        if shift {
-                            app.toggle_selection(id);
-                        } else {
-                            app.select_only(id);
+                click_paint_target(app, canvas_p).is_some_and(|(id, (sx, sy, scale))| {
+                    let erase = app.tool == DrawTool::Eraser;
+                    let pixel = app.tool == DrawTool::PixelPencil;
+                    let size = if pixel {
+                        1.0
+                    } else {
+                        (app.brush_dots / scale).max(1.0)
+                    };
+                    let (x, y) = if pixel {
+                        (sx.round(), sy.round())
+                    } else {
+                        (sx, sy)
+                    };
+                    let stroke = PaintStroke {
+                        points: vec![PaintPoint { x, y }],
+                        size,
+                        erase,
+                    };
+                    let pushed = if let Some(obj) = app.doc.object_mut(id) {
+                        match &mut obj.kind {
+                            ObjectKind::Image { paint, .. }
+                            | ObjectKind::PixToPix { paint, .. } => {
+                                paint.push(stroke);
+                                true
+                            }
+                            _ => false,
                         }
+                    } else {
+                        false
+                    };
+                    if pushed {
+                        app.select_only(id);
+                        app.render_dirty = true;
+                        app.last_change = std::time::Instant::now();
+                        app.record_edit(Some(CoalesceKey::new(Some(id), "paint")));
                     }
-                    None => {
-                        if !shift {
-                            app.clear_selection();
+                    pushed
+                })
+            };
+            if !painted {
+                let alt = ui.input(|i| i.modifiers.alt);
+                let hits = objects_at(app, canvas_p);
+                if alt && hits.len() > 1 {
+                    // Cycle through overlapping objects (helps picking the right layer).
+                    let current = app.primary_selection();
+                    let next = hits
+                        .iter()
+                        .position(|id| Some(*id) == current)
+                        .map(|i| hits[(i + 1) % hits.len()])
+                        .unwrap_or(hits[0]);
+                    app.select_only(next);
+                } else {
+                    match hits.first().copied() {
+                        Some(id) => {
+                            if shift {
+                                app.toggle_selection(id);
+                            } else {
+                                app.select_only(id);
+                            }
+                        }
+                        None => {
+                            if !shift {
+                                app.clear_selection();
+                            }
                         }
                     }
                 }

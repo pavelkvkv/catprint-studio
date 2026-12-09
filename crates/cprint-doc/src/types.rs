@@ -373,6 +373,10 @@ pub enum ObjectKind {
         scale: u32,
         #[serde(default)]
         paint: Vec<PaintStroke>,
+        /// White pixels are transparent: only painted strokes print. Additive
+        /// field; old projects stay opaque.
+        #[serde(default)]
+        transparent: bool,
     },
     /// Machine-readable code: DataMatrix (square or rectangular ECC-200),
     /// QR, Micro QR, PDF417 and MicroPDF417.

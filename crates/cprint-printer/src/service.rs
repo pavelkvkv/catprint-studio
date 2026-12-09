@@ -309,6 +309,8 @@ impl Worker {
         };
         let reply = &buffer[..count.min(buffer.len())];
         let replied = count > 0;
+        let raw: String = reply.iter().map(|byte| format!("{byte:02X}")).collect();
+        tracing::debug!(query = what, replied, reply = %raw, "printer query reply");
         let event = match kind {
             Query::Status => parse_status(reply).map(PrinterEvent::Status),
             Query::Serial => parse_serial(reply).map(PrinterEvent::Serial),
@@ -321,9 +323,14 @@ impl Worker {
         };
         match event {
             Some(event) => self.emit(event),
-            // Silence is not a malformed reply: a paper-out E19A stops
-            // answering the status query instead of returning garbage.
-            None if report_failure && replied => self.emit(PrinterEvent::Error {
+            // Status telemetry is optional: the E19A sometimes answers the
+            // status query with a non-status frame (or stops answering at
+            // all). That must not become a repeating user-facing error; the
+            // raw reply is logged above for diagnosis.
+            None if matches!(kind, Query::Status) => {
+                tracing::debug!(reply = %raw, "status reply could not be parsed");
+            }
+            None if report_failure => self.emit(PrinterEvent::Error {
                 message: format!("Принтер вернул некорректный {what}"),
                 detail: None,
             }),

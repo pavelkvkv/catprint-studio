@@ -929,6 +929,7 @@ impl App {
                 asset_id,
                 scale: 1,
                 paint: Vec::new(),
+                transparent: false,
             };
             (w as f32, h as f32, kind)
         } else {
@@ -1038,6 +1039,7 @@ impl App {
                 asset_id,
                 scale: 1,
                 paint: Vec::new(),
+                transparent: true,
             },
         ));
         self.select_only(id);
@@ -1912,9 +1914,14 @@ mod tests {
         assert!((obj.transform.w - w as f32).abs() < 0.5);
         assert!((obj.transform.h - h as f32).abs() < 0.5);
         match &obj.kind {
-            cprint_doc::ObjectKind::PixToPix { asset_id, .. } => {
+            cprint_doc::ObjectKind::PixToPix {
+                asset_id,
+                transparent,
+                ..
+            } => {
                 let asset = app.doc.asset(*asset_id).expect("layer asset");
                 assert_eq!((asset.width, asset.height), (w, h));
+                assert!(*transparent, "the blank layer must not hide objects below");
             }
             other => panic!("expected PixToPix, got {other:?}"),
         }
@@ -1924,6 +1931,49 @@ mod tests {
             crate::state::DrawTool::Pencil,
             "the layer is immediately drawable"
         );
+    }
+
+    #[test]
+    fn a_single_click_paints_one_point() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.add_paint_layer();
+        // The headless viewport is 1280×820; with no pan/zoom the paper centre
+        // is at the view centre, well inside the full-page layer.
+        run_input_frame(&ctx, &mut app, Vec::new());
+        app.fit_pending = false;
+        app.zoom = 1.0;
+        app.pan = egui::Vec2::ZERO;
+        let at = egui::pos2(527.5, 459.0);
+        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        run_input_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        let id = app.primary_selection().expect("layer stays selected");
+        let cprint_doc::ObjectKind::PixToPix { paint, .. } = &app.doc.object(id).unwrap().kind
+        else {
+            panic!("expected the paint layer");
+        };
+        assert_eq!(paint.len(), 1, "a click must create one stroke");
+        assert_eq!(paint[0].points.len(), 1, "a click is a one-point stroke");
     }
 
     #[test]

@@ -580,20 +580,25 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
             let mut raise: Option<u64> = None;
             let mut lower: Option<u64> = None;
             let mut start_rename: Option<u64> = None;
-            let mut reorder: Option<(u64, usize)> = None;
+            let mut drop_order: Option<Vec<u64>> = None;
+            let mut row_rects: Vec<(u64, egui::Rect)> = Vec::new();
 
             let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
             scroll = scroll.max_height(ui.available_height() - 8.0);
             scroll.show(ui, |ui| {
-                // Topmost first.
-                for (index, id, name, visible, locked) in objects.iter().rev() {
-                    let selected = app.selection.contains(id);
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(2, 1))
-                        .show(ui, |ui| {
-                            let (inner, dropped) = ui.dnd_drop_zone::<u64, _>(
-                                egui::Frame::new().inner_margin(egui::Margin::same(1)),
-                                |ui| {
+                // One drop zone for the whole list: the row under the pointer
+                // only decides the insertion point, and the empty area below
+                // the last row means "move to the bottom".
+                let (_, dropped) = ui.dnd_drop_zone::<u64, _>(
+                    egui::Frame::new().inner_margin(egui::Margin::same(1)),
+                    |ui| {
+                        ui.set_min_height(ui.available_height());
+                        // Topmost first.
+                        for (_index, id, name, visible, locked) in objects.iter().rev() {
+                            let selected = app.selection.contains(id);
+                            let row = egui::Frame::new()
+                                .inner_margin(egui::Margin::symmetric(2, 1))
+                                .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let eye = if *visible { "V" } else { "–" };
                                         if ui
@@ -679,13 +684,27 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                                             });
                                         }
                                     });
-                                },
-                            );
-                            let _ = inner;
-                            if let Some(payload) = dropped {
-                                reorder = Some((*payload, *index));
-                            }
-                        });
+                                });
+                            row_rects.push((*id, row.response.rect));
+                        }
+                    },
+                );
+                if let Some(dragged) = dropped {
+                    let dragged = *dragged;
+                    if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
+                        let display_ids: Vec<u64> =
+                            objects.iter().rev().map(|(_, id, ..)| *id).collect();
+                        let centers: Vec<(u64, f32)> = row_rects
+                            .iter()
+                            .map(|(id, rect)| (*id, rect.center().y))
+                            .collect();
+                        drop_order = Some(compute_drop_order(
+                            &display_ids,
+                            dragged,
+                            &centers,
+                            pointer.y,
+                        ));
+                    }
                 }
             });
 
@@ -731,14 +750,21 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
             if let Some(id) = delete {
                 app.delete_objects(&[id]);
             }
-            if let Some((dragged, target_index)) = reorder {
-                if let Some(src) = app.doc.object_index(dragged) {
-                    if src != target_index {
-                        let obj = app.doc.objects.remove(src);
-                        let insert_at = target_index.min(app.doc.objects.len());
-                        app.doc.objects.insert(insert_at, obj);
-                        app.record_edit(None);
-                    }
+            if let Some(order) = drop_order {
+                let current: Vec<u64> = app.doc.objects.iter().map(|obj| obj.id).collect();
+                if order.len() == current.len()
+                    && order.iter().all(|id| current.contains(id))
+                    && order != current
+                {
+                    let position: std::collections::HashMap<u64, usize> = order
+                        .iter()
+                        .enumerate()
+                        .map(|(index, id)| (*id, index))
+                        .collect();
+                    app.doc
+                        .objects
+                        .sort_by_key(|obj| position.get(&obj.id).copied().unwrap_or(usize::MAX));
+                    app.record_edit(None);
                 }
             }
         });
@@ -1275,9 +1301,18 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
             asset_id,
             scale,
             paint,
+            transparent,
         } => {
             let asset_id = *asset_id;
             let mut s = *scale;
+            if ui
+                .checkbox(transparent, "Прозрачный фон")
+                .on_hover_text("Белые пиксели не печатаются и не закрывают слои ниже")
+                .changed()
+            {
+                edited = true;
+                edit_key = Some(CoalesceKey::new(Some(id), "pix-transparent"));
+            }
             if !paint.is_empty() && ui.button("Очистить мазки").clicked() {
                 paint.clear();
                 edited = true;
@@ -1523,6 +1558,34 @@ fn qr_option_items(
             )
         })
         .collect()
+}
+
+/// Final document order (bottom-to-top) after dropping `dragged` at
+/// `pointer_y` inside the object list. `display_ids` is topmost-first and
+/// `row_centers` maps each visible row to its screen centre.
+fn compute_drop_order(
+    display_ids: &[u64],
+    dragged: u64,
+    row_centers: &[(u64, f32)],
+    pointer_y: f32,
+) -> Vec<u64> {
+    let others: Vec<u64> = display_ids
+        .iter()
+        .copied()
+        .filter(|id| *id != dragged)
+        .collect();
+    let before = others
+        .iter()
+        .filter(|id| {
+            row_centers
+                .iter()
+                .find(|(row_id, _)| row_id == *id)
+                .is_some_and(|(_, center_y)| *center_y < pointer_y)
+        })
+        .count();
+    let mut display = others;
+    display.insert(before.min(display.len()), dragged);
+    display.into_iter().rev().collect()
 }
 
 /// Code 128 needs a ten-module quiet zone; every other symbology keeps the
@@ -2786,5 +2849,27 @@ mod tests {
                 assert_ne!(primary, caption(label), "{prefix:?}");
             }
         }
+    }
+
+    #[test]
+    fn object_list_drop_order_covers_the_whole_list() {
+        // Display order is topmost-first: doc order [1, 2, 3] shows [3, 2, 1].
+        let display = [3u64, 2, 1];
+        let centers = [(3u64, 10.0f32), (2, 30.0), (1, 50.0)];
+        // Below the last row: the dragged object goes to the bottom.
+        assert_eq!(
+            compute_drop_order(&display, 3, &centers, 100.0),
+            vec![3, 1, 2]
+        );
+        // Above the first row: top of the display, top of the document.
+        assert_eq!(
+            compute_drop_order(&display, 1, &centers, 0.0),
+            vec![2, 3, 1]
+        );
+        // Between rows 3 and 2.
+        assert_eq!(
+            compute_drop_order(&display, 1, &centers, 20.0),
+            vec![2, 1, 3]
+        );
     }
 }

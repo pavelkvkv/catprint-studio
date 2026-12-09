@@ -201,6 +201,7 @@ impl Renderer {
                         quant,
                         false,
                         *nearest,
+                        false,
                         &mut original,
                         &mut ink,
                         stride,
@@ -215,6 +216,7 @@ impl Renderer {
                     asset_id,
                     scale,
                     paint,
+                    transparent,
                 } => {
                     let mut source = self.decode_asset(*asset_id, doc)?;
                     apply_paint(&mut source, paint);
@@ -240,6 +242,7 @@ impl Renderer {
                         &quant,
                         true,
                         true,
+                        *transparent,
                         &mut original,
                         &mut ink,
                         stride,
@@ -289,6 +292,7 @@ impl Renderer {
                         &quant,
                         true,
                         true,
+                        false,
                         &mut original,
                         &mut ink,
                         stride,
@@ -413,6 +417,8 @@ impl Renderer {
         quant: &cprint_doc::QuantSettings,
         pix_to_pix: bool,
         nearest: bool,
+        // White pixels leave the layers below untouched (transparent layer).
+        transparent_white: bool,
         original: &mut GrayImage,
         ink: &mut [u8],
         stride: usize,
@@ -517,7 +523,13 @@ impl Renderer {
                 if px < 0 || px as u32 >= paper_width {
                     continue;
                 }
-                original.set(px, py, transformed.get(x, y));
+                let value = transformed.get(x, y);
+                // A transparent layer prints strokes only: white pixels leave
+                // the ink and grayscale already composited below untouched.
+                if transparent_white && value == 255 {
+                    continue;
+                }
+                original.set(px, py, value);
                 let on = bit_at(&bits, bit_stride, x as usize, y as usize);
                 set_ink_bit(ink, stride, head, offset + px as u32, py as u32, on);
             }
@@ -897,6 +909,7 @@ mod tests {
                 asset_id: asset,
                 scale: 2,
                 paint: Vec::new(),
+                transparent: false,
             },
         ));
         let out = Renderer::new().render(&doc, &params()).unwrap();
@@ -1212,6 +1225,65 @@ mod paint_tests {
             )
             .unwrap();
         bytes
+    }
+
+    fn png_luma(w: u32, h: u32, value: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(w, h, image::Luma([value])))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn transparent_pix_to_pix_prints_only_its_strokes() {
+        let mut doc = Document::new();
+        let background = doc.add_asset("bg", "bg.png", 16, 16, png_luma(16, 16, 0));
+        doc.add_object(SceneObject::new(
+            0,
+            "Фон",
+            Transform::new(0.0, 0.0, 100.0, 100.0),
+            ObjectKind::Image {
+                asset_id: background,
+                crop: None,
+                effects: EffectStack::default(),
+                quant: QuantSettings::Threshold { threshold: 128 },
+                nearest: true,
+                paint: Vec::new(),
+            },
+        ));
+        let layer = doc.add_asset("layer", "layer.png", 8, 8, png_luma(8, 8, 255));
+        doc.add_object(SceneObject::new(
+            1,
+            "Слой",
+            Transform::new(0.0, 0.0, 64.0, 64.0),
+            ObjectKind::PixToPix {
+                asset_id: layer,
+                scale: 8,
+                paint: Vec::new(),
+                transparent: true,
+            },
+        ));
+        let out = Renderer::new()
+            .render(&doc, &RenderParams::default())
+            .unwrap();
+        assert_eq!(
+            out.original.get(5, 5),
+            0,
+            "a transparent white layer must not cover the object below"
+        );
+
+        // Switching the property to the opaque white background covers it.
+        if let ObjectKind::PixToPix { transparent, .. } = &mut doc.objects[1].kind {
+            *transparent = false;
+        }
+        let out = Renderer::new()
+            .render(&doc, &RenderParams::default())
+            .unwrap();
+        assert_eq!(out.original.get(5, 5), 255);
     }
 
     #[test]

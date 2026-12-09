@@ -474,3 +474,34 @@ fn a_silent_printer_is_not_reported_as_a_malformed_status() {
         replied: false,
     }));
 }
+
+#[test]
+fn an_unparsable_status_reply_is_logged_not_toasted() {
+    let state = Arc::new(Mutex::new(MockState::new()));
+    // The E19A sometimes answers the status query with a frame this parser
+    // does not understand; that must not raise a repeating user-facing error.
+    state.lock().unwrap().responses = VecDeque::from(vec![b"\x00\xFFgarbage".to_vec()]);
+    let service = service_with(&state, None);
+    service.send(PrinterCommand::Connect {
+        mac: "26:00:01:01:E1:9A".into(),
+        channel: 2,
+    });
+    collect_until(&service, |event| {
+        matches!(event, PrinterEvent::State(PrinterState::Ready))
+    });
+    service.send(PrinterCommand::QueryStatus);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while state.lock().unwrap().writes.len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut extra = Vec::new();
+    while let Some(event) = service.recv_timeout(Duration::from_millis(150)) {
+        extra.push(event);
+    }
+    assert!(
+        !extra
+            .iter()
+            .any(|event| matches!(event, PrinterEvent::Error { .. })),
+        "unparsable status must not be a toast: {extra:?}"
+    );
+}

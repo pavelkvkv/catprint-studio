@@ -693,6 +693,7 @@ mod guide_tests {
                 asset_id: asset,
                 scale: 4,
                 paint: Vec::new(),
+                transparent: false,
             },
         ));
         assert_eq!(doc.fit_all_into_checked(24.0, 24.0), Ok(true));
