@@ -691,7 +691,9 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                 );
                 if let Some(dragged) = dropped {
                     let dragged = *dragged;
-                    if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
+                    let pointer =
+                        ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
+                    if let Some(pointer) = pointer {
                         let display_ids: Vec<u64> =
                             objects.iter().rev().map(|(_, id, ..)| *id).collect();
                         let centers: Vec<(u64, f32)> = row_rects
