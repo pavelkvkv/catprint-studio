@@ -16,6 +16,7 @@ cprint-printer = { workspace = true }
 
 eframe = { version = "0.32", default-features = false, features = ["wgpu", "wayland", "x11"] }
 egui = "0.32"
+egui-phosphor = "0.10"
 # eframe disables wgpu's default features; enable Linux backends explicitly.
 wgpu = { version = "25", default-features = false, features = ["vulkan", "gles", "wgsl"] }
 image = { workspace = true }

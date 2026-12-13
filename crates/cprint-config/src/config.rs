@@ -88,6 +88,32 @@ fn default_idle_disconnect() -> u64 {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
+pub struct ConnectConfig {
+    pub auto_connect: bool,
+    pub retry_min_secs: f32,
+    pub retry_max_secs: f32,
+    pub retry_total_secs: u64,
+    pub keep_connected: bool,
+    pub prevent_sleep: bool,
+    pub sleep_poll_mins: u64,
+}
+
+impl Default for ConnectConfig {
+    fn default() -> Self {
+        Self {
+            auto_connect: true,
+            retry_min_secs: 0.0,
+            retry_max_secs: 5.0,
+            retry_total_secs: 60,
+            keep_connected: false,
+            prevent_sleep: false,
+            sleep_poll_mins: 3,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct AppConfig {
     /// `None` means "no explicit choice"; the app falls back to the built-in
     /// profile/paper. An omitted key also deserialises to `None`.
@@ -97,6 +123,8 @@ pub struct AppConfig {
     pub active_paper_profile_id: Option<String>,
     pub editor: EditorConfig,
     pub print: PrintConfig,
+    #[serde(default)]
+    pub connect: ConnectConfig,
     pub output_mode: String,
 }
 
@@ -107,6 +135,7 @@ impl Default for AppConfig {
             active_paper_profile_id: Some("paper-57".to_string()),
             editor: EditorConfig::default(),
             print: PrintConfig::default(),
+            connect: ConnectConfig::default(),
             output_mode: "bw".to_string(),
         }
     }
@@ -188,6 +217,12 @@ fn backfill_builtin_caps(profiles: &mut [DeviceProfile], raw: &toml::Value) {
             .is_some_and(|caps| caps.contains_key("paper_error_ambiguous"));
         if !mentioned {
             profile.caps.paper_error_ambiguous = builtin.caps.paper_error_ambiguous;
+        }
+        // Older builds stored `density_effective = false` for the E19A before
+        // the command was measured on hardware. Profiles the user explicitly
+        // marked as manually overridden keep their caps.
+        if !profile.caps.overridden {
+            profile.caps.density_effective = builtin.caps.density_effective;
         }
     }
 }
@@ -295,6 +330,38 @@ mod tests {
     }
 
     #[test]
+    fn old_toml_without_connect_section_gets_connect_defaults() {
+        let config: AppConfig = toml::from_str(
+            r#"
+active_profile_id = "yhk-e19a"
+output_mode = "bw"
+
+[editor]
+theme = "dark"
+units = "mm"
+snapping = true
+default_dither = "floyd_steinberg"
+min_text_height_dots = 12.0
+autosave_secs = 60
+
+[print]
+density = 25
+feed_lines = 3
+disconnect_after_job = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.connect, ConnectConfig::default());
+        assert!(config.connect.auto_connect);
+        assert_eq!(config.connect.retry_min_secs, 0.0);
+        assert_eq!(config.connect.retry_max_secs, 5.0);
+        assert_eq!(config.connect.retry_total_secs, 60);
+        assert!(!config.connect.keep_connected);
+        assert!(!config.connect.prevent_sleep);
+        assert_eq!(config.connect.sleep_poll_mins, 3);
+    }
+
+    #[test]
     fn editor_config_without_stagger_toggle_defaults_to_on() {
         let editor: EditorConfig = toml::from_str("theme = \"dark\"").unwrap();
         assert!(editor.show_stagger_preview);
@@ -346,6 +413,56 @@ paper_error_ambiguous = false
             .find(|p| p.id == "yhk-e19a")
             .unwrap();
         assert!(!profile.caps.paper_error_ambiguous);
+    }
+
+    #[test]
+    fn stale_density_flag_is_refreshed_unless_manually_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(xdg::DEVICE_PROFILES_FILE);
+        // Older builds saved `density_effective = false`; it is not a choice.
+        std::fs::write(
+            &path,
+            r#"
+[[profiles]]
+id = "yhk-e19a"
+name = "YHK-E19A"
+builtin = false
+
+[profiles.caps]
+density_effective = false
+"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load_from_dirs(dir.path(), dir.path());
+        let profile = store
+            .all_profiles()
+            .into_iter()
+            .find(|p| p.id == "yhk-e19a")
+            .unwrap();
+        assert!(profile.caps.density_effective);
+
+        // A profile the user marked as overridden keeps its caps.
+        std::fs::write(
+            &path,
+            r#"
+[[profiles]]
+id = "yhk-e19a"
+name = "YHK-E19A"
+builtin = false
+
+[profiles.caps]
+density_effective = false
+overridden = true
+"#,
+        )
+        .unwrap();
+        let store = ConfigStore::load_from_dirs(dir.path(), dir.path());
+        let profile = store
+            .all_profiles()
+            .into_iter()
+            .find(|p| p.id == "yhk-e19a")
+            .unwrap();
+        assert!(!profile.caps.density_effective);
     }
 
     #[test]

@@ -19,7 +19,9 @@ use crate::canvas;
 use crate::dialogs;
 use crate::panels;
 use crate::render_worker::RenderRequest;
-use crate::state::{App, Dialog, PendingAction, ViewMode, RENDER_DEBOUNCE, RENDER_LIVE_INTERVAL};
+use crate::state::{
+    App, Dialog, DrawTool, PendingAction, ViewMode, RENDER_DEBOUNCE, RENDER_LIVE_INTERVAL,
+};
 use crate::util;
 
 impl eframe::App for App {
@@ -64,6 +66,7 @@ impl App {
             self.tick_logged = true;
             tracing::info!("first UI frame");
         }
+        self.auto_connect_tick();
         self.handle_printer_events(ctx);
         self.poll_render(ctx);
         if self.stagger_preview_mode() != self.applied_stagger_preview {
@@ -74,9 +77,9 @@ impl App {
         self.handle_dnd(ctx);
         self.check_upcoming_state(ctx);
 
-        panels::status_bar(self, ctx);
-        panels::menu_bar(self, ctx);
+        panels::top_bar(self, ctx);
         panels::view_toolbar(self, ctx);
+        panels::tool_column(self, ctx);
         panels::left_panel(self, ctx);
         panels::right_panel(self, ctx);
         panels::bottom_bar(self, ctx);
@@ -159,6 +162,41 @@ impl App {
         }
         if text_focus {
             return;
+        }
+
+        // Tool selection and instant object creation (no modifiers).
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
+            self.tool = DrawTool::Select;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::H)) {
+            self.tool = DrawTool::Hand;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::B)) {
+            self.tool = DrawTool::Pencil;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::N)) {
+            self.tool = DrawTool::PixelPencil;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::E)) {
+            self.tool = DrawTool::Eraser;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Z)) {
+            self.tool = DrawTool::Zoom;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::T)) {
+            self.add_text();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::U)) {
+            self.add_shape();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Q)) {
+            self.add_code();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::I)) {
+            self.add_image_dialog();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(ctrl_shift, Key::N))) {
+            self.add_paint_layer();
         }
 
         // Edit.
@@ -447,6 +485,27 @@ impl App {
     }
 
     // ==================================================================
+    // Last used directory for file dialogs
+    // ==================================================================
+    fn last_dir(&self) -> Option<PathBuf> {
+        self.persisted
+            .last_dir
+            .as_ref()
+            .filter(|d| !d.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+    }
+
+    fn remember_dir(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.persisted.last_dir = Some(parent.to_string_lossy().to_string());
+                self.save_state_file();
+            }
+        }
+    }
+
+    // ==================================================================
     // Autosave / close
     // ==================================================================
     fn autosave_tick(&mut self) {
@@ -570,7 +629,13 @@ impl App {
         let mut dialog = rfd::FileDialog::new()
             .add_filter("CatPrint project", &["cprint"])
             .set_file_name("project.cprint");
-        if let Some(dir) = self.file_path.as_ref().and_then(|p| p.parent()) {
+        if let Some(dir) = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| self.last_dir())
+        {
             dialog = dialog.set_directory(dir);
         }
         match dialog.save_file() {
@@ -613,16 +678,18 @@ impl App {
     }
 
     pub fn open_dialog_now(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("CatPrint project", &["cprint"])
-            .pick_file()
-        else {
+        let mut dialog = rfd::FileDialog::new().add_filter("CatPrint project", &["cprint"]);
+        if let Some(dir) = self.last_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
             return;
         };
         self.open_path(&path);
     }
 
     pub fn open_path(&mut self, path: &Path) {
+        self.remember_dir(path);
         match cprint_doc::load_project(path) {
             Ok(doc) => {
                 if let Some(saved_width) = doc.printer_width_dots {
@@ -731,7 +798,7 @@ impl App {
                     .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
                     .is_ok()
                 {
-                    self.add_image_bytes(png, "clipboard.png".into(), false);
+                    self.add_image_bytes(png, "clipboard.png".into());
                     return;
                 }
             }
@@ -829,7 +896,7 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "image".into());
         let before = self.doc.objects.len();
-        self.add_image_bytes(bytes, name, false);
+        self.add_image_bytes(bytes, name);
         self.doc.objects.len() > before
     }
 
@@ -890,92 +957,112 @@ impl App {
     // ==================================================================
     // Objects
     // ==================================================================
-    pub fn add_image_dialog(&mut self, pix_to_pix: bool) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Изображения",
-                &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
-            )
-            .pick_file()
-        {
+    pub fn add_image_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter(
+            "Изображения",
+            &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+        );
+        if let Some(dir) = self.last_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.remember_dir(&path);
             match std::fs::read(&path) {
                 Ok(bytes) => {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "image".into());
-                    self.add_image_bytes(bytes, name, pix_to_pix);
+                    self.add_image_bytes(bytes, name);
                 }
                 Err(err) => self.toast(format!("Не удалось прочитать файл: {err}"), true),
             }
         }
     }
 
-    pub fn add_image_bytes(&mut self, bytes: Vec<u8>, file_name: String, pix_to_pix: bool) {
+    /// Visible part of the paper in printer dots; the whole paper until the
+    /// canvas has reported a frame.
+    fn placement_area(&self) -> egui::Rect {
+        let paper = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(
+                self.paper_width_dots() as f32,
+                self.doc.canvas_height_dots as f32,
+            ),
+        );
+        if self.visible_dots == egui::Rect::NOTHING {
+            return paper;
+        }
+        let area = self.visible_dots.intersect(paper);
+        if area.width() > 0.0 && area.height() > 0.0 {
+            area
+        } else {
+            paper
+        }
+    }
+
+    pub fn add_image_bytes(&mut self, bytes: Vec<u8>, file_name: String) {
         let Some((w, h)) = util::image_dimensions(&bytes) else {
             self.toast("Не удалось распознать изображение", true);
             return;
         };
         let asset_id = self.doc.add_asset(&file_name, &file_name, w, h, bytes);
         let paper_w = self.paper_width_dots() as f32;
+        let paper_h = self.doc.canvas_height_dots as f32;
+        let area = self.placement_area();
         let display_name = file_name
             .rsplit('.')
             .nth(1)
             .map(|_| file_name.clone())
             .unwrap_or_else(|| file_name.clone());
 
-        let (tw, th, kind) = if pix_to_pix {
-            let kind = ObjectKind::PixToPix {
-                asset_id,
-                scale: 1,
-                paint: Vec::new(),
-                transparent: false,
-            };
-            (w as f32, h as f32, kind)
-        } else {
-            let scale = (paper_w * 0.9 / w as f32).min(1.0);
-            let tw = (w as f32 * scale).max(1.0);
-            let th = (h as f32 * scale).max(1.0);
-            let kind = ObjectKind::Image {
-                asset_id,
-                crop: None,
-                effects: Default::default(),
-                quant: quant_from_preset(&self.config.config.editor.default_dither),
-                nearest: self.config.config.editor.default_dither == "pixel",
-                paint: Vec::new(),
-            };
-            (tw, th, kind)
+        let scale = (1.0f32)
+            .min(0.8 * area.width() / w.max(1) as f32)
+            .min(0.8 * area.height() / h.max(1) as f32);
+        let tw = (w as f32 * scale).max(1.0);
+        let th = (h as f32 * scale).max(1.0);
+        let kind = ObjectKind::Image {
+            asset_id,
+            crop: None,
+            effects: Default::default(),
+            quant: quant_from_preset(&self.config.config.editor.default_dither),
+            nearest: self.config.config.editor.default_dither == "pixel",
+            paint: Vec::new(),
+            pixel_exact: None,
         };
-        let x = ((paper_w - tw) * 0.5).max(0.0);
-        let transform = Transform::new(x, 40.0, tw, th);
+        let (x, y) = clamp_rect_to_paper(
+            area.center().x - tw * 0.5,
+            area.center().y - th * 0.5,
+            tw,
+            th,
+            paper_w,
+            paper_h,
+        );
+        let transform = Transform::new(x, y, tw, th);
         let obj = SceneObject::new(0, display_name, transform, kind);
         let id = self.doc.add_object(obj);
         self.select_only(id);
         self.record_edit(None);
-        if pix_to_pix && tw > paper_w {
+        if (w as f32) < paper_w * 0.25 {
             self.toast(
-                "Pix-to-pix шире области бумаги — часть изображения будет обрезана",
-                false,
-            );
-        }
-        if !pix_to_pix && (w as f32) < paper_w * 0.25 {
-            self.toast(
-                "Изображение небольшое — для пиксель-арта используйте Pix-to-pix",
+                "Изображение небольшое — для пиксель-арта включите режим «Пиксель в точку»",
                 false,
             );
         }
     }
 
     pub fn replace_image_dialog(&mut self, object_id: u64) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Изображения",
-                &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
-            )
-            .pick_file()
-        else {
+        let mut dialog = rfd::FileDialog::new().add_filter(
+            "Изображения",
+            &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+        );
+        if let Some(dir) = self.last_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
             return;
         };
+        self.remember_dir(&path);
         let Ok(bytes) = std::fs::read(&path) else {
             self.toast("Не удалось прочитать файл", true);
             return;
@@ -992,9 +1079,17 @@ impl App {
         let mut old_asset = None;
         if let Some(obj) = self.doc.object_mut(object_id) {
             match &mut obj.kind {
-                ObjectKind::Image { asset_id, .. } => {
+                ObjectKind::Image {
+                    asset_id,
+                    pixel_exact,
+                    ..
+                } => {
                     old_asset = Some(*asset_id);
                     *asset_id = new_asset;
+                    if let Some(k) = pixel_exact {
+                        obj.transform.w = (w * *k) as f32;
+                        obj.transform.h = (h * *k) as f32;
+                    }
                 }
                 ObjectKind::PixToPix {
                     asset_id, scale, ..
@@ -1051,17 +1146,25 @@ impl App {
     }
 
     pub fn add_text(&mut self) {
-        let dpm = self.dots_per_mm();
-        let text = TextObject {
+        let paper_w = self.paper_width_dots() as f32;
+        let paper_h = self.doc.canvas_height_dots as f32;
+        let area = self.placement_area();
+        let height = (area.height() * 0.07).clamp(12.0, 48.0);
+        let width = (0.8 * area.width()).min(0.8 * paper_w).max(1.0);
+        let mut text = TextObject {
             content: "Текст".into(),
             ..Default::default()
         };
-        let transform = Transform::new(
-            self.paper_width_dots() as f32 * 0.1,
-            dpm * 10.0,
-            self.paper_width_dots() as f32 * 0.8,
-            24.0,
+        text.height_dots = height;
+        let (x, y) = clamp_rect_to_paper(
+            area.center().x - width * 0.5,
+            area.center().y - height * 0.5,
+            width,
+            height,
+            paper_w,
+            paper_h,
         );
+        let transform = Transform::new(x, y, width, height);
         let id = self.doc.add_object(SceneObject::new(
             0,
             "Текст",
@@ -1070,18 +1173,43 @@ impl App {
         ));
         self.select_only(id);
         self.sync_text_bounds(id);
+        // Rasterisation may resize the bounds; keep the measured text centred.
+        if let Some(obj) = self.doc.object_mut(id) {
+            let (nx, ny) = clamp_rect_to_paper(
+                area.center().x - obj.transform.w * 0.5,
+                area.center().y - obj.transform.h * 0.5,
+                obj.transform.w,
+                obj.transform.h,
+                paper_w,
+                paper_h,
+            );
+            obj.transform.x = nx;
+            obj.transform.y = ny;
+        }
         self.record_edit(None);
         self.focus_text_request = true;
     }
 
     pub fn add_shape(&mut self) {
-        let w = self.paper_width_dots() as f32;
+        let paper_w = self.paper_width_dots() as f32;
+        let paper_h = self.doc.canvas_height_dots as f32;
+        let area = self.placement_area();
+        let w = (0.4 * area.width()).clamp(20.0, (0.7 * paper_w).max(20.0));
+        let h = (0.4 * area.height()).clamp(20.0, 160.0);
         let shape = ShapeObject {
             shape: cprint_doc::ShapeKind::Rect,
             stroke_dots: 2.0,
             filled: false,
         };
-        let transform = Transform::new(w * 0.15, 80.0, w * 0.7, 160.0);
+        let (x, y) = clamp_rect_to_paper(
+            area.center().x - w * 0.5,
+            area.center().y - h * 0.5,
+            w,
+            h,
+            paper_w,
+            paper_h,
+        );
+        let transform = Transform::new(x, y, w, h);
         let id = self.doc.add_object(SceneObject::new(
             0,
             "Фигура",
@@ -1100,13 +1228,37 @@ impl App {
         };
         code.bytes = code.resolve().unwrap_or_default();
         let grid = util::code_grid(&code, &code.bytes).unwrap_or(ModuleGrid::square(10));
+        let area = self.placement_area();
+        let paper_w = self.paper_width_dots() as f32;
+        let paper_h = self.doc.canvas_height_dots as f32;
+        let fit = 0.6 * area.width().min(area.height());
+        let mut module_dots = 1u32;
+        code.module_dots = 1;
+        for candidate in 1..=8u32 {
+            code.module_dots = candidate;
+            let fits = code
+                .extent_dots(grid.cols, grid.rows)
+                .is_some_and(|(width, height)| (width as f32) <= fit && (height as f32) <= fit);
+            if fits {
+                module_dots = candidate;
+            } else {
+                break;
+            }
+        }
+        code.module_dots = module_dots;
         let (width, height) = code.extent_dots(grid.cols, grid.rows).unwrap_or((36, 36));
-        let paper = self.paper_width_dots() as f32;
-        let x = (paper - width as f32) * 0.5;
+        let (x, y) = clamp_rect_to_paper(
+            area.center().x - width as f32 * 0.5,
+            area.center().y - height as f32 * 0.5,
+            width as f32,
+            height as f32,
+            paper_w,
+            paper_h,
+        );
         let id = self.doc.add_object(SceneObject::new(
             0,
             "Код",
-            Transform::new(x.max(0.0), 40.0, width as f32, height as f32),
+            Transform::new(x, y, width as f32, height as f32),
             ObjectKind::Code(code),
         ));
         self.select_only(id);
@@ -1118,6 +1270,15 @@ impl App {
     // Export
     // ==================================================================
     pub fn open_print_dialog(&mut self) {
+        if matches!(
+            self.printer_state,
+            cprint_printer::PrinterState::Disconnected
+        ) && self.preferred_mac().is_some()
+        {
+            self.auto_connect = Some(crate::state::AutoConnect::start(
+                self.config.config.connect.retry_min_secs,
+            ));
+        }
         if self.rendered_packed.is_none() {
             self.render_dirty = true;
             self.last_change = Instant::now() - RENDER_DEBOUNCE;
@@ -1130,13 +1291,16 @@ impl App {
             self.toast("Предпросмотр ещё не готов", true);
             return;
         };
-        let Some(path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .add_filter("PNG", &["png"])
-            .set_file_name("print.png")
-            .save_file()
-        else {
+            .set_file_name("print.png");
+        if let Some(dir) = self.last_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
             return;
         };
+        self.remember_dir(&path);
         let img = logical_gray_from_packed(&self.calibrated_raster(&raster));
         match img.save(&path) {
             Ok(()) => self.toast(format!("Экспорт PNG: {}", path.display()), false),
@@ -1149,13 +1313,16 @@ impl App {
             self.toast("Предпросмотр ещё не готов", true);
             return;
         };
-        let Some(path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .add_filter("ESC/POS binary", &["bin"])
-            .set_file_name("print.bin")
-            .save_file()
-        else {
+            .set_file_name("print.bin");
+        if let Some(dir) = self.last_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
             return;
         };
+        self.remember_dir(&path);
         let raster = self.calibrated_raster(&raster);
         let opts = self.job_options(self.config.config.print.disconnect_after_job);
         match cprint_printer::build_job(&raster, &opts) {
@@ -1180,12 +1347,12 @@ impl App {
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "image".into());
-                        self.add_image_bytes(bytes, name, false);
+                        self.add_image_bytes(bytes, name);
                     }
                     Err(err) => self.toast(format!("DnD: {err}"), true),
                 }
             } else if let Some(bytes) = file.bytes {
-                self.add_image_bytes(bytes.to_vec(), file.name, false);
+                self.add_image_bytes(bytes.to_vec(), file.name);
             }
         }
     }
@@ -1239,6 +1406,22 @@ impl App {
             self.persisted.window_size = Some([size.x, size.y]);
         }
     }
+}
+
+/// Moves a rectangle the minimum distance that keeps it inside the paper.
+/// A rectangle wider/taller than the paper is pinned to the paper origin.
+fn clamp_rect_to_paper(x: f32, y: f32, w: f32, h: f32, paper_w: f32, paper_h: f32) -> (f32, f32) {
+    let x = if w >= paper_w {
+        0.0
+    } else {
+        x.clamp(0.0, paper_w - w)
+    };
+    let y = if h >= paper_h {
+        0.0
+    } else {
+        y.clamp(0.0, paper_h - h)
+    };
+    (x, y)
 }
 
 fn quant_from_preset(name: &str) -> QuantSettings {
@@ -1393,7 +1576,7 @@ mod tests {
         image::DynamicImage::ImageLuma8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        app.add_image_bytes(png, "paint.png".into(), false);
+        app.add_image_bytes(png, "paint.png".into());
         app.tool = crate::state::DrawTool::Pencil;
         for _ in 0..12 {
             run_frame(&ctx, &mut app);
@@ -1404,21 +1587,43 @@ mod tests {
         }
         assert!(app.rendered.is_some());
         app.pan.y += 120.0; // bring the object comfortably into the viewport
-        let zoom = app.zoom;
-        let paper_h = app.doc.canvas_height_dots as f32;
-        // Headless layout with a selected object: view [258,124]-[796.9,794],
-        // centre (527.5, 459). The 24×24 object is centred at dot (192,52).
-        let at = egui::pos2(527.5, 459.0 + 120.0 + (52.0 - paper_h * 0.5) * zoom);
-        run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+                            // Let the canvas settle on the new pan (fit/clamp may rewrite it,
+                            // and panel widths can still change between headless frames) before
+                            // reading the view rect the click coordinates are based on.
+        run_frame(&ctx, &mut app);
+        run_frame(&ctx, &mut app);
+        // Selected object centre in screen space, mirroring canvas::show:
+        // origin = view.center + pan - size/2. Taken from the object's own
+        // transform (not a hard-coded dot) so the test does not depend on
+        // which paper profile the shared test config happens to select.
+        let object_centre = |app: &App| {
+            let (cx, cy) = app
+                .primary_selection()
+                .and_then(|id| app.doc.object(id))
+                .map(|o| o.transform.center())
+                .unwrap_or((0.0, 0.0));
+            app.canvas_view.center()
+                + app.pan
+                + egui::vec2(
+                    cx - app.paper_width_dots() as f32 * 0.5,
+                    cy - app.doc.canvas_height_dots as f32 * 0.5,
+                ) * app.zoom
+        };
+        let at = object_centre(&app);
+        // Move and press in a single frame so the click is tested against
+        // the same layout the coordinates were computed from.
         run_input_frame(
             &ctx,
             &mut app,
-            vec![egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            }],
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
         );
         run_input_frame(
             &ctx,
@@ -1464,7 +1669,7 @@ mod tests {
         app.zoom = 1.0;
         app.pan = egui::Vec2::ZERO;
 
-        let press = egui::pos2(400.0, 112.0); // top ruler strip
+        let press = egui::pos2(446.0, 80.0); // top ruler strip
         run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(press)]);
         run_input_frame(
             &ctx,
@@ -1479,7 +1684,7 @@ mod tests {
         run_input_frame(
             &ctx,
             &mut app,
-            vec![egui::Event::PointerMoved(egui::pos2(410.0, 300.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(456.0, 300.0))],
         );
         assert!(matches!(
             app.canvas_drag,
@@ -1521,7 +1726,7 @@ mod tests {
         app.zoom = 1.0;
         app.pan = egui::Vec2::ZERO;
 
-        let press = egui::pos2(400.0, 112.0); // top ruler strip
+        let press = egui::pos2(446.0, 80.0); // top ruler strip
         run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(press)]);
         run_input_frame(
             &ctx,
@@ -1536,7 +1741,7 @@ mod tests {
         run_input_frame(
             &ctx,
             &mut app,
-            vec![egui::Event::PointerMoved(egui::pos2(410.0, 300.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(456.0, 300.0))],
         );
         assert_eq!(app.doc.guides.len(), 1);
         assert_eq!(app.doc.guides[0].axis, cprint_doc::GuideAxis::Horizontal);
@@ -1550,7 +1755,7 @@ mod tests {
             &ctx,
             &mut app,
             vec![egui::Event::PointerButton {
-                pos: egui::pos2(410.0, 300.0),
+                pos: egui::pos2(456.0, 300.0),
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: Modifiers::NONE,
@@ -1560,7 +1765,7 @@ mod tests {
         assert_eq!(app.doc.guides.len(), 1);
 
         // Grab the line in the view and drop it back into the ruler: removed.
-        let on_line = egui::pos2(410.0, 300.0);
+        let on_line = egui::pos2(456.0, 300.0);
         run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(on_line)]);
         run_input_frame(
             &ctx,
@@ -1575,13 +1780,13 @@ mod tests {
         run_input_frame(
             &ctx,
             &mut app,
-            vec![egui::Event::PointerMoved(egui::pos2(410.0, 112.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(456.0, 80.0))],
         );
         run_input_frame(
             &ctx,
             &mut app,
             vec![egui::Event::PointerButton {
-                pos: egui::pos2(410.0, 112.0),
+                pos: egui::pos2(456.0, 80.0),
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: Modifiers::NONE,
@@ -1603,7 +1808,8 @@ mod tests {
         app.zoom = 1.0;
         app.pan = egui::Vec2::ZERO;
 
-        let press = egui::pos2(240.0, 300.0); // left ruler gutter
+        // +46 px: the tool column sits left of the canvas now.
+        let press = egui::pos2(286.0, 300.0); // left ruler gutter
         run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(press)]);
         let undo0 = app.history.undo_len();
         run_input_frame(
@@ -1616,7 +1822,7 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }],
         );
-        let release = egui::pos2(500.0, 300.0); // straight horizontal drag into paper
+        let release = egui::pos2(546.0, 300.0); // straight horizontal drag into paper
         run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(release)]);
         run_input_frame(
             &ctx,
@@ -1945,7 +2151,7 @@ mod tests {
         app.fit_pending = false;
         app.zoom = 1.0;
         app.pan = egui::Vec2::ZERO;
-        let at = egui::pos2(527.5, 459.0);
+        let at = egui::pos2(527.5, 443.0);
         run_input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
         run_input_frame(
             &ctx,
@@ -2001,7 +2207,7 @@ mod tests {
         image::DynamicImage::ImageLuma8(img)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        app.add_image_bytes(png, "dark.png".into(), false);
+        app.add_image_bytes(png, "dark.png".into());
         assert_eq!(app.doc.assets.len(), 1);
         for _ in 0..8 {
             run_frame(&ctx, &mut app);
@@ -2238,11 +2444,12 @@ mod tests {
         run_frame(&ctx, &mut app);
 
         for tab in [
-            crate::state::SettingsTab::Printers,
+            crate::state::SettingsTab::General,
+            crate::state::SettingsTab::Connection,
+            crate::state::SettingsTab::Printer,
             crate::state::SettingsTab::Paper,
             crate::state::SettingsTab::Printing,
             crate::state::SettingsTab::Editor,
-            crate::state::SettingsTab::Output,
         ] {
             app.settings_tab = tab;
             app.dialog = Dialog::Settings;
@@ -2576,7 +2783,7 @@ mod tests {
         };
         assert!(!code.bytes.is_empty());
         assert!(code.resolve().is_ok());
-        assert_eq!(code.module_dots, 3);
+        assert!((1..=8).contains(&code.module_dots));
     }
 
     #[test]
@@ -2611,16 +2818,22 @@ mod tests {
         let mut app = App::new_with_ctx(&ctx);
         app.add_code();
         let id = app.primary_selection().unwrap();
-        if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+        let modules = if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+            code.module_dots = 3;
+            code.module_dots_y = None;
             code.symbology = cprint_doc::CodeSymbology::MicroQr;
             code.micro_qr_version = cprint_doc::MicroQrVersion::M3;
             code.qr_ec_level = cprint_doc::QrEcLevel::L;
-        }
+            let grid = crate::util::code_grid(code, &code.bytes).unwrap();
+            grid.cols
+        } else {
+            panic!("expected a code object");
+        };
         app.sync_code_bounds(id);
         let obj = app.doc.object(id).unwrap();
         assert!((obj.transform.w - obj.transform.h).abs() < 0.01);
-        // 15 modules + 2 quiet modules × 3 dots = 51 dots.
-        assert!((obj.transform.w - 51.0).abs() < 0.01);
+        // (modules + 2 quiet modules) × 3 dots.
+        assert!((obj.transform.w - (modules + 2) as f32 * 3.0).abs() < 0.01);
     }
 
     #[test]
@@ -2631,6 +2844,8 @@ mod tests {
         app.add_code();
         let id = app.primary_selection().unwrap();
         if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+            code.module_dots = 3;
+            code.module_dots_y = None;
             code.data_matrix_symbol = cprint_doc::DataMatrixSymbol::Rect8x18;
         }
         app.sync_code_bounds(id);
@@ -2652,6 +2867,8 @@ mod tests {
             app.add_code();
             let id = app.primary_selection().unwrap();
             if let ObjectKind::Code(code) = &mut app.doc.object_mut(id).unwrap().kind {
+                code.module_dots = 3;
+                code.module_dots_y = None;
                 code.symbology = symbology;
             }
             app.sync_code_bounds(id);
@@ -2720,5 +2937,29 @@ mod tests {
         assert!(app.doc.canvas_height_dots < 960);
         let margin = crate::util::mm_to_dots(2.0, app.dpi());
         assert!((app.doc.object(id).unwrap().transform.y - margin).abs() < 1.5);
+    }
+
+    #[test]
+    fn clamp_rect_to_paper_pins_inside_and_handles_oversize() {
+        assert_eq!(
+            clamp_rect_to_paper(10.0, 20.0, 30.0, 40.0, 100.0, 100.0),
+            (10.0, 20.0)
+        );
+        assert_eq!(
+            clamp_rect_to_paper(-5.0, -10.0, 30.0, 40.0, 100.0, 100.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            clamp_rect_to_paper(90.0, 90.0, 30.0, 40.0, 100.0, 100.0),
+            (70.0, 60.0)
+        );
+        assert_eq!(
+            clamp_rect_to_paper(50.0, 50.0, 100.0, 120.0, 100.0, 100.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            clamp_rect_to_paper(50.0, 50.0, 150.0, 100.0, 100.0, 100.0),
+            (0.0, 0.0)
+        );
     }
 }

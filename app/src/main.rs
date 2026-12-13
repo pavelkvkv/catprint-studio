@@ -8,6 +8,7 @@ mod canvas;
 mod clipboard;
 mod dialogs;
 mod fonts;
+mod icons;
 mod panels;
 mod render_worker;
 mod state;
@@ -76,6 +77,12 @@ fn init_logging() {
 fn main() -> eframe::Result<()> {
     init_logging();
     tracing::info!("CatPrint Studio starting (Wayland-first, eframe/egui)");
+    // Opened from a file manager or the command line: the first positional
+    // argument is a `.cprint` project (desktop entry passes `%F`).
+    let initial_project = std::env::args()
+        .nth(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .map(std::path::PathBuf::from);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -89,6 +96,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "CatPrint Studio",
         options,
-        Box::new(|cc| Ok(Box::new(state::App::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = state::App::new(cc);
+            if let Some(path) = initial_project.clone() {
+                app.request_open_path(Some(path));
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

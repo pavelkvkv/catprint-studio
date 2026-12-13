@@ -470,8 +470,31 @@ fn a_silent_printer_is_not_reported_as_a_malformed_status() {
         matches!(event, PrinterEvent::DeviceError { .. })
     });
     assert!(events.contains(&PrinterEvent::DeviceError {
-        error: None,
+        code: None,
         replied: false,
+    }));
+}
+
+#[test]
+fn error_query_decodes_the_raw_fault_byte() {
+    // Measured E19A reply with the cover open: `err:` 0x02 `.`.
+    let state = Arc::new(Mutex::new(MockState::new()));
+    state.lock().unwrap().responses = VecDeque::from(vec![b"err:\x02.\x00".to_vec()]);
+    let service = service_with(&state, None);
+    service.send(PrinterCommand::Connect {
+        mac: "26:00:01:01:E1:9A".into(),
+        channel: 2,
+    });
+    collect_until(&service, |event| {
+        matches!(event, PrinterEvent::State(PrinterState::Ready))
+    });
+    service.send(PrinterCommand::QueryError);
+    let events = collect_until(&service, |event| {
+        matches!(event, PrinterEvent::DeviceError { .. })
+    });
+    assert!(events.contains(&PrinterEvent::DeviceError {
+        code: Some(0x02),
+        replied: true,
     }));
 }
 

@@ -1,4 +1,5 @@
-//! Side/top/bottom panels: status, menu, object list, properties, status bar.
+//! Side/top/bottom panels: top bar (menus + printer status), view toolbar,
+//! object list, properties, status bar.
 
 use cprint_config::BatteryLevel;
 use cprint_doc::{
@@ -10,151 +11,151 @@ use cprint_printer::PrinterState;
 use cprint_render::RenderWarning;
 use egui::{Color32, RichText, Ui};
 
-use crate::state::{App, Dialog, DrawTool, LeftTab, RightTab, Units, ViewMode};
+use crate::icons;
+use crate::state::{App, Dialog, DrawTool, RightTab, Units, ViewMode};
 use crate::util;
+use egui_phosphor::regular as ph;
 
 // ======================================================================
-// Printer status bar (top)
+// Top bar: menus, actions and printer status in one row
 // ======================================================================
-pub fn status_bar(app: &mut App, ctx: &egui::Context) {
-    egui::TopBottomPanel::top("printer_status")
-        .exact_height(36.0)
-        .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(&app.profile.name).strong());
-                if app.profile_auto.is_some() {
-                    ui.label(RichText::new("(авто)").small().weak());
-                }
-                let device_label = app
-                    .serial
-                    .clone()
-                    .or_else(|| {
-                        app.last_mac.as_ref().and_then(|mac| {
-                            app.discovered
-                                .iter()
-                                .find(|d| &d.mac == mac)
-                                .map(|d| d.name.clone())
-                        })
-                    })
-                    .or_else(|| app.last_mac.clone());
-                if let Some(label) = device_label {
-                    ui.label(RichText::new(label).small().weak());
-                }
-                ui.separator();
+fn icon_tip(response: egui::Response, text: String) -> egui::Response {
+    if response.enabled() {
+        response.on_hover_text(text)
+    } else {
+        response.on_disabled_hover_text(text)
+    }
+}
 
-                let (state_text, state_color) = match app.printer_state {
-                    PrinterState::Disconnected => ("не подключён", Color32::from_gray(140)),
-                    PrinterState::Connecting => ("подключение…", Color32::from_rgb(255, 196, 70)),
-                    PrinterState::Ready => ("готов", Color32::from_rgb(110, 210, 120)),
-                    PrinterState::Printing => ("печать…", Color32::from_rgb(110, 170, 255)),
-                    PrinterState::Error => ("ошибка", Color32::from_rgb(235, 100, 100)),
-                };
-                ui.colored_label(state_color, "•");
-                ui.label(state_text);
+/// Compact paper-profile chip at the right end of the top bar.
+fn paper_chip(ui: &mut Ui, app: &mut App) {
+    let papers = app.papers_for_active();
+    let mut new_paper = None;
+    // The chip is narrow: keep only the width part of "57 мм (стандарт)".
+    let short_name = app
+        .paper
+        .name
+        .split(" (")
+        .next()
+        .unwrap_or(&app.paper.name)
+        .to_string();
+    egui::ComboBox::from_id_salt("status_paper")
+        .width(96.0)
+        .selected_text(short_name)
+        .show_ui(ui, |ui| {
+            for p in &papers {
+                if ui.selectable_label(p.id == app.paper.id, &p.name).clicked() {
+                    new_paper = Some(p.id.clone());
+                }
+            }
+        })
+        .response
+        .on_hover_text("Профиль бумаги");
+    if let Some(id) = new_paper {
+        app.switch_paper(&id);
+    }
+}
 
-                let connect_label = match app.printer_state {
-                    PrinterState::Disconnected | PrinterState::Error => "Подключить",
-                    PrinterState::Connecting => "…",
-                    PrinterState::Ready | PrinterState::Printing => "Отключить",
-                };
-                if ui.small_button(connect_label).clicked() {
-                    match app.printer_state {
-                        PrinterState::Disconnected | PrinterState::Error => app.connect_last(),
-                        PrinterState::Ready | PrinterState::Printing => app.disconnect(),
-                        PrinterState::Connecting => {}
+/// Printer status pill at the right end of the top bar. The popup holds the
+/// profile picker, connection controls and sensor details.
+fn printer_indicator(ui: &mut Ui, app: &mut App) {
+    let (state_text, state_color) = match app.printer_state {
+        PrinterState::Disconnected => ("не подключён", icons::MUTED),
+        PrinterState::Connecting => ("подключение…", icons::WARN),
+        PrinterState::Ready => ("готов", icons::OK),
+        PrinterState::Printing => ("печать…", Color32::from_rgb(110, 170, 255)),
+        PrinterState::Error => ("ошибка", icons::ERR),
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        icons::ph::DOT,
+        0.0,
+        egui::TextFormat {
+            color: state_color,
+            ..Default::default()
+        },
+    );
+    job.append(" ", 0.0, Default::default());
+    job.append(state_text, 0.0, Default::default());
+    ui.menu_button(job, |ui| {
+        ui.label(RichText::new(&app.profile.name).strong());
+        if app.profile_auto.is_some() {
+            ui.label(RichText::new("(авто)").small().weak());
+        }
+        let device_label = app
+            .serial
+            .clone()
+            .or_else(|| {
+                app.last_mac.as_ref().and_then(|mac| {
+                    app.discovered
+                        .iter()
+                        .find(|d| &d.mac == mac)
+                        .map(|d| d.name.clone())
+                })
+            })
+            .or_else(|| app.last_mac.clone());
+        if let Some(label) = device_label {
+            ui.label(RichText::new(label).small().weak());
+        }
+        ui.separator();
+        // Profile picker (moved here from the old status bar).
+        let profiles = app.config.all_profiles();
+        egui::ComboBox::from_id_salt("status_profile")
+            .width(170.0)
+            .selected_text(app.profile.name.clone())
+            .show_ui(ui, |ui| {
+                for p in &profiles {
+                    if ui
+                        .selectable_label(p.id == app.profile.id, &p.name)
+                        .clicked()
+                    {
+                        app.switch_profile(&p.id);
+                        app.profile_auto = None;
                     }
                 }
-                ui.separator();
-                // Profile picker.
-                let profiles = app.config.all_profiles();
-                egui::ComboBox::from_id_salt("status_profile")
-                    .width(170.0)
-                    .selected_text(format!("профиль: {}", app.profile.name))
-                    .show_ui(ui, |ui| {
-                        for p in &profiles {
-                            if ui.selectable_label(p.id == app.profile.id, &p.name).clicked() {
-                                app.switch_profile(&p.id);
-                                app.profile_auto = None;
-                            }
-                        }
-                    });
-
-                ui.separator();
-                let papers = app.papers_for_active();
-                let mut new_paper = None;
-                egui::ComboBox::from_id_salt("status_paper")
-                    .width(140.0)
-                    .selected_text(format!("Бумага: {}", app.paper.name))
-                    .show_ui(ui, |ui| {
-                        for p in &papers {
-                            if ui
-                                .selectable_label(p.id == app.paper.id, &p.name)
-                                .clicked()
-                            {
-                                new_paper = Some(p.id.clone());
-                            }
-                        }
-                    });
-                if let Some(id) = new_paper {
-                    app.switch_paper(&id);
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Right edge: battery indicator, temperature, paper sensor.
-                    let tooltip = app
-                        .status
-                        .as_ref()
-                        .and_then(|s| s.volt_mv)
-                        .map(|raw| {
-                            let cell = app.cell_voltage_v().unwrap_or(0.0);
-                            format!(
-                                "VOLT raw: {raw} мВ\nЯчейка: {cell:.2} В (cells={}, ×{:.2})\nОценка по напряжению под нагрузкой, не точный остаток.",
-                                app.profile.battery.cells, app.profile.battery.volt_scale
-                            )
-                        })
-                        .unwrap_or_else(|| "Нет данных: принтер не подключён".into());
-                    battery_icon(ui, app.battery_soc(), app.battery_level(), tooltip);
-                    if let Some(t) = app.temperature {
-                        let color = if t > 60.0 {
-                            Color32::from_rgb(235, 100, 100)
-                        } else {
-                            Color32::from_gray(180)
-                        };
-                        ui.colored_label(color, format!("{t:.0}°C")).on_hover_text(
-                            if t > 60.0 {
-                                "Головка горячая — печать заблокирована"
-                            } else {
-                                "Температура головки"
-                            },
-                        );
-                    }
-                    let paper_color = match app.paper_state {
-                        crate::state::PaperState::Ok => Color32::from_rgb(110, 210, 120),
-                        crate::state::PaperState::PossiblyOut => Color32::from_rgb(255, 196, 70),
-                        crate::state::PaperState::Out => Color32::from_rgb(235, 100, 100),
-                        crate::state::PaperState::Unknown => Color32::from_gray(140),
-                    };
-                    ui.colored_label(paper_color, app.paper_state.label())
-                        .on_hover_text(match app.paper_state {
-                            crate::state::PaperState::PossiblyOut => {
-                                "Принтер не сообщает об отсутствии бумаги явно — проверьте ленту"
-                            }
-                            _ => "Датчик бумаги (по ответу принтера об ошибке)",
-                        });
-                    if let Some(err) = &app.device_error {
-                        ui.colored_label(
-                            Color32::from_rgb(235, 100, 100),
-                            "! Ошибка",
-                        )
-                        .on_hover_text(format!("{err}\nПечать заблокирована"));
-                    }
-                    ui.separator();
-                    if ui.button("Настройки").on_hover_text("Настройки").clicked() {
-                        app.dialog = Dialog::Settings;
-                    }
-                });
             });
-        });
+        ui.separator();
+        let paper_color = match app.paper_state {
+            crate::state::PaperState::Ok => icons::OK,
+            crate::state::PaperState::PossiblyOut => icons::WARN,
+            crate::state::PaperState::CoverOrNoPaper => icons::ERR,
+            crate::state::PaperState::Unknown => icons::MUTED,
+        };
+        ui.colored_label(paper_color, app.paper_state.label())
+            .on_hover_text(match app.paper_state {
+                crate::state::PaperState::PossiblyOut => {
+                    "Принтер не сообщает об отсутствии бумаги явно — проверьте ленту"
+                }
+                crate::state::PaperState::CoverOrNoPaper => {
+                    "Фотопрерыватель бумаги сообщает код 0x02: крышка открыта или лента отсутствует"
+                }
+                _ => "Датчик бумаги (по ответу принтера об ошибке)",
+            });
+        if let Some(t) = app.temperature {
+            ui.label(format!("Головка: {t:.0}°C"));
+        }
+        if let Some(err) = &app.device_error {
+            ui.colored_label(icons::ERR, format!("Ошибка: {err}"));
+        }
+        ui.separator();
+        let connect_label = match app.printer_state {
+            PrinterState::Disconnected | PrinterState::Error => "Подключить",
+            PrinterState::Connecting => "…",
+            PrinterState::Ready | PrinterState::Printing => "Отключить",
+        };
+        if ui.button(connect_label).clicked() {
+            match app.printer_state {
+                PrinterState::Disconnected | PrinterState::Error => app.connect_last(),
+                PrinterState::Ready | PrinterState::Printing => app.disconnect(),
+                PrinterState::Connecting => {}
+            }
+            ui.close();
+        }
+        if ui.button("Настройки…").clicked() {
+            app.dialog = Dialog::Settings;
+            ui.close();
+        }
+    });
 }
 
 fn battery_icon(ui: &mut egui::Ui, soc: Option<f32>, level: BatteryLevel, tooltip: String) {
@@ -212,9 +213,9 @@ fn battery_icon(ui: &mut egui::Ui, soc: Option<f32>, level: BatteryLevel, toolti
 // ======================================================================
 // Menu bar
 // ======================================================================
-pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
-    egui::TopBottomPanel::top("menu_bar")
-        .exact_height(32.0)
+pub fn top_bar(app: &mut App, ctx: &egui::Context) {
+    egui::TopBottomPanel::top("top_bar")
+        .exact_height(36.0)
         .show(ctx, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Файл", |ui| {
@@ -311,7 +312,7 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.menu_button("Элемент", |ui| {
                     if ui.button("Изображение…").clicked() {
-                        app.add_image_dialog(false);
+                        app.add_image_dialog();
                         ui.close();
                     }
                     if ui.button("Текст").clicked() {
@@ -324,10 +325,6 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                     }
                     if ui.button("Код").clicked() {
                         app.add_code();
-                        ui.close();
-                    }
-                    if ui.button("Pix-to-pix…").clicked() {
-                        app.add_image_dialog(true);
                         ui.close();
                     }
                     if ui
@@ -416,29 +413,105 @@ pub fn menu_bar(app: &mut App, ctx: &egui::Context) {
                         ui.close();
                     }
                 });
+                ui.menu_button("Справка", |ui| {
+                    if ui.button("Мышь и клавиши").clicked() {
+                        app.show_help = true;
+                        ui.close();
+                    }
+                    if ui.button("О приложении").clicked() {
+                        app.dialog = Dialog::About;
+                        ui.close();
+                    }
+                });
+
+                ui.separator();
+                if icon_tip(
+                    icons::icon_button(ui, ph::ARROW_U_UP_LEFT, 18.0, app.history.can_undo()),
+                    icons::tip("Отменить", Some("Ctrl+Z"), ""),
+                )
+                .clicked()
+                {
+                    app.undo();
+                }
+                if icon_tip(
+                    icons::icon_button(ui, ph::ARROW_U_UP_RIGHT, 18.0, app.history.can_redo()),
+                    icons::tip("Повторить", Some("Ctrl+Shift+Z"), ""),
+                )
+                .clicked()
+                {
+                    app.redo();
+                }
+                let print_button = egui::Button::new(
+                    RichText::new(ph::PRINTER).size(18.0).color(icons::ACCENT),
+                )
+                .frame(false)
+                .min_size(egui::vec2(25.2, 25.2));
+                if icon_tip(
+                    ui.add_enabled(app.rendered_packed.is_some(), print_button),
+                    icons::tip("Печать", Some("Ctrl+P"), ""),
+                )
+                .clicked()
+                {
+                    app.open_print_dialog();
+                }
+                if icon_tip(
+                    icons::icon_button(ui, ph::GEAR, 18.0, true),
+                    icons::tip("Настройки", Some("Ctrl+,"), ""),
+                )
+                .clicked()
+                {
+                    app.dialog = Dialog::Settings;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            app.rendered_packed.is_some(),
-                            egui::Button::new(RichText::new("Печать").strong()),
-                        )
-                        .clicked()
-                    {
-                        app.open_print_dialog();
+                    // Right edge, right-to-left: battery, temperature, paper
+                    // sensor, error badge, printer pill, paper chip.
+                    let tooltip = app
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.volt_mv)
+                        .map(|raw| {
+                            let cell = app.cell_voltage_v().unwrap_or(0.0);
+                            format!(
+                                "VOLT raw: {raw} мВ\nЯчейка: {cell:.2} В (cells={}, ×{:.2})\nОценка по напряжению под нагрузкой, не точный остаток.",
+                                app.profile.battery.cells, app.profile.battery.volt_scale
+                            )
+                        })
+                        .unwrap_or_else(|| "Нет данных: принтер не подключён".into());
+                    battery_icon(ui, app.battery_soc(), app.battery_level(), tooltip);
+                    if let Some(t) = app.temperature {
+                        let color = if t > 60.0 { icons::ERR } else { Color32::from_gray(180) };
+                        ui.colored_label(color, format!("{t:.0}°C")).on_hover_text(
+                            if t > 60.0 {
+                                "Головка горячая — печать заблокирована"
+                            } else {
+                                "Температура головки"
+                            },
+                        );
                     }
-                    if ui
-                        .add_enabled(app.history.can_redo(), egui::Button::new("Повторить"))
-                        .clicked()
-                    {
-                        app.redo();
+                    let paper_color = match app.paper_state {
+                        crate::state::PaperState::Ok => icons::OK,
+                        crate::state::PaperState::PossiblyOut => icons::WARN,
+                        crate::state::PaperState::CoverOrNoPaper => icons::ERR,
+                        crate::state::PaperState::Unknown => icons::MUTED,
+                    };
+                    ui.colored_label(paper_color, app.paper_state.label())
+                        .on_hover_text(match app.paper_state {
+                            crate::state::PaperState::PossiblyOut => {
+                                "Принтер не сообщает об отсутствии бумаги явно — проверьте ленту"
+                            }
+                            crate::state::PaperState::CoverOrNoPaper => {
+                                "Фотопрерыватель бумаги сообщает код 0x02: крышка открыта или лента отсутствует"
+                            }
+                            _ => "Датчик бумаги (по ответу принтера об ошибке)",
+                        });
+                    if let Some(err) = &app.device_error {
+                        ui.colored_label(icons::ERR, "! Ошибка")
+                            .on_hover_text(format!("{err}\nПечать заблокирована"));
                     }
-                    if ui
-                        .add_enabled(app.history.can_undo(), egui::Button::new("Отменить"))
-                        .clicked()
-                    {
-                        app.undo();
-                    }
+                    printer_indicator(ui, app);
+                    paper_chip(ui, app);
+                    ui.separator();
                 });
             });
         });
@@ -452,35 +525,69 @@ pub fn view_toolbar(app: &mut App, ctx: &egui::Context) {
         .exact_height(34.0)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.selectable_value(&mut app.mode, ViewMode::Original, "Оригинал");
-                ui.selectable_value(&mut app.mode, ViewMode::Print, "Печать");
+                // View-mode segment: a framed pair of icon toggles.
+                let stroke_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .stroke(egui::Stroke::new(1.0_f32, stroke_color))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Вид:").weak());
+                            if icon_tip(
+                                icons::icon_toggle(
+                                    ui,
+                                    ph::IMAGE,
+                                    16.0,
+                                    app.mode == ViewMode::Original,
+                                ),
+                                icons::tip("Оригинал", None, "исходные изображения до дизеринга"),
+                            )
+                            .clicked()
+                            {
+                                app.mode = ViewMode::Original;
+                            }
+                            if icon_tip(
+                                icons::icon_toggle(
+                                    ui,
+                                    ph::PRINTER,
+                                    16.0,
+                                    app.mode == ViewMode::Print,
+                                ),
+                                icons::tip("Печать", None, "то, что реально уйдёт на ленту"),
+                            )
+                            .clicked()
+                            {
+                                app.mode = ViewMode::Print;
+                            }
+                        });
+                    });
                 ui.separator();
-                let mut zoom_pct = app.zoom * 100.0;
-                let resp = ui.add(
-                    util::number_drag(&mut zoom_pct)
-                        .speed(5.0)
-                        .suffix(" %")
-                        .range(5.0..=1600.0),
-                );
-                if resp.changed() {
-                    app.zoom_set((zoom_pct / 100.0).clamp(0.05, 16.0));
-                }
-                if ui.small_button("Вписать").clicked() {
-                    app.zoom_fit();
-                }
-                ui.checkbox(&mut app.show_grid, "сетка");
-                ui.checkbox(&mut app.snap_enabled, "привязки");
-                ui.separator();
-                if ui.button("+ Текст").clicked() {
-                    app.add_text();
-                }
-                if ui.button("+ Фигура").clicked() {
-                    app.add_shape();
-                }
-                if ui.button("+ Код").clicked() {
-                    app.add_code();
+                // Contextual parameters of the active tool.
+                match app.tool {
+                    DrawTool::Pencil | DrawTool::Eraser => {
+                        ui.label(RichText::new("Кисть:").weak());
+                        ui.add(
+                            egui::Slider::new(&mut app.brush_dots, 1.0..=32.0)
+                                .suffix(" точек")
+                                .logarithmic(true),
+                        );
+                    }
+                    DrawTool::PixelPencil => {
+                        ui.label(RichText::new("1 клик = 1 точка").weak());
+                    }
+                    DrawTool::Select => {
+                        if app.selection.is_empty() {
+                            ui.label(
+                                RichText::new("Перетащите картинку или выберите инструмент слева")
+                                    .weak(),
+                            );
+                        }
+                    }
+                    DrawTool::Hand | DrawTool::Zoom => {}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Right edge, right-to-left: canvas size, grid, snapping,
+                    // zoom field, fit button.
                     ui.label(
                         RichText::new(format!(
                             "{} × {} px",
@@ -489,14 +596,184 @@ pub fn view_toolbar(app: &mut App, ctx: &egui::Context) {
                         ))
                         .weak(),
                     );
+                    if icon_tip(
+                        icons::icon_toggle(ui, ph::GRID_FOUR, 16.0, app.show_grid),
+                        icons::tip("Сетка точек", None, ""),
+                    )
+                    .clicked()
+                    {
+                        app.show_grid = !app.show_grid;
+                    }
+                    // Snapping settings live in a magnet-icon menu; the icon
+                    // is highlighted while snapping to objects is on.
+                    let magnet_resp = ui
+                        .menu_button(
+                            RichText::new(ph::MAGNET)
+                                .size(16.0)
+                                .color(if app.snap_enabled {
+                                    icons::ACCENT
+                                } else {
+                                    ui.visuals().text_color()
+                                }),
+                            |ui| {
+                                if ui
+                                    .checkbox(&mut app.snap_enabled, "Привязки (Alt — отключить)")
+                                    .changed()
+                                {
+                                    app.config.config.editor.snapping = app.snap_enabled;
+                                }
+                                ui.checkbox(&mut app.snap_to_dots, "Привязка к сетке точек");
+                                ui.checkbox(&mut app.show_grid, "Показывать сетку точек");
+                            },
+                        )
+                        .response;
+                    magnet_resp.on_hover_text(icons::tip("Привязки", Some("Alt — отключить"), ""));
+                    let mut zoom_pct = app.zoom * 100.0;
+                    let resp = ui.add(
+                        util::number_drag(&mut zoom_pct)
+                            .speed(5.0)
+                            .suffix(" %")
+                            .range(5.0..=1600.0),
+                    );
+                    if resp.changed() {
+                        app.zoom_set((zoom_pct / 100.0).clamp(0.05, 16.0));
+                    }
+                    if ui.small_button("Вписать").clicked() {
+                        app.zoom_fit();
+                    }
                 });
             });
         });
 }
 
 // ======================================================================
+// Tool column: modes + instant object creation
+// ======================================================================
+pub fn tool_column(app: &mut App, ctx: &egui::Context) {
+    egui::SidePanel::left("tool_column")
+        .exact_width(46.0)
+        .resizable(false)
+        .show(ctx, |ui| {
+            // Modes are toggle buttons (selected = accent fill).
+            let modes: [(DrawTool, &str, &str, Option<&str>, &str); 6] = [
+                (
+                    DrawTool::Select,
+                    ph::CURSOR,
+                    "Выбор",
+                    Some("V"),
+                    "Выделять, двигать, масштабировать и вращать объекты",
+                ),
+                (
+                    DrawTool::Hand,
+                    ph::HAND,
+                    "Рука",
+                    Some("H"),
+                    "Перемещать холст (то же — Space+ЛКМ)",
+                ),
+                (
+                    DrawTool::Pencil,
+                    ph::PENCIL,
+                    "Карандаш",
+                    Some("B"),
+                    "Рисовать кистью на слое или картинке",
+                ),
+                (
+                    DrawTool::PixelPencil,
+                    ph::SQUARES_FOUR,
+                    "Пиксель",
+                    Some("N"),
+                    "Ставить отдельные точки принтера: 1 клик = 1 точка",
+                ),
+                (
+                    DrawTool::Eraser,
+                    ph::ERASER,
+                    "Ластик",
+                    Some("E"),
+                    "Стирать нарисованное до прозрачного",
+                ),
+                (
+                    DrawTool::Zoom,
+                    ph::MAGNIFYING_GLASS,
+                    "Масштаб",
+                    Some("Z"),
+                    "Клик — приблизить, Alt+клик — отдалить",
+                ),
+            ];
+            for (tool, glyph, title, keys, desc) in modes {
+                if icon_tip(
+                    icons::icon_toggle(ui, glyph, 20.0, app.tool == tool),
+                    icons::tip(title, keys, desc),
+                )
+                .clicked()
+                {
+                    app.tool = tool;
+                }
+            }
+            ui.separator();
+            // Creation actions: the object appears immediately, no placement mode.
+            if icon_tip(
+                icons::icon(ui, ph::TEXT_T, 20.0),
+                icons::tip("Текст", Some("T"), "Добавить текстовый блок"),
+            )
+            .clicked()
+            {
+                app.add_text();
+            }
+            if icon_tip(
+                icons::icon(ui, ph::SQUARE, 20.0),
+                icons::tip("Фигура", Some("U"), "Добавить прямоугольник или эллипс"),
+            )
+            .clicked()
+            {
+                app.add_shape();
+            }
+            if icon_tip(
+                icons::icon(ui, ph::QR_CODE, 20.0),
+                icons::tip(
+                    "Код",
+                    Some("Q"),
+                    "Добавить QR, DataMatrix, Aztec или штрихкод",
+                ),
+            )
+            .clicked()
+            {
+                app.add_code();
+            }
+            if icon_tip(
+                icons::icon(ui, ph::IMAGE, 20.0),
+                icons::tip("Картинка", Some("I"), "Вставить изображение из файла"),
+            )
+            .clicked()
+            {
+                app.add_image_dialog();
+            }
+            if icon_tip(
+                icons::icon(ui, ph::STACK_PLUS, 20.0),
+                icons::tip(
+                    "Слой",
+                    Some("Ctrl+Shift+N"),
+                    "Новый прозрачный слой для рисования",
+                ),
+            )
+            .clicked()
+            {
+                app.add_paint_layer();
+            }
+        });
+}
+
+// ======================================================================
 // Left panel: objects
 // ======================================================================
+pub fn kind_glyph(kind: &ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Image { .. } | ObjectKind::PixToPix { .. } => ph::IMAGE,
+        ObjectKind::Text(_) => ph::TEXT_T,
+        ObjectKind::Shape(_) => ph::SQUARE,
+        ObjectKind::Code(_) => ph::QR_CODE,
+    }
+}
+
 pub fn left_panel(app: &mut App, ctx: &egui::Context) {
     if !app.show_left {
         return;
@@ -508,8 +785,7 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut app.left_tab, LeftTab::Objects, "Объекты");
-                ui.selectable_value(&mut app.left_tab, LeftTab::Tools, "Инструм.");
+                ui.label(RichText::new("Объекты и слои").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("×")
@@ -524,30 +800,54 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                     }
                 });
             });
-            if app.left_tab == LeftTab::Tools {
-                tools_tab(app, ui);
-                return;
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("+ Картинка").clicked() {
-                    app.add_image_dialog(false);
+            // Creation icon row (same instant actions as the tool column).
+            // «Пиксель в точку» is a mode of Картинка, not a separate object.
+            ui.horizontal(|ui| {
+                if icon_tip(
+                    icons::icon(ui, ph::IMAGE, 20.0),
+                    icons::tip("Картинка", Some("I"), "Вставить изображение из файла"),
+                )
+                .clicked()
+                {
+                    app.add_image_dialog();
                 }
-                if ui.button("+ Текст").clicked() {
+                if icon_tip(
+                    icons::icon(ui, ph::TEXT_T, 20.0),
+                    icons::tip("Текст", Some("T"), "Добавить текстовый блок"),
+                )
+                .clicked()
+                {
                     app.add_text();
                 }
-                if ui.button("+ Фигура").clicked() {
+                if icon_tip(
+                    icons::icon(ui, ph::SQUARE, 20.0),
+                    icons::tip("Фигура", Some("U"), "Добавить прямоугольник или эллипс"),
+                )
+                .clicked()
+                {
                     app.add_shape();
                 }
-                if ui.button("+ Код").clicked() {
+                if icon_tip(
+                    icons::icon(ui, ph::QR_CODE, 20.0),
+                    icons::tip(
+                        "Код",
+                        Some("Q"),
+                        "Добавить QR, DataMatrix, Aztec или штрихкод",
+                    ),
+                )
+                .clicked()
+                {
                     app.add_code();
                 }
-                if ui.button("Pix-to-pix").clicked() {
-                    app.add_image_dialog(true);
-                }
-                if ui
-                    .button("+ Слой")
-                    .on_hover_text("Пустой слой на всю страницу: сразу можно рисовать карандашом")
-                    .clicked()
+                if icon_tip(
+                    icons::icon(ui, ph::STACK_PLUS, 20.0),
+                    icons::tip(
+                        "Слой",
+                        Some("Ctrl+Shift+N"),
+                        "Новый прозрачный слой для рисования",
+                    ),
+                )
+                .clicked()
                 {
                     app.add_paint_layer();
                 }
@@ -557,19 +857,38 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
             if app.doc.objects.is_empty() {
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("Список пуст.\nДобавьте объект или перетащите картинку в окно.")
-                        .weak(),
+                    RichText::new(
+                        "Нет объектов. Выберите инструмент слева, перетащите картинку или Ctrl+V.",
+                    )
+                    .weak(),
                 );
                 return;
             }
 
             // Row data collected first to avoid borrow conflicts.
-            let objects: Vec<(usize, u64, String, bool, bool)> = app
+            let objects: Vec<(usize, u64, String, bool, bool, &'static str, bool)> = app
                 .doc
                 .objects
                 .iter()
                 .enumerate()
-                .map(|(i, o)| (i, o.id, app.doc.display_name(o), o.visible, o.locked))
+                .map(|(i, o)| {
+                    (
+                        i,
+                        o.id,
+                        app.doc.display_name(o),
+                        o.visible,
+                        o.locked,
+                        kind_glyph(&o.kind),
+                        matches!(
+                            o.kind,
+                            ObjectKind::PixToPix { .. }
+                                | ObjectKind::Image {
+                                    pixel_exact: Some(_),
+                                    ..
+                                }
+                        ),
+                    )
+                })
                 .collect();
 
             let mut select_action: Option<u64> = None;
@@ -584,7 +903,7 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
             let mut row_rects: Vec<(u64, egui::Rect)> = Vec::new();
 
             let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-            scroll = scroll.max_height(ui.available_height() - 8.0);
+            scroll = scroll.max_height(ui.available_height() - 34.0);
             scroll.show(ui, |ui| {
                 // One drop zone for the whole list: the row under the pointer
                 // only decides the insertion point, and the empty area below
@@ -594,27 +913,58 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                     |ui| {
                         ui.set_min_height(ui.available_height());
                         // Topmost first.
-                        for (_index, id, name, visible, locked) in objects.iter().rev() {
+                        for (_index, id, name, visible, locked, glyph, is_pix) in
+                            objects.iter().rev()
+                        {
                             let selected = app.selection.contains(id);
                             let row = egui::Frame::new()
                                 .inner_margin(egui::Margin::symmetric(2, 1))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        let eye = if *visible { "V" } else { "–" };
-                                        if ui
-                                            .small_button(eye)
-                                            .on_hover_text("Показать/скрыть")
-                                            .clicked()
+                                        let eye_glyph =
+                                            if *visible { ph::EYE } else { ph::EYE_SLASH };
+                                        if icon_tip(
+                                            icons::icon(ui, eye_glyph, 16.0),
+                                            icons::tip("Показать/скрыть", None, ""),
+                                        )
+                                        .clicked()
                                         {
                                             toggle_visible = Some(*id);
                                         }
-                                        let lock = if *locked { "L" } else { "U" };
-                                        if ui
-                                            .small_button(lock)
-                                            .on_hover_text("Заблокировать")
+                                        // Lock is always shown when locked; the
+                                        // open lock appears only on row hover.
+                                        // The row rect must be known before the
+                                        // widgets are added, so derive it from
+                                        // the cursor instead of the panel rect.
+                                        let row_rect = egui::Rect::from_min_size(
+                                            ui.cursor().min,
+                                            egui::vec2(
+                                                ui.available_width(),
+                                                ui.spacing().interact_size.y,
+                                            ),
+                                        );
+                                        let row_hovered = ui.rect_contains_pointer(row_rect);
+                                        if *locked || row_hovered {
+                                            let lock_glyph =
+                                                if *locked { ph::LOCK } else { ph::LOCK_OPEN };
+                                            if icon_tip(
+                                                icons::icon(ui, lock_glyph, 16.0),
+                                                icons::tip(
+                                                    if *locked {
+                                                        "Разблокировать"
+                                                    } else {
+                                                        "Заблокировать"
+                                                    },
+                                                    None,
+                                                    "",
+                                                ),
+                                            )
                                             .clicked()
-                                        {
-                                            toggle_lock = Some(*id);
+                                            {
+                                                toggle_lock = Some(*id);
+                                            }
+                                        } else {
+                                            ui.add_space(22.4);
                                         }
                                         if app.renaming == Some(*id) {
                                             let resp = ui.add(
@@ -640,11 +990,25 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                                                 egui::Id::new(("obj_drag", *id)),
                                                 *id,
                                                 |ui| {
-                                                    ui.label(RichText::new("::").weak());
+                                                    ui.label(
+                                                        RichText::new(ph::DOTS_SIX_VERTICAL)
+                                                            .size(14.0)
+                                                            .weak(),
+                                                    );
                                                 },
                                             );
-                                            grip.response
-                                                .on_hover_text("Перетащите: порядок слоёв");
+                                            grip.response.on_hover_text(icons::tip(
+                                                "Перетащить",
+                                                None,
+                                                "перетащите: порядок слоёв",
+                                            ));
+                                            let name_resp =
+                                                ui.label(RichText::new(*glyph).size(16.0).weak());
+                                            name_resp.on_hover_text(if *is_pix {
+                                                "пиксель в точку"
+                                            } else {
+                                                ""
+                                            });
                                             let label = ui.selectable_label(
                                                 selected,
                                                 RichText::new(name).color(if *visible {
@@ -707,6 +1071,51 @@ pub fn left_panel(app: &mut App, ctx: &egui::Context) {
                             pointer.y,
                         ));
                     }
+                }
+            });
+
+            // Footer: stack order and clipboard actions for the primary
+            // selection. List order is topmost-first, so ARROW_UP raises.
+            ui.separator();
+            ui.horizontal(|ui| {
+                let has = app.primary_selection().is_some();
+                if icon_tip(
+                    icons::icon_button(ui, ph::ARROW_UP, 16.0, has),
+                    icons::tip("На передний план", None, "переместить выше в стопке"),
+                )
+                .clicked()
+                {
+                    if let Some(id) = app.primary_selection() {
+                        app.doc.raise(id);
+                        app.record_edit(None);
+                    }
+                }
+                if icon_tip(
+                    icons::icon_button(ui, ph::ARROW_DOWN, 16.0, has),
+                    icons::tip("На задний план", None, "переместить ниже в стопке"),
+                )
+                .clicked()
+                {
+                    if let Some(id) = app.primary_selection() {
+                        app.doc.lower(id);
+                        app.record_edit(None);
+                    }
+                }
+                if icon_tip(
+                    icons::icon_button(ui, ph::COPY, 16.0, has),
+                    icons::tip("Дублировать", Some("Ctrl+D"), ""),
+                )
+                .clicked()
+                {
+                    app.duplicate_selected();
+                }
+                if icon_tip(
+                    icons::icon_button(ui, ph::TRASH, 16.0, has),
+                    icons::tip("Удалить", Some("Delete"), ""),
+                )
+                .clicked()
+                {
+                    app.delete_selected();
                 }
             });
 
@@ -825,71 +1234,6 @@ pub fn right_panel(app: &mut App, ctx: &egui::Context) {
                     object_properties(app, ui, obj);
                 });
         });
-}
-
-fn tools_tab(app: &mut App, ui: &mut Ui) {
-    ui.label(RichText::new("Рисование").strong());
-    ui.label(
-        RichText::new("Работает по выбранному изображению/Pix-to-pix; мазки неразрушающие.")
-            .small()
-            .weak(),
-    );
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut app.tool, DrawTool::Select, "Выбор");
-        ui.selectable_value(&mut app.tool, DrawTool::Pencil, "Карандаш");
-        ui.selectable_value(&mut app.tool, DrawTool::PixelPencil, "Пиксель")
-            .on_hover_text("Один пиксель источника = одна печатная точка");
-        ui.selectable_value(&mut app.tool, DrawTool::Eraser, "Ластик");
-    });
-    if app.tool == DrawTool::PixelPencil {
-        ui.label(
-            RichText::new("Кисть фиксирована: 1 пиксель источника = 1 точка.")
-                .small()
-                .weak(),
-        );
-    } else {
-        ui.add(
-            egui::Slider::new(&mut app.brush_dots, 1.0..=40.0)
-                .text("кисть, точек")
-                .logarithmic(true),
-        );
-    }
-    ui.label(
-        RichText::new("Shift — прямая от начала мазка, Ctrl — шаг 90°.")
-            .small()
-            .weak(),
-    );
-    ui.separator();
-    ui.label(RichText::new("Привязки").strong());
-    ui.checkbox(
-        &mut app.snap_enabled,
-        "Привязки к объектам, краям и направляющим (Alt — отключить)",
-    );
-    ui.label(
-        RichText::new("Направляющие тянутся из линеек; удалить — в линейку или за бумагу.")
-            .small()
-            .weak(),
-    );
-    if !app.doc.guides.is_empty() && ui.button("Очистить направляющие").clicked()
-    {
-        app.doc.guides.clear();
-        app.record_guide_edit(Some(CoalesceKey::document("guides-clear")));
-    }
-    ui.checkbox(&mut app.snap_to_dots, "Привязка позиции к сетке точек");
-    ui.checkbox(&mut app.show_grid, "Показывать сетку точек");
-    ui.horizontal(|ui| {
-        ui.label("Единицы:");
-        ui.selectable_value(&mut app.units, Units::Mm, "мм");
-        ui.selectable_value(&mut app.units, Units::Dots, "точки");
-    });
-    ui.separator();
-    ui.label(RichText::new("Мышь").strong());
-    ui.label("• ручки — изменение размера; Shift — сохранить пропорции");
-    ui.label("• верхняя ручка — поворот; Shift — шаг 15°");
-    ui.label("• Ctrl при перемещении — только по одной оси");
-    ui.label("• Alt — временно отключить привязки");
-    ui.label("• СКМ / Space+ЛКМ — панорама; колесо — панорама по X/Y (Shift — по X)");
-    ui.label("• Ctrl+колесо — зум вокруг курсора");
 }
 
 fn max_canvas_dots(app: &App) -> u32 {
@@ -1097,53 +1441,61 @@ pub(crate) fn shrink_canvas_to_objects(app: &mut App) {
 fn paper_properties(app: &mut App, ui: &mut Ui) {
     ui.label(RichText::new("Ничего не выбрано").weak());
     ui.separator();
-    ui.heading("Бумага и холст");
-    ui.label(format!(
-        "Область печати: {} × {} точек ({:.1} × {:.1} мм)",
-        app.paper_width_dots(),
-        app.doc.canvas_height_dots,
-        app.paper_width_mm(),
-        app.canvas_height_mm()
-    ));
-    ui.label(format!("Профиль бумаги: {}", app.paper.name));
-    ui.label(format!("DPI печати: {:.0}", app.dpi()));
+    egui::CollapsingHeader::new("Бумага и холст")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.label(format!(
+                "Область печати: {} × {} точек ({:.1} × {:.1} мм)",
+                app.paper_width_dots(),
+                app.doc.canvas_height_dots,
+                app.paper_width_mm(),
+                app.canvas_height_mm()
+            ));
+            ui.label(format!("Профиль бумаги: {}", app.paper.name));
+            ui.label(format!("DPI печати: {:.0}", app.dpi()));
 
-    ui.horizontal(|ui| {
-        ui.label("Высота холста:");
-        let mut h_dots = app.doc.canvas_height_dots as f32;
-        if length_drag(ui, &mut h_dots, app.dpi(), app.units, 0.5) {
-            let mut dots = h_dots.round().max(1.0) as u32;
-            if let Some(max_mm) = app.paper.max_length_mm {
-                let max_dots = (max_mm * app.dots_per_mm()).round() as u32;
-                dots = dots.min(max_dots.max(cprint_doc::MIN_CANVAS_HEIGHT_DOTS));
+            ui.horizontal(|ui| {
+                ui.label("Высота холста:");
+                let mut h_dots = app.doc.canvas_height_dots as f32;
+                if length_drag(ui, &mut h_dots, app.dpi(), app.units, 0.5) {
+                    let mut dots = h_dots.round().max(1.0) as u32;
+                    if let Some(max_mm) = app.paper.max_length_mm {
+                        let max_dots = (max_mm * app.dots_per_mm()).round() as u32;
+                        dots = dots.min(max_dots.max(cprint_doc::MIN_CANVAS_HEIGHT_DOTS));
+                    }
+                    app.set_canvas_height(dots);
+                    app.record_edit(Some(CoalesceKey::document("canvas-height")));
+                }
+            });
+        });
+
+    egui::CollapsingHeader::new("Подгонка холста")
+        .default_open(true)
+        .show(ui, |ui| {
+            if ui.button("Вписать содержимое в размер холста").clicked()
+            {
+                fit_objects_into_area(app);
             }
-            app.set_canvas_height(dots);
-            app.record_edit(Some(CoalesceKey::document("canvas-height")));
-        }
-    });
-
-    ui.add_space(6.0);
-    ui.label(RichText::new("Подгонка холста").strong());
-    if ui.button("Вписать содержимое в размер холста").clicked() {
-        fit_objects_into_area(app);
-    }
-    if ui.button("Увеличить размер холста под объекты").clicked() {
-        grow_canvas_to_objects(app);
-    }
-    ui.horizontal(|ui| {
-        ui.label("Отступ сверху/снизу, мм:");
-        let mut margin = app.config.config.editor.canvas_fit_margin_mm;
-        if ui
-            .add(util::number_drag(&mut margin).speed(0.1).range(0.0..=20.0))
-            .changed()
-        {
-            app.config.config.editor.canvas_fit_margin_mm = margin.max(0.0);
-            let _ = app.config.save();
-        }
-    });
-    if ui.button("Уменьшить размер холста под объекты").clicked() {
-        shrink_canvas_to_objects(app);
-    }
+            if ui.button("Увеличить размер холста под объекты").clicked()
+            {
+                grow_canvas_to_objects(app);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Отступ сверху/снизу, мм:");
+                let mut margin = app.config.config.editor.canvas_fit_margin_mm;
+                if ui
+                    .add(util::number_drag(&mut margin).speed(0.1).range(0.0..=20.0))
+                    .changed()
+                {
+                    app.config.config.editor.canvas_fit_margin_mm = margin.max(0.0);
+                    let _ = app.config.save();
+                }
+            });
+            if ui.button("Уменьшить размер холста под объекты").clicked()
+            {
+                shrink_canvas_to_objects(app);
+            }
+        });
     let outside = app
         .doc
         .objects_outside(
@@ -1166,113 +1518,169 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
     let mut edited = false;
     let mut edit_key: Option<CoalesceKey> = None;
 
-    // Name.
+    // Header (always visible): name + visibility/lock icon toggles in one row.
     ui.horizontal(|ui| {
         ui.label("Имя:");
         let resp = ui.add(egui::TextEdit::singleline(&mut obj.name).desired_width(170.0));
         if resp.changed() {
             edited = true;
         }
-    });
-    let kind_label = match &obj.kind {
-        ObjectKind::Image { .. } => "Изображение",
-        ObjectKind::Text(_) => "Текст",
-        ObjectKind::Shape(_) => "Фигура",
-        ObjectKind::PixToPix { .. } => "Pix-to-pix",
-        ObjectKind::Code(_) => "Код",
-    };
-    ui.label(RichText::new(kind_label).small().weak());
-    ui.horizontal(|ui| {
-        let mut vis = obj.visible;
-        if ui.checkbox(&mut vis, "Видимый").changed() {
-            obj.visible = vis;
+        let eye_glyph = if obj.visible {
+            icons::ph::EYE
+        } else {
+            icons::ph::EYE_SLASH
+        };
+        if icon_tip(
+            icons::icon(ui, eye_glyph, 16.0),
+            icons::tip(
+                if obj.visible {
+                    "Скрыть"
+                } else {
+                    "Показать"
+                },
+                None,
+                "",
+            ),
+        )
+        .clicked()
+        {
+            obj.visible = !obj.visible;
             edited = true;
         }
-        let mut locked = obj.locked;
-        if ui.checkbox(&mut locked, "Заблокирован").changed() {
-            obj.locked = locked;
+        let lock_glyph = if obj.locked {
+            icons::ph::LOCK
+        } else {
+            icons::ph::LOCK_OPEN
+        };
+        if icon_tip(
+            icons::icon(ui, lock_glyph, 16.0),
+            icons::tip(
+                if obj.locked {
+                    "Разблокировать"
+                } else {
+                    "Заблокировать"
+                },
+                None,
+                "",
+            ),
+        )
+        .clicked()
+        {
+            obj.locked = !obj.locked;
             edited = true;
         }
     });
-    ui.separator();
 
     // Transform.
-    ui.label(RichText::new("Положение и размер").strong());
-    egui::Grid::new("transform_grid")
-        .num_columns(2)
-        .spacing([8.0, 4.0])
+    egui::CollapsingHeader::new("Положение и размер")
+        .default_open(true)
         .show(ui, |ui| {
-            ui.label("X:");
-            if length_drag(ui, &mut obj.transform.x, dpi, app.units, 0.1) {
-                edited = true;
-                edit_key = Some(CoalesceKey::new(Some(id), "transform-x"));
-            }
-            ui.label("Y:");
-            if length_drag(ui, &mut obj.transform.y, dpi, app.units, 0.1) {
-                edited = true;
-                edit_key = Some(CoalesceKey::new(Some(id), "transform-y"));
-            }
-            ui.label("Ш:");
-            let w_editable = !matches!(&obj.kind, ObjectKind::Text(_) | ObjectKind::Code(_));
-            if w_editable {
-                if length_drag(ui, &mut obj.transform.w, dpi, app.units, 0.1) {
+            egui::Grid::new("transform_grid")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("X:");
+                    if length_drag(ui, &mut obj.transform.x, dpi, app.units, 0.1) {
+                        edited = true;
+                        edit_key = Some(CoalesceKey::new(Some(id), "transform-x"));
+                    }
+                    ui.label("Y:");
+                    if length_drag(ui, &mut obj.transform.y, dpi, app.units, 0.1) {
+                        edited = true;
+                        edit_key = Some(CoalesceKey::new(Some(id), "transform-y"));
+                    }
+                    ui.label("Ш:");
+                    let w_editable =
+                        !matches!(&obj.kind, ObjectKind::Text(_) | ObjectKind::Code(_));
+                    if w_editable {
+                        if length_drag(ui, &mut obj.transform.w, dpi, app.units, 0.1) {
+                            edited = true;
+                            edit_key = Some(CoalesceKey::new(Some(id), "transform-w"));
+                        }
+                    } else {
+                        ui.label(format!(
+                            "{:.1} мм (авто)",
+                            util::dots_to_mm(obj.transform.w, dpi)
+                        ));
+                    }
+                    ui.label("В:");
+                    let h_editable =
+                        !matches!(&obj.kind, ObjectKind::Text(_) | ObjectKind::Code(_));
+                    if h_editable {
+                        if length_drag(ui, &mut obj.transform.h, dpi, app.units, 0.1) {
+                            edited = true;
+                            edit_key = Some(CoalesceKey::new(Some(id), "transform-h"));
+                        }
+                    } else {
+                        ui.label(format!(
+                            "{:.1} мм (авто)",
+                            util::dots_to_mm(obj.transform.h, dpi)
+                        ));
+                    }
+                    ui.end_row();
+                });
+
+            ui.horizontal(|ui| {
+                ui.label("Поворот:");
+                let mut rot = obj.transform.rotation_deg;
+                if ui
+                    .add(
+                        util::number_drag(&mut rot)
+                            .speed(1.0)
+                            .suffix("°")
+                            .range(0.0..=360.0),
+                    )
+                    .changed()
+                {
+                    obj.transform.rotation_deg = rot;
                     edited = true;
-                    edit_key = Some(CoalesceKey::new(Some(id), "transform-w"));
+                    edit_key = Some(CoalesceKey::new(Some(id), "rotation"));
                 }
-            } else {
-                ui.label(format!(
-                    "{:.1} мм (авто)",
-                    util::dots_to_mm(obj.transform.w, dpi)
-                ));
-            }
-            ui.label("В:");
-            let h_editable = !matches!(&obj.kind, ObjectKind::Text(_) | ObjectKind::Code(_));
-            if h_editable {
-                if length_drag(ui, &mut obj.transform.h, dpi, app.units, 0.1) {
+                if ui
+                    .checkbox(&mut obj.transform.flip_h, "отразить X")
+                    .changed()
+                {
                     edited = true;
-                    edit_key = Some(CoalesceKey::new(Some(id), "transform-h"));
                 }
-            } else {
-                ui.label(format!(
-                    "{:.1} мм (авто)",
-                    util::dots_to_mm(obj.transform.h, dpi)
-                ));
-            }
-            ui.end_row();
+                if ui
+                    .checkbox(&mut obj.transform.flip_v, "отразить Y")
+                    .changed()
+                {
+                    edited = true;
+                }
+            });
         });
 
-    ui.horizontal(|ui| {
-        ui.label("Поворот:");
-        let mut rot = obj.transform.rotation_deg;
-        if ui
-            .add(
-                util::number_drag(&mut rot)
-                    .speed(1.0)
-                    .suffix("°")
-                    .range(0.0..=360.0),
-            )
-            .changed()
-        {
-            obj.transform.rotation_deg = rot;
-            edited = true;
-            edit_key = Some(CoalesceKey::new(Some(id), "rotation"));
-        }
-        if ui
-            .checkbox(&mut obj.transform.flip_h, "отразить X")
-            .changed()
-        {
-            edited = true;
-        }
-        if ui
-            .checkbox(&mut obj.transform.flip_v, "отразить Y")
-            .changed()
-        {
-            edited = true;
-        }
-    });
-    ui.separator();
-
     // Kind-specific editors.
+    // Service info for the "Расширенные" section: same for both image kinds.
+    let source_label = match &obj.kind {
+        ObjectKind::Image { asset_id, .. } => {
+            let w = obj.transform.w;
+            app.doc.asset(*asset_id).map(|asset| {
+                let src_dpi = if w > 0.0 {
+                    asset.width as f32 / (util::dots_to_mm(w, dpi) / 25.4)
+                } else {
+                    0.0
+                };
+                let factor = if asset.width > 0 {
+                    w / asset.width as f32
+                } else {
+                    1.0
+                };
+                format!(
+                    "{} × {} px · источник ≈{:.0} dpi -> печать {:.0} dpi (×{:.2})",
+                    asset.width, asset.height, src_dpi, dpi, factor
+                )
+            })
+        }
+        ObjectKind::PixToPix { asset_id, .. } => app.doc.asset(*asset_id).map(|asset| {
+            format!(
+                "Источник: {} × {} px, печать {:.0} dpi, nearest-ресемплинг",
+                asset.width, asset.height, dpi
+            )
+        }),
+        _ => None,
+    };
     match &mut obj.kind {
         ObjectKind::Image {
             asset_id,
@@ -1281,23 +1689,28 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
             quant,
             nearest,
             paint,
+            pixel_exact,
         } => {
             let asset_id = *asset_id;
-            let w = obj.transform.w;
-            image_properties(
-                app,
-                ui,
-                id,
-                w,
-                asset_id,
-                crop,
-                effects,
-                quant,
-                nearest,
-                paint,
-                &mut edited,
-                &mut edit_key,
-            );
+            egui::CollapsingHeader::new("Картинка")
+                .default_open(true)
+                .show(ui, |ui| {
+                    image_properties(
+                        app,
+                        ui,
+                        id,
+                        &mut obj.transform,
+                        asset_id,
+                        crop,
+                        effects,
+                        quant,
+                        nearest,
+                        paint,
+                        pixel_exact,
+                        &mut edited,
+                        &mut edit_key,
+                    );
+                });
         }
         ObjectKind::PixToPix {
             asset_id,
@@ -1307,113 +1720,99 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         } => {
             let asset_id = *asset_id;
             let mut s = *scale;
-            if ui
-                .checkbox(transparent, "Прозрачный фон")
-                .on_hover_text("Белые пиксели не печатаются и не закрывают слои ниже")
-                .changed()
-            {
-                edited = true;
-                edit_key = Some(CoalesceKey::new(Some(id), "pix-transparent"));
-            }
-            if !paint.is_empty() && ui.button("Очистить мазки").clicked() {
-                paint.clear();
-                edited = true;
-                edit_key = Some(CoalesceKey::new(Some(id), "paint-clear"));
-            }
-            ui.label(RichText::new("Pix-to-pix (1 px = 1 точка)").strong());
-            ui.horizontal(|ui| {
-                ui.label("Масштаб:");
-                if ui
-                    .add(
-                        util::number_drag(&mut s)
-                            .speed(1.0)
-                            .range(1..=16)
-                            .suffix("×"),
-                    )
-                    .changed()
-                {
-                    *scale = s;
-                    if let Some(asset) = app.doc.asset(asset_id) {
-                        obj.transform.w = (asset.width * s) as f32;
-                        obj.transform.h = (asset.height * s) as f32;
+            let is_paint_layer = obj.name == "Слой для рисования";
+            let title = if is_paint_layer {
+                "Слой"
+            } else {
+                "Картинка"
+            };
+            egui::CollapsingHeader::new(title)
+                .default_open(true)
+                .show(ui, |ui| {
+                    if ui
+                        .checkbox(transparent, "Прозрачный фон")
+                        .on_hover_text("Белые пиксели не печатаются и не закрывают слои ниже")
+                        .changed()
+                    {
+                        edited = true;
+                        edit_key = Some(CoalesceKey::new(Some(id), "pix-transparent"));
                     }
-                    edited = true;
-                    edit_key = Some(CoalesceKey::new(Some(id), "pix-scale"));
-                }
-            });
-            obj.transform.x = obj.transform.x.round();
-            obj.transform.y = obj.transform.y.round();
-            if let Some(asset) = app.doc.asset(asset_id) {
-                ui.label(
-                    RichText::new(format!(
-                        "Источник: {} × {} px, печать 203 dpi, nearest-ресемплинг",
-                        asset.width, asset.height
-                    ))
-                    .small()
-                    .weak(),
-                );
-            }
-            if ui.button("Заменить файл…").clicked() {
-                app.replace_image_dialog(id);
-            }
+                    if !paint.is_empty() && ui.button("Очистить мазки").clicked() {
+                        paint.clear();
+                        edited = true;
+                        edit_key = Some(CoalesceKey::new(Some(id), "paint-clear"));
+                    }
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label("Масштаб:");
+                            if ui
+                                .add(
+                                    util::number_drag(&mut s)
+                                        .speed(1.0)
+                                        .range(1..=16)
+                                        .suffix("×"),
+                                )
+                                .changed()
+                            {
+                                *scale = s;
+                                if let Some(asset) = app.doc.asset(asset_id) {
+                                    obj.transform.w = (asset.width * s) as f32;
+                                    obj.transform.h = (asset.height * s) as f32;
+                                }
+                                edited = true;
+                                edit_key = Some(CoalesceKey::new(Some(id), "pix-scale"));
+                            }
+                        });
+                    }
+                    obj.transform.x = obj.transform.x.round();
+                    obj.transform.y = obj.transform.y.round();
+                    if ui.button("Заменить файл…").clicked() {
+                        app.replace_image_dialog(id);
+                    }
+                });
         }
         ObjectKind::Text(text) => {
             let w = obj.transform.w;
-            text_properties(app, ui, id, w, text, dpi, &mut edited, &mut edit_key);
+            egui::CollapsingHeader::new("Текст")
+                .default_open(true)
+                .show(ui, |ui| {
+                    text_properties(app, ui, id, w, text, dpi, &mut edited, &mut edit_key);
+                });
         }
         ObjectKind::Shape(shape) => {
-            ui.label(RichText::new("Фигура").strong());
-            let mut kind = shape.shape;
-            ui.horizontal(|ui| {
-                let kind_caption = ui.label("Тип:");
-                egui::ComboBox::from_id_salt("shape_kind")
-                    .selected_text(match kind {
-                        ShapeKind::Rect => "Прямоугольник",
-                        ShapeKind::Line => "Линия",
-                        ShapeKind::Frame => "Рамка",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut kind, ShapeKind::Rect, "Прямоугольник");
-                        ui.selectable_value(&mut kind, ShapeKind::Line, "Линия");
-                        ui.selectable_value(&mut kind, ShapeKind::Frame, "Рамка");
-                    })
-                    .response
-                    .labelled_by(kind_caption.id);
-            });
-            if kind != shape.shape {
-                shape.shape = kind;
-                edited = true;
-                edit_key = Some(CoalesceKey::new(Some(id), "shape-kind"));
-            }
-            let mut stroke = shape.stroke_dots;
-            ui.horizontal(|ui| {
-                ui.label("Толщина:");
-                if length_drag(ui, &mut stroke, dpi, app.units, 0.1) {
-                    shape.stroke_dots = stroke.max(1.0);
-                    edited = true;
-                    edit_key = Some(CoalesceKey::new(Some(id), "stroke"));
-                }
-            });
-            if matches!(shape.shape, ShapeKind::Rect)
-                && ui.checkbox(&mut shape.filled, "Заливка").changed()
-            {
-                edited = true;
-            }
+            egui::CollapsingHeader::new("Фигура")
+                .default_open(true)
+                .show(ui, |ui| {
+                    shape_properties(ui, shape, dpi, app.units, id, &mut edited, &mut edit_key)
+                });
         }
         ObjectKind::Code(code) => {
             let mut transform = obj.transform;
-            code_properties(
-                app,
-                ui,
-                id,
-                code,
-                &mut transform,
-                &mut edited,
-                &mut edit_key,
-            );
+            egui::CollapsingHeader::new("Код")
+                .default_open(true)
+                .show(ui, |ui| {
+                    code_properties(
+                        app,
+                        ui,
+                        id,
+                        code,
+                        &mut transform,
+                        &mut edited,
+                        &mut edit_key,
+                    );
+                });
             obj.transform = transform;
         }
     }
+
+    egui::CollapsingHeader::new("Расширенные")
+        .default_open(false)
+        .show(ui, |ui| {
+            if let Some(source) = &source_label {
+                ui.label(RichText::new(source).small().weak());
+            }
+            ui.label(RichText::new(format!("ID: {id}")).small().weak());
+        });
 
     if edited {
         obj.transform.w = obj.transform.w.max(1.0);
@@ -1456,6 +1855,52 @@ fn object_properties(app: &mut App, ui: &mut Ui, mut obj: SceneObject) {
         if changed {
             app.render_dirty = true;
         }
+    }
+}
+
+fn shape_properties(
+    ui: &mut Ui,
+    shape: &mut cprint_doc::ShapeObject,
+    dpi: f32,
+    units: Units,
+    id: u64,
+    edited: &mut bool,
+    edit_key: &mut Option<CoalesceKey>,
+) {
+    let mut kind = shape.shape;
+    ui.horizontal(|ui| {
+        let kind_caption = ui.label("Тип:");
+        egui::ComboBox::from_id_salt("shape_kind")
+            .selected_text(match kind {
+                ShapeKind::Rect => "Прямоугольник",
+                ShapeKind::Line => "Линия",
+                ShapeKind::Frame => "Рамка",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut kind, ShapeKind::Rect, "Прямоугольник");
+                ui.selectable_value(&mut kind, ShapeKind::Line, "Линия");
+                ui.selectable_value(&mut kind, ShapeKind::Frame, "Рамка");
+            })
+            .response
+            .labelled_by(kind_caption.id);
+    });
+    if kind != shape.shape {
+        shape.shape = kind;
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "shape-kind"));
+    }
+    let mut stroke = shape.stroke_dots;
+    ui.horizontal(|ui| {
+        ui.label("Толщина:");
+        if length_drag(ui, &mut stroke, dpi, units, 0.1) {
+            shape.stroke_dots = stroke.max(1.0);
+            *edited = true;
+            *edit_key = Some(CoalesceKey::new(Some(id), "stroke"));
+        }
+    });
+    if matches!(shape.shape, ShapeKind::Rect) && ui.checkbox(&mut shape.filled, "Заливка").changed()
+    {
+        *edited = true;
     }
 }
 
@@ -1651,8 +2096,6 @@ fn code_properties(
     edited: &mut bool,
     edit_key: &mut Option<CoalesceKey>,
 ) {
-    ui.label(RichText::new("Код").strong());
-
     // Only the types that can actually be encoded are shown; reserved values
     // stay in the model for additive .cprint support, not in the UI.
     let symbology_items = symbology_items();
@@ -2029,38 +2472,105 @@ fn image_properties(
     app: &mut App,
     ui: &mut Ui,
     id: u64,
-    transform_w: f32,
+    transform: &mut Transform,
     asset_id: u64,
     crop: &mut Option<Crop>,
     effects: &mut EffectStack,
     quant: &mut QuantSettings,
     nearest: &mut bool,
     paint: &mut Vec<cprint_doc::PaintStroke>,
+    pixel_exact: &mut Option<u32>,
     edited: &mut bool,
     edit_key: &mut Option<CoalesceKey>,
 ) {
-    let dpi = app.dpi();
-
-    ui.label(RichText::new("Изображение").strong());
-    if let Some(asset) = app.doc.asset(asset_id) {
-        let src_dpi = if transform_w > 0.0 {
-            asset.width as f32 / (util::dots_to_mm(transform_w, dpi) / 25.4)
+    // Source size the pixel-exact mode prints from (crop-aware, like the
+    // renderer), so the frame always equals source × k.
+    let source_size = app.doc.asset(asset_id).map(|asset| match crop {
+        Some(c) => c.pixel_size(),
+        None => (asset.width, asset.height),
+    });
+    let mut exact = pixel_exact.is_some();
+    ui.horizontal(|ui| {
+        ui.label("Режим:");
+        ui.selectable_value(&mut exact, false, "Сглаженная")
+            .on_hover_text("Масштаб и дизеринг как у обычной фотографии");
+        ui.selectable_value(&mut exact, true, "Пиксель в точку")
+            .on_hover_text("Каждый пиксель источника — целый блок точек принтера, без сглаживания");
+    });
+    if exact != pixel_exact.is_some() {
+        if exact {
+            *pixel_exact = Some(1);
+            *nearest = true;
+            if let Some((sw, sh)) = source_size {
+                // Keep the object's centre where it was.
+                let (cx, cy) = (
+                    transform.x + transform.w * 0.5,
+                    transform.y + transform.h * 0.5,
+                );
+                transform.w = sw.max(1) as f32;
+                transform.h = sh.max(1) as f32;
+                transform.x = (cx - transform.w * 0.5).round();
+                transform.y = (cy - transform.h * 0.5).round();
+            }
         } else {
-            0.0
-        };
+            *pixel_exact = None;
+        }
+        *edited = true;
+        *edit_key = Some(CoalesceKey::new(Some(id), "image-mode"));
+    }
+
+    if let Some(k) = pixel_exact {
+        let mut scale = *k;
+        ui.horizontal(|ui| {
+            ui.label("Масштаб:");
+            if ui
+                .add(
+                    util::number_drag(&mut scale)
+                        .speed(1.0)
+                        .range(1..=16)
+                        .suffix("×"),
+                )
+                .changed()
+            {
+                let scale = scale.clamp(1, 16);
+                *k = scale;
+                if let Some((sw, sh)) = source_size {
+                    // The top-left corner stays put; the frame grows right/down.
+                    transform.w = (sw.max(1) * scale) as f32;
+                    transform.h = (sh.max(1) * scale) as f32;
+                }
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "pixel-exact-scale"));
+            }
+        });
+        ui.label(
+            RichText::new(format!("1 пиксель = {0}×{0} точек", *k))
+                .small()
+                .weak(),
+        );
+        transform.x = transform.x.round();
+        transform.y = transform.y.round();
+        ui.horizontal(|ui| {
+            if ui.button("Заменить файл…").clicked() {
+                app.replace_image_dialog(id);
+            }
+            if !paint.is_empty() && ui.button("Очистить мазки").clicked() {
+                paint.clear();
+                *edited = true;
+                *edit_key = Some(CoalesceKey::new(Some(id), "paint-clear"));
+            }
+        });
+        // Effects, dithering and crop do not apply: every source pixel is
+        // printed as is (threshold 128).
+        return;
+    }
+
+    if let Some(asset) = app.doc.asset(asset_id) {
         let factor = if asset.width > 0 {
-            transform_w / asset.width as f32
+            transform.w / asset.width as f32
         } else {
             1.0
         };
-        ui.label(
-            RichText::new(format!(
-                "{} × {} px · источник ≈{:.0} dpi -> печать {:.0} dpi (×{:.2})",
-                asset.width, asset.height, src_dpi, dpi, factor
-            ))
-            .small()
-            .weak(),
-        );
         if factor > 2.0 {
             ui.colored_label(
                 Color32::from_rgb(255, 196, 70),
@@ -2304,7 +2814,6 @@ fn text_properties(
     edited: &mut bool,
     edit_key: &mut Option<CoalesceKey>,
 ) {
-    ui.label(RichText::new("Текст").strong());
     let content_caption = ui.label("Содержимое:");
     let resp = ui
         .add(
@@ -2534,77 +3043,104 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
     egui::TopBottomPanel::bottom("status_bar_bottom")
         .exact_height(26.0)
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(format!(
-                    "{} × {} px · {:.1} × {:.1} мм",
-                    app.paper_width_dots(),
-                    app.doc.canvas_height_dots,
-                    app.paper_width_mm(),
-                    app.canvas_height_mm()
-                ));
-                ui.separator();
-                let mm = util::tape_length_mm(app.doc.canvas_height_dots, app.dpi());
-                if let Some((sent, total)) = app.print_progress {
-                    let pct = if total > 0 {
-                        sent as f32 * 100.0 / total as f32
-                    } else {
-                        0.0
-                    };
-                    let design_rows = if app.print_design_rows > 0 {
-                        app.print_design_rows
-                    } else {
-                        app.doc.canvas_height_dots
-                    };
-                    let sent_design = util::progress_design_rows(design_rows, sent, total);
-                    let sent_mm = util::tape_length_mm(sent_design, app.dpi());
+            // Two disjoint zones with explicit rects: a long left label can no
+            // longer run under the right-aligned project name.
+            let full = ui.available_rect_before_wrap();
+            let right_w = (full.width() * 0.5).clamp(380.0, 560.0);
+            let split = full.right() - right_w;
+            let left_rect = egui::Rect::from_min_max(full.min, egui::pos2(split, full.max.y));
+            let right_rect = egui::Rect::from_min_max(egui::pos2(split, full.min.y), full.max);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(left_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(left_rect);
+                    // Left zone: size, tape/progress and clipping warnings.
                     ui.label(format!(
-                        "печать: {sent}/{total} строк ({pct:.0}%), {:.1} см",
-                        sent_mm / 10.0
+                        "{} × {} px · {:.1} × {:.1} мм",
+                        app.paper_width_dots(),
+                        app.doc.canvas_height_dots,
+                        app.paper_width_mm(),
+                        app.canvas_height_mm()
                     ));
-                } else {
-                    ui.label(format!("лента ≈ {:.1} см", mm / 10.0));
-                }
-                ui.separator();
-                let outside = app.clipped_object_ids().len();
-                if outside > 0 {
-                    ui.colored_label(
-                        Color32::from_rgb(255, 196, 70),
-                        format!("! {outside} объект(ов) обрезано бумагой"),
-                    );
-                }
-                if app
-                    .rendered
-                    .as_ref()
-                    .map(|r| {
-                        r.warnings
-                            .iter()
-                            .any(|w| matches!(w, RenderWarning::DenseInk { .. }))
-                    })
-                    .unwrap_or(false)
-                {
-                    ui.colored_label(Color32::from_rgb(255, 196, 70), "! очень тёмная область");
-                }
-                ui.separator();
-                ui.selectable_value(&mut app.units, Units::Mm, "мм");
-                ui.selectable_value(&mut app.units, Units::Dots, "точки");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.separator();
+                    let mm = util::tape_length_mm(app.doc.canvas_height_dots, app.dpi());
+                    if let Some((sent, total)) = app.print_progress {
+                        let pct = if total > 0 {
+                            sent as f32 * 100.0 / total as f32
+                        } else {
+                            0.0
+                        };
+                        let design_rows = if app.print_design_rows > 0 {
+                            app.print_design_rows
+                        } else {
+                            app.doc.canvas_height_dots
+                        };
+                        let sent_design = util::progress_design_rows(design_rows, sent, total);
+                        let sent_mm = util::tape_length_mm(sent_design, app.dpi());
+                        ui.label(format!(
+                            "печать: {sent}/{total} строк ({pct:.0}%), {:.1} см",
+                            sent_mm / 10.0
+                        ));
+                    } else {
+                        ui.label(format!("лента ≈ {:.1} см", mm / 10.0));
+                    }
+                    ui.separator();
+                    let outside = app.clipped_object_ids().len();
+                    if outside > 0 {
+                        ui.colored_label(
+                            icons::WARN,
+                            format!("! {outside} объект(ов) обрезано бумагой"),
+                        );
+                    }
+                    if app
+                        .rendered
+                        .as_ref()
+                        .map(|r| {
+                            r.warnings
+                                .iter()
+                                .any(|w| matches!(w, RenderWarning::DenseInk { .. }))
+                        })
+                        .unwrap_or(false)
+                    {
+                        ui.colored_label(icons::WARN, "! очень тёмная область");
+                    }
+                },
+            );
+            // Right zone (its own rect): units, selection, project name.
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(right_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(right_rect);
+                    ui.selectable_value(&mut app.units, Units::Dots, "точки");
+                    ui.selectable_value(&mut app.units, Units::Mm, "мм");
                     let sel = app.selection.len();
                     if sel > 0 {
-                        ui.label(format!("выбрано: {sel}"));
                         ui.separator();
+                        ui.label(format!("выбрано: {sel}"));
                     }
+                    ui.separator();
                     if let Some(path) = &app.file_path {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let star = if app.dirty { "*" } else { "" };
-                        ui.label(format!("{name}{star}"));
+                        let shown = if name.chars().count() > 28 {
+                            format!("{}…", name.chars().take(27).collect::<String>())
+                        } else {
+                            name.into_owned()
+                        };
+                        ui.label(format!("{shown}{star}"))
+                            .on_hover_text(path.display().to_string());
                     } else if app.dirty {
                         ui.label("несохранённый проект *");
                     }
                     if app.render_busy {
                         ui.label(RichText::new("пересчёт…").small().weak());
                     }
-                });
-            });
+                },
+            );
         });
 }
 

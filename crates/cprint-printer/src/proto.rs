@@ -15,9 +15,17 @@ pub const SERIAL_QUERY: [u8; 3] = [0x1D, 0x67, 0x39];
 pub const PRODUCT_QUERY: [u8; 3] = [0x1D, 0x67, 0x69];
 pub const TEMP_QUERY: [u8; 3] = [0x1D, 0x67, 0x36];
 pub const ERROR_QUERY: [u8; 3] = [0x1D, 0x67, 0x53];
+/// Error code measured on the E19A when the cover is open or the tape is out
+/// (the paper photo-interrupter cannot tell those apart).
+pub const ERR_COVER_OR_NO_PAPER: u8 = 0x02;
 
-/// `GS I F0 nn` — density/start-job byte. Kept for compatibility; the E19A
-/// V1.01 firmware ignores its value.
+/// `GS I F0 nn` — print density for the whole following job (WalkPrint's
+/// `1D 49 F0 nn`).
+///
+/// Measured on the E19A (public id `0212`, SV `V1.01`): `0` is the lightest
+/// visible strip, `30` is fully saturated, and values above `30` add heat but
+/// no visible darkness. WalkPrint's own light/medium/dark presets are
+/// `20`/`25`/`30`.
 pub fn density(n: u8) -> [u8; 4] {
     [0x1D, 0x49, 0xF0, n]
 }
@@ -180,22 +188,43 @@ pub fn parse_temperature(data: &[u8]) -> Option<f32> {
     number.trim_end_matches('.').parse::<f32>().ok()
 }
 
-/// Parse an error/status string (`err:...`, `error=...`). Returns `None` when
-/// the device reports no error (`0`, `none`, `ok`, empty).
-pub fn parse_error(data: &[u8]) -> Option<String> {
-    let text = normalized(data);
-    let value = labeled_value(&text, &["err", "error", "status"])?;
-    let cleaned = value.trim().trim_matches('.').trim();
-    if cleaned.is_empty()
-        || cleaned.eq_ignore_ascii_case("0")
-        || cleaned.eq_ignore_ascii_case("ok")
-        || cleaned.eq_ignore_ascii_case("none")
-        || cleaned.eq_ignore_ascii_case("no error")
-    {
-        None
-    } else {
-        Some(cleaned.to_string())
+/// Parse the reply to the error-status query (`1D 67 53`).
+///
+/// The E19A answers with a **raw control byte**, not ASCII text. Measured on
+/// hardware: `65 72 72 3A 02 2E` (`err:` `0x02` `.`) with the cover open and
+/// `... 00 ...` with it closed. Byte `0x02` is reported by the paper
+/// photo-interrupter, which trips both when the cover is lifted and when the
+/// tape is absent.
+///
+/// Returns `None` when the reply has no recognizable `err:` frame; the caller
+/// must also track whether the printer replied at all.
+pub fn parse_error(data: &[u8]) -> Option<u8> {
+    let mut pos = 0;
+    while pos + 3 <= data.len() {
+        let boundary = pos == 0 || {
+            let prev = data[pos - 1];
+            !(prev.is_ascii_alphanumeric() || prev == b'_')
+        };
+        if boundary && data[pos..pos + 3].eq_ignore_ascii_case(b"err") {
+            let mut cursor = pos + 3;
+            while cursor < data.len() && matches!(data[cursor], b' ' | b'\t') {
+                cursor += 1;
+            }
+            if cursor < data.len() && matches!(data[cursor], b':' | b'=') {
+                cursor += 1;
+                while cursor < data.len() && matches!(data[cursor], b' ' | b'\t') {
+                    cursor += 1;
+                }
+                // `err:.` (empty) and truncated frames carry no code.
+                if cursor < data.len() && data[cursor] != b'.' {
+                    return Some(data[cursor]);
+                }
+                return None;
+            }
+        }
+        pos += 1;
     }
+    None
 }
 
 /// Replace NUL and other control bytes with spaces while preserving UTF-8.
@@ -535,11 +564,15 @@ mod extra_tests {
     }
 
     #[test]
-    fn parses_error_state() {
-        assert_eq!(parse_error(b"err:no paper.\x00"), Some("no paper".into()));
-        assert_eq!(parse_error(b"error=0"), None);
-        assert_eq!(parse_error(b"status: OK"), None);
+    fn parses_binary_error_code() {
+        // Real E19A replies: one raw control byte between `err:` and `.`.
+        assert_eq!(parse_error(b"err:\x02.\x00"), Some(0x02));
+        assert_eq!(parse_error(b"err:\x00."), Some(0x00));
+        assert_eq!(parse_error(b"ERR = \x01."), Some(0x01));
+        assert_eq!(parse_error(b"junk\x00err:\x02."), Some(0x02));
+        assert_eq!(parse_error(b"err:."), None);
         assert_eq!(parse_error(b"err:"), None);
+        assert_eq!(parse_error(b"error"), None);
         assert_eq!(parse_error(b""), None);
     }
 

@@ -235,6 +235,7 @@ mod paint_roundtrip {
                     size: 2.0,
                     erase: true,
                 }],
+                pixel_exact: Some(3),
             },
         );
         obj.id = 1;
@@ -242,11 +243,49 @@ mod paint_roundtrip {
         let bytes = project_to_bytes(&doc).unwrap();
         let loaded = project_from_bytes(&bytes).unwrap();
         match &loaded.objects[0].kind {
-            ObjectKind::Image { paint, .. } => {
+            ObjectKind::Image {
+                paint, pixel_exact, ..
+            } => {
+                assert_eq!(*pixel_exact, Some(3));
                 assert_eq!(paint.len(), 1);
                 assert!(paint[0].erase);
                 assert_eq!(paint[0].points[0], PaintPoint { x: 1.0, y: 2.0 });
             }
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_without_pixel_exact_field_loads_as_smoothed() {
+        let mut doc = Document::new();
+        let asset = doc.add_asset("a", "a.png", 2, 2, vec![1, 2, 3]);
+        doc.objects.push(SceneObject::new(
+            1,
+            "a",
+            Transform::new(0.0, 0.0, 2.0, 2.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: Default::default(),
+                quant: Default::default(),
+                nearest: false,
+                paint: Vec::new(),
+                pixel_exact: Some(2),
+            },
+        ));
+        // Strip the new field to emulate a project saved before it existed.
+        let mut value = serde_json::to_value(&doc).unwrap();
+        let obj = value["objects"][0].as_object_mut().unwrap();
+        assert!(obj.remove("pixel_exact").is_some());
+        let legacy: Document = serde_json::from_value(value).unwrap();
+        match &legacy.objects[0].kind {
+            ObjectKind::Image { pixel_exact, .. } => assert_eq!(*pixel_exact, None),
+            other => panic!("unexpected kind {other:?}"),
+        }
+        // And a full project roundtrip keeps an explicit value.
+        let loaded = project_from_bytes(&project_to_bytes(&doc).unwrap()).unwrap();
+        match &loaded.objects[0].kind {
+            ObjectKind::Image { pixel_exact, .. } => assert_eq!(*pixel_exact, Some(2)),
             other => panic!("unexpected kind {other:?}"),
         }
     }

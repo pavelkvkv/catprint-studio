@@ -290,6 +290,16 @@ pub struct Crop {
     pub h: f32,
 }
 
+impl Crop {
+    /// Whole-pixel size the renderer cuts out (rounded, at least 1×1).
+    pub fn pixel_size(&self) -> (u32, u32) {
+        (
+            self.w.max(1.0).round().max(1.0) as u32,
+            self.h.max(1.0).round().max(1.0) as u32,
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TextObject {
     pub content: String,
@@ -363,6 +373,12 @@ pub enum ObjectKind {
         nearest: bool,
         #[serde(default)]
         paint: Vec<PaintStroke>,
+        /// "Пиксель в точку": `Some(k)` prints every source pixel as a k×k
+        /// block of printer dots (nearest, no smoothing, threshold); `None`
+        /// is a normal smoothed image. Additive field; old projects load as
+        /// `None`.
+        #[serde(default)]
+        pixel_exact: Option<u32>,
     },
     Text(TextObject),
     Shape(ShapeObject),
@@ -412,6 +428,32 @@ impl SceneObject {
             locked: false,
             transform,
             kind,
+        }
+    }
+
+    /// Integer dots-per-source-pixel for pixel-exact objects: Pix-to-pix
+    /// layers and images in "Пиксель в точку" mode. `None` for everything
+    /// whose print size follows `transform.w/h`.
+    pub fn pixel_scale(&self) -> Option<u32> {
+        match &self.kind {
+            ObjectKind::PixToPix { scale, .. } => Some((*scale).clamp(1, 16)),
+            ObjectKind::Image {
+                pixel_exact: Some(k),
+                ..
+            } => Some((*k).clamp(1, 16)),
+            _ => None,
+        }
+    }
+
+    /// Source size in pixels that a pixel-exact object prints from: the asset
+    /// size, or the (rounded) crop of an image. Matches the renderer, which
+    /// pads an out-of-bounds crop with white rather than clipping it.
+    pub fn pixel_source_size(&self, asset_w: u32, asset_h: u32) -> (u32, u32) {
+        match &self.kind {
+            ObjectKind::Image {
+                crop: Some(crop), ..
+            } => crop.pixel_size(),
+            _ => (asset_w, asset_h),
         }
     }
 

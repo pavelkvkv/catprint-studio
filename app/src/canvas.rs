@@ -127,7 +127,7 @@ fn hit_handle(app: &App, screen: Pos2, origin: Pos2, zoom: f32) -> Option<Handle
         return None;
     }
     let to_screen = |p: Pos2| Pos2::new(origin.x + p.x * zoom, origin.y + p.y * zoom);
-    let pix = matches!(&obj.kind, ObjectKind::PixToPix { .. });
+    let pix = obj.pixel_scale().is_some();
     let mut best: Option<(Handle, f32)> = None;
     for (handle, pos) in handle_points(&obj.transform, to_screen, zoom) {
         if pix && handle != Handle::Rotate {
@@ -214,7 +214,10 @@ fn canvas_to_source(app: &App, obj: &SceneObject, canvas: Pos2) -> Option<(f32, 
 }
 
 fn draw_target(app: &App, press: Pos2) -> Option<(ObjectId, (f32, f32, f32))> {
-    if app.tool == DrawTool::Select {
+    if !matches!(
+        app.tool,
+        DrawTool::Pencil | DrawTool::PixelPencil | DrawTool::Eraser
+    ) {
         return None;
     }
     let id = app.primary_selection()?;
@@ -285,9 +288,6 @@ fn extend_pixel_stroke(
 /// Paint target for a plain click: the selected image under the cursor, or
 /// the topmost visible image/Pix-to-pix when nothing suitable is selected.
 fn click_paint_target(app: &App, canvas: Pos2) -> Option<(ObjectId, (f32, f32, f32))> {
-    if app.tool == DrawTool::Select {
-        return None;
-    }
     if let Some(target) = draw_target(app, canvas) {
         return Some(target);
     }
@@ -568,6 +568,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Pos2::new(full.left() + ruler_left, full.top() + ruler_top),
         full.max,
     );
+    app.canvas_view = view;
 
     let cw = app.paper_width_dots() as f32;
     let ch = app.doc.canvas_height_dots as f32;
@@ -619,6 +620,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let paper_rect = Rect::from_min_size(origin, size);
     let to_screen = move |p: Pos2| Pos2::new(origin.x + p.x * zoom, origin.y + p.y * zoom);
     let to_canvas = move |p: Pos2| Pos2::new((p.x - origin.x) / zoom, (p.y - origin.y) / zoom);
+    {
+        let paper_dots = Rect::from_min_size(Pos2::ZERO, Vec2::new(cw, ch));
+        let seen =
+            Rect::from_min_max(to_canvas(view.min), to_canvas(view.max)).intersect(paper_dots);
+        app.visible_dots = if seen.width() > 0.0 && seen.height() > 0.0 {
+            seen
+        } else {
+            Rect::NOTHING
+        };
+    }
 
     let pointer = resp.interact_pointer_pos();
     let alt = ui.input(|i| i.modifiers.alt);
@@ -640,7 +651,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // Ruler markers and lines are grabbable, but an explicit paint or pan
     // intent always wins over a guide crossing the sheet.
-    if resp.drag_started() && app.canvas_drag.is_none() && !middle && !space {
+    if resp.drag_started()
+        && app.canvas_drag.is_none()
+        && !middle
+        && !space
+        && !matches!(app.tool, DrawTool::Hand | DrawTool::Zoom)
+    {
         let marker = hit_guide_marker(press, &app.doc.guides, full, view, origin, zoom, 8.0);
         let captured = if let Some(i) = marker {
             Some((app.doc.guides[i], false))
@@ -671,10 +687,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && !space
         && !middle
         && hit_guide(press, &app.doc.guides, origin, zoom, GUIDE_HIT_PX).is_some();
+    let hand_pan = space || middle || app.tool == DrawTool::Hand;
     if resp.drag_started()
         && view.contains(press)
         && app.canvas_drag.is_none()
         && !guide_blocks_sheet
+        && app.tool != DrawTool::Zoom
     {
         // egui reports `drag_started` only after the pointer has already moved.
         // Hit-test the *press* position, otherwise a fast drag off a handle is
@@ -682,7 +700,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // Middle-click and space-drag are pan gestures, never paint: without
         // this guard the paint branch below runs first and a middle drag over
         // the selected image draws with the pencil/eraser.
-        let paint_target = if middle || space {
+        let paint_target = if hand_pan {
             None
         } else {
             draw_target(app, to_canvas(press))
@@ -728,7 +746,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
             app.render_dirty = true;
             app.last_change = std::time::Instant::now();
-        } else if middle || space {
+        } else if hand_pan {
             app.canvas_drag = Some(CanvasDrag::Pan {
                 start: press,
                 start_pan: app.pan,
@@ -1057,8 +1075,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             }
                         }
                         obj.transform = t;
-                        if matches!(obj.kind, ObjectKind::PixToPix { .. }) {
-                            // Integer position for pix-to-pix.
+                        if obj.pixel_scale().is_some() {
+                            // Integer position for pixel-exact objects.
                             obj.transform.x = obj.transform.x.round();
                             obj.transform.y = obj.transform.y.round();
                         }
@@ -1331,11 +1349,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         || hit_guide_marker(press, &app.doc.guides, full, view, origin, zoom, 8.0).is_some();
 
     // ---------------- click (no drag) ----------------
-    if resp.clicked_by(egui::PointerButton::Primary) && view.contains(press) && !guide_click {
+    if resp.clicked_by(egui::PointerButton::Primary)
+        && app.tool == DrawTool::Zoom
+        && view.contains(press)
+    {
+        let factor = if alt { 0.8 } else { 1.25 };
+        let p = resp.interact_pointer_pos().unwrap_or(press);
+        zoom_around(app, &view, &origin, p, factor, cw, ch);
+    }
+    if resp.clicked_by(egui::PointerButton::Primary)
+        && view.contains(press)
+        && !guide_click
+        && !matches!(app.tool, DrawTool::Hand | DrawTool::Zoom)
+    {
         if let Some(p) = resp.interact_pointer_pos() {
             let canvas_p = to_canvas(p);
             // A single click is a one-point stroke, not only a drag start.
-            let painted = if middle || space {
+            let painted = if hand_pan {
                 false
             } else {
                 click_paint_target(app, canvas_p).is_some_and(|(id, (sx, sy, scale))| {
@@ -1435,10 +1465,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
         } else if !view.contains(p) {
             // Ruler gutters are chrome, not a sheet interaction target.
+        } else if app.tool == DrawTool::Zoom && view.contains(p) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
         } else if app.tool != DrawTool::Select && draw_target(app, to_canvas(p)).is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        } else if space || middle {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        } else if space || middle || app.tool == DrawTool::Hand {
+            ui.ctx()
+                .set_cursor_icon(if matches!(app.canvas_drag, Some(CanvasDrag::Pan { .. })) {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
         } else if let Some(handle) = hit_handle(app, p, origin, app.zoom) {
             ui.ctx().set_cursor_icon(match handle {
                 Handle::N | Handle::S => egui::CursorIcon::ResizeVertical,

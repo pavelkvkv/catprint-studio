@@ -54,8 +54,8 @@ fn main() {
     );
     let err = query(&mut t, &ERROR_QUERY);
     println!(
-        "error raw: {:?} parsed: {:?}",
-        String::from_utf8_lossy(&err),
+        "error raw: {:02X?} parsed code: {:?}",
+        err,
         parse_error(&err)
     );
     t.disconnect();

@@ -318,6 +318,7 @@ fn builtin_e19a() -> DeviceProfile {
         battery: BatteryConfig::default(),
         caps: PrinterCaps {
             verified: true,
+            density_effective: true,
             paper_error_ambiguous: true,
             ..PrinterCaps::default()
         },
@@ -430,7 +431,7 @@ mod tests {
         assert_eq!(e19a.battery.crit_v, 3.45);
         assert!(e19a.caps.verified);
         assert!(!e19a.caps.gray_1d78);
-        assert!(!e19a.caps.density_effective);
+        assert!(e19a.caps.density_effective);
         assert!(!e19a.caps.retract);
         assert!(e19a.caps.paper_error_ambiguous);
         assert_eq!(default_device_profile().id, "yhk-e19a");

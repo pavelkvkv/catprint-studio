@@ -370,15 +370,23 @@ impl Document {
                     asset_id,
                     scale: pix_scale,
                     ..
+                }
+                | ObjectKind::Image {
+                    asset_id,
+                    pixel_exact: Some(pix_scale),
+                    ..
                 } = &mut obj.kind
                 {
                     let new_scale = ((*pix_scale as f32 * factor).floor() as u32).max(1);
                     *pix_scale = new_scale;
-                    if let Some((_, src_w, src_h)) =
-                        pix_sources.iter().find(|(id, _, _)| id == asset_id)
-                    {
-                        obj.transform.w = (*src_w as f32 * new_scale as f32).max(1.0);
-                        obj.transform.h = (*src_h as f32 * new_scale as f32).max(1.0);
+                    let asset_dims = pix_sources
+                        .iter()
+                        .find(|(id, _, _)| id == asset_id)
+                        .map(|(_, w, h)| (*w, *h));
+                    if let Some((asset_w, asset_h)) = asset_dims {
+                        let (src_w, src_h) = obj.pixel_source_size(asset_w, asset_h);
+                        obj.transform.w = (src_w as f32 * new_scale as f32).max(1.0);
+                        obj.transform.h = (src_h as f32 * new_scale as f32).max(1.0);
                     }
                 } else {
                     obj.transform.w = (obj.transform.w * factor).max(1.0);
@@ -702,6 +710,32 @@ mod guide_tests {
             panic!("expected pix-to-pix");
         };
         assert_eq!(*scale, 3);
+        assert_eq!(obj.transform.w, 24.0);
+        assert_eq!(obj.transform.h, 24.0);
+    }
+
+    #[test]
+    fn fit_all_scales_pixel_exact_image_scale_with_its_frame() {
+        use crate::{ObjectKind, SceneObject, Transform};
+        let mut doc = Document::new();
+        let asset = doc.add_asset("пиксели", "pixels.png", 8, 8, vec![0; 64]);
+        doc.add_object(SceneObject::new(
+            0,
+            "Картинка",
+            Transform::new(0.0, 0.0, 32.0, 32.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                effects: Default::default(),
+                quant: Default::default(),
+                nearest: true,
+                paint: Vec::new(),
+                pixel_exact: Some(4),
+            },
+        ));
+        assert_eq!(doc.fit_all_into_checked(24.0, 24.0), Ok(true));
+        let obj = &doc.objects[0];
+        assert_eq!(obj.pixel_scale(), Some(3));
         assert_eq!(obj.transform.w, 24.0);
         assert_eq!(obj.transform.h, 24.0);
     }

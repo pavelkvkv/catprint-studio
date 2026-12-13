@@ -16,8 +16,8 @@ pub use encoder::{BwEncoder, EncoderInput, GrayEncoder, OutputEncoder, GRAY_ROW_
 pub use error::{JobError, TransportError};
 pub use proto::{
     build_job, parse_error, parse_product, parse_serial, parse_status, parse_temperature,
-    validate_raster, JobOptions, StatusInfo, ERROR_QUERY, INIT, PRODUCT_QUERY, SERIAL_QUERY,
-    STATUS_QUERY, TEMP_QUERY,
+    validate_raster, JobOptions, StatusInfo, ERROR_QUERY, ERR_COVER_OR_NO_PAPER, INIT,
+    PRODUCT_QUERY, SERIAL_QUERY, STATUS_QUERY, TEMP_QUERY,
 };
 pub use service::{JobOutcome, PrinterCommand, PrinterEvent, PrinterService, PrinterState};
 pub use transport::{

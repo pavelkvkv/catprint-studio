@@ -44,16 +44,17 @@ impl ViewMode {
 
 /// Paper presence as reported by the printer.
 ///
-/// `PossiblyOut` exists because the E19A either stays silent or returns a
-/// generic error when the tape is removed; it must not be shown as a healthy
-/// paper sensor.
+/// `PossiblyOut` covers a profile whose firmware does not answer the
+/// error-status query reliably. `CoverOrNoPaper` is the measured E19A state:
+/// its paper photo-interrupter reports one code (`0x02`) for both an open
+/// cover and a missing tape, so the UI must not pretend to know which.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PaperState {
     #[default]
     Unknown,
     Ok,
     PossiblyOut,
-    Out,
+    CoverOrNoPaper,
 }
 
 impl PaperState {
@@ -62,36 +63,40 @@ impl PaperState {
             PaperState::Unknown => "Бумага: ?",
             PaperState::Ok => "Бумага: OK",
             PaperState::PossiblyOut => "Бумага: возможно нет",
-            PaperState::Out => "Бумага: НЕТ",
+            PaperState::CoverOrNoPaper => "Крышка/бумага: НЕТ",
         }
     }
 }
 
 /// Classify the answer to the error-status query.
 ///
-/// An explicit "no error" reply means the paper is fine. Silence or an error
-/// text without a paper keyword is ambiguous on devices whose firmware cannot
-/// report paper-out; for those profiles it becomes [`PaperState::PossiblyOut`].
-pub fn classify_paper_reply(error: Option<&str>, replied: bool, ambiguous: bool) -> PaperState {
-    match (error, replied) {
-        (None, true) => PaperState::Ok,
-        (None, false) => {
-            if ambiguous {
-                PaperState::PossiblyOut
-            } else {
-                PaperState::Unknown
-            }
-        }
-        (Some(text), _) => {
-            let lower = text.to_lowercase();
-            if lower.contains("paper") || lower.contains("бумаг") {
-                PaperState::Out
-            } else if ambiguous {
-                PaperState::PossiblyOut
-            } else {
-                PaperState::Unknown
-            }
-        }
+/// An explicit zero code means "no fault". On the E19A codes `0x01`/`0x02`
+/// come from the paper photo-interrupter (no tape / cover open). Silence and
+/// unparsable frames leave the state unknown; an ambiguous profile keeps
+/// treating silence as a possible paper-out.
+pub fn classify_paper_reply(code: Option<u8>, replied: bool, ambiguous: bool) -> PaperState {
+    if !replied {
+        return if ambiguous {
+            PaperState::PossiblyOut
+        } else {
+            PaperState::Unknown
+        };
+    }
+    match code {
+        Some(0) => PaperState::Ok,
+        // Bit 0 = no tape, bit 1 = cover open (measured `0x02` on the E19A).
+        // Only the documented low bits are trusted; other codes stay unknown.
+        Some(0x01..=0x03) => PaperState::CoverOrNoPaper,
+        _ => PaperState::Unknown,
+    }
+}
+
+/// Human-readable fault text for a nonzero error code.
+fn fault_text(code: u8) -> String {
+    if matches!(code, 0x01..=0x03) {
+        "Крышка открыта или нет бумаги".to_string()
+    } else {
+        format!("неизвестный код ошибки 0x{code:02X}")
     }
 }
 
@@ -108,12 +113,10 @@ pub enum DrawTool {
     /// One source pixel = one printer dot, no brush width.
     PixelPencil,
     Eraser,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LeftTab {
-    Objects,
-    Tools,
+    /// Drag the canvas with the left mouse button instead of selecting/moving.
+    Hand,
+    /// Left click zooms in around the cursor; Alt+click zooms out.
+    Zoom,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,11 +127,12 @@ pub enum RightTab {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
-    Printers,
+    General,
+    Connection,
+    Printer,
     Paper,
     Printing,
     Editor,
-    Output,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,6 +153,32 @@ pub enum PendingAction {
     Quit,
 }
 
+/// Backoff state for automatic reconnection to the remembered printer.
+pub struct AutoConnect {
+    started: Instant,
+    next_at: Instant,
+    delay: f32,
+    gave_up: bool,
+}
+
+impl AutoConnect {
+    pub fn start(delay: f32) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            next_at: now,
+            delay,
+            gave_up: false,
+        }
+    }
+}
+
+fn next_retry_delay(prev: f32, min: f32, max: f32) -> f32 {
+    let lo = min.max(0.0);
+    let hi = max.max(lo);
+    (prev * 2.0).clamp(lo, hi)
+}
+
 pub struct Toast {
     pub text: String,
     pub created: Instant,
@@ -163,6 +193,8 @@ pub struct PersistedState {
     pub recent_files: Vec<String>,
     #[serde(default)]
     pub window_size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub last_dir: Option<String>,
 }
 
 pub struct App {
@@ -173,6 +205,10 @@ pub struct App {
     pub mode: ViewMode,
     pub zoom: f32,
     pub pan: egui::Vec2,
+    pub visible_dots: egui::Rect,
+    /// Canvas view rect (inside the rulers) from the last frame; lets tests
+    /// map dots to screen points without hard-coding panel widths.
+    pub canvas_view: egui::Rect,
     pub fit_pending: bool,
     /// Height (dots) for which the viewport was last clamped; ephemeral UI state.
     pub viewport_height_dots: u32,
@@ -232,6 +268,9 @@ pub struct App {
     pub connect_pending: Option<String>,
     pub last_status_query: Option<Instant>,
     pub pending_print: bool,
+    pub auto_connect: Option<AutoConnect>,
+    pub prevent_sleep_at: Option<Instant>,
+    pub wake_disconnect_at: Option<Instant>,
 
     pub dialog: Dialog,
     pub settings_tab: SettingsTab,
@@ -273,7 +312,6 @@ pub struct App {
 
     pub show_left: bool,
     pub show_right: bool,
-    pub left_tab: LeftTab,
     pub right_tab: RightTab,
     pub tool: DrawTool,
     pub brush_dots: f32,
@@ -385,6 +423,8 @@ impl App {
             mode: ViewMode::Original,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
+            visible_dots: egui::Rect::NOTHING,
+            canvas_view: egui::Rect::NOTHING,
             fit_pending: true,
             viewport_height_dots: 0,
             units,
@@ -434,8 +474,11 @@ impl App {
             connect_pending: None,
             last_status_query: None,
             pending_print: false,
+            auto_connect: None,
+            prevent_sleep_at: None,
+            wake_disconnect_at: None,
             dialog: Dialog::None,
-            settings_tab: SettingsTab::Printers,
+            settings_tab: SettingsTab::General,
             toasts: Vec::new(),
             pending_action: None,
             pending_path: None,
@@ -464,7 +507,6 @@ impl App {
             focus_text_request: false,
             show_left: true,
             show_right: true,
-            left_tab: LeftTab::Objects,
             right_tab: RightTab::Paper,
             tool: DrawTool::Select,
             brush_dots: 8.0,
@@ -487,6 +529,9 @@ impl App {
             pending_tab_toggle: false,
             last_title: String::new(),
         };
+        if app.config.config.connect.auto_connect && app.preferred_mac().is_some() {
+            app.auto_connect = Some(AutoConnect::start(app.config.config.connect.retry_min_secs));
+        }
         // Font list from the print pipeline (same families, sorted).
         let book = FontBook::new();
         app.print_font_families = book.families();
@@ -746,6 +791,19 @@ impl App {
                             obj.transform.h = (asset.height * *px) as f32;
                         }
                     }
+                    cprint_doc::ObjectKind::Image {
+                        asset_id,
+                        pixel_exact: Some(px),
+                        ..
+                    } => {
+                        // "Пиксель в точку" keeps k dots per source pixel.
+                        let (asset_id, px) = (*asset_id, *px);
+                        if let Some(asset) = self.doc.assets.get(&asset_id) {
+                            let (sw, sh) = obj.pixel_source_size(asset.width, asset.height);
+                            obj.transform.w = (sw * px) as f32;
+                            obj.transform.h = (sh * px) as f32;
+                        }
+                    }
                     cprint_doc::ObjectKind::Image { .. } => {
                         obj.transform.w *= scale;
                         obj.transform.h *= scale;
@@ -918,6 +976,80 @@ impl App {
             })
     }
 
+    /// Auto-connect / anti-sleep bookkeeping; runs at the top of every tick,
+    /// before printer events are processed. A `None` auto-connect is never
+    /// restarted here: only startup, the print dialog, or a manual connect
+    /// (re)arms it — a manual disconnect stays disconnected.
+    pub fn auto_connect_tick(&mut self) {
+        let now = Instant::now();
+        if matches!(self.printer_state, PrinterState::Ready) {
+            self.auto_connect = None;
+            if self.wake_disconnect_at.is_some_and(|at| now >= at) {
+                self.wake_disconnect_at = None;
+                self.disconnect();
+                return;
+            }
+            return;
+        }
+        if self.scanning {
+            return;
+        }
+        if matches!(self.printer_state, PrinterState::Disconnected) {
+            let cfg = self.config.config.connect.clone();
+            // Anti-sleep: briefly wake the printer so its sleep timer resets.
+            if cfg.prevent_sleep {
+                let due = self
+                    .prevent_sleep_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(cfg.sleep_poll_mins * 60));
+                if due {
+                    if let Some(mac) = self.preferred_mac() {
+                        self.connect_to(&mac, None);
+                        self.prevent_sleep_at = Some(now);
+                        self.wake_disconnect_at = Some(now + Duration::from_secs(2));
+                        return;
+                    }
+                }
+            }
+            let due = self
+                .auto_connect
+                .as_ref()
+                .is_some_and(|ac| !ac.gave_up && now >= ac.next_at);
+            if !due {
+                return;
+            }
+            let Some(mac) = self.preferred_mac() else {
+                return;
+            };
+            let prev_delay = self
+                .auto_connect
+                .as_ref()
+                .map(|ac| ac.delay)
+                .unwrap_or(cfg.retry_min_secs);
+            self.connect_to(&mac, None);
+            let next_delay = next_retry_delay(prev_delay, cfg.retry_min_secs, cfg.retry_max_secs);
+            let total = cfg.retry_total_secs;
+            let give_up_now = self
+                .auto_connect
+                .as_ref()
+                .is_some_and(|ac| ac.started.elapsed() >= Duration::from_secs(total));
+            if let Some(ac) = self.auto_connect.as_mut() {
+                ac.delay = next_delay;
+                ac.next_at = now + Duration::from_secs_f32(next_delay.max(0.0));
+                if give_up_now {
+                    ac.gave_up = true;
+                }
+            }
+            if give_up_now {
+                self.toast(
+                    format!(
+                        "Не удалось подключиться за {total} с — проверьте, что принтер включён"
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
     pub fn connect_last(&mut self) {
         let mac = self.preferred_mac();
         if let Some(mac) = mac {
@@ -956,6 +1088,7 @@ impl App {
     }
 
     pub fn disconnect(&mut self) {
+        self.auto_connect = None;
         if let Some(svc) = &self.printer {
             svc.send(cprint_printer::PrinterCommand::Disconnect);
         }
@@ -1177,7 +1310,8 @@ impl App {
         // sleeps by itself, but we release the link explicitly).
         if matches!(self.printer_state, PrinterState::Ready) {
             let idle = self.config.config.print.idle_disconnect_secs;
-            if idle > 0 && self.last_activity.elapsed() >= Duration::from_secs(idle) {
+            let keep = self.config.config.connect.keep_connected;
+            if !keep && idle > 0 && self.last_activity.elapsed() >= Duration::from_secs(idle) {
                 self.disconnect();
                 self.toast(
                     format!(
@@ -1334,22 +1468,27 @@ impl App {
             PrinterEvent::Info(msg) => {
                 tracing::info!("{msg}");
             }
-            PrinterEvent::DeviceError { error, replied } => {
+            PrinterEvent::DeviceError { code, replied } => {
                 let ambiguous = self.profile.caps.paper_error_ambiguous;
-                let state = classify_paper_reply(error.as_deref(), replied, ambiguous);
+                let previous = self.paper_state;
+                let state = classify_paper_reply(code, replied, ambiguous);
                 self.paper_state = state;
-                match (&error, state) {
-                    // On an ambiguous profile a generic error is more useful as
-                    // "check the tape" than as a raw code; one toast, not two.
-                    (Some(_), PaperState::PossiblyOut) => {
-                        self.toast("Возможно, нет бумаги — проверьте ленту", true);
+                match (replied, code) {
+                    (true, Some(0)) => self.device_error = None,
+                    (true, Some(c)) => {
+                        let text = fault_text(c);
+                        // The status poll repeats every 10 s; toast only when
+                        // the fault first appears or changes.
+                        if previous != state || self.device_error.as_deref() != Some(text.as_str())
+                        {
+                            self.toast(format!("Ошибка принтера: {text}"), true);
+                        }
+                        self.device_error = Some(text);
                     }
-                    (Some(text), _) => {
-                        self.toast(format!("Ошибка принтера: {text}"), true);
-                    }
+                    // Silence or a garbled frame proves nothing: keep the last
+                    // known fault and only relax the paper indicator.
                     _ => {}
                 }
-                self.device_error = error;
             }
             PrinterEvent::Temperature(t) => {
                 self.temperature = Some(t);
@@ -1498,6 +1637,7 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) {
 }
 
 fn configure_style(ctx: &egui::Context) {
+    crate::icons::install(ctx);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = egui::Color32::from_rgb(24, 25, 28);
     visuals.window_fill = egui::Color32::from_rgb(30, 31, 35);
@@ -1525,46 +1665,62 @@ pub fn fingerprint(doc: &Document) -> u64 {
 }
 
 #[cfg(test)]
+mod retry_tests {
+    use super::next_retry_delay;
+
+    #[test]
+    fn delay_doubles_and_clamps_to_range() {
+        assert_eq!(next_retry_delay(0.0, 1.0, 10.0), 1.0);
+        assert_eq!(next_retry_delay(1.0, 1.0, 10.0), 2.0);
+        assert_eq!(next_retry_delay(3.0, 1.0, 10.0), 6.0);
+        assert_eq!(next_retry_delay(6.0, 1.0, 10.0), 10.0);
+        assert_eq!(next_retry_delay(10.0, 1.0, 10.0), 10.0);
+        // Degenerate ranges stay sane: zero stays zero, inverted bounds clamp.
+        assert_eq!(next_retry_delay(0.0, 0.0, 5.0), 0.0);
+        assert_eq!(next_retry_delay(2.0, 5.0, 1.0), 5.0);
+    }
+}
+
+#[cfg(test)]
 mod paper_tests {
     use super::{classify_paper_reply, PaperState};
 
     #[test]
-    fn explicit_answers_are_unambiguous() {
-        assert_eq!(classify_paper_reply(None, true, false), PaperState::Ok);
+    fn measured_codes_map_to_states() {
+        // Hardware replies: `err:\x00.` closed, `err:\x02.` cover open.
+        assert_eq!(classify_paper_reply(Some(0x00), true, true), PaperState::Ok);
         assert_eq!(
-            classify_paper_reply(Some("no paper"), true, false),
-            PaperState::Out
+            classify_paper_reply(Some(0x02), true, true),
+            PaperState::CoverOrNoPaper
         );
         assert_eq!(
-            classify_paper_reply(Some("нет бумаги"), true, false),
-            PaperState::Out
+            classify_paper_reply(Some(0x01), true, false),
+            PaperState::CoverOrNoPaper
         );
+        // A garbled frame proves nothing.
+        assert_eq!(classify_paper_reply(None, true, true), PaperState::Unknown);
     }
 
     #[test]
-    fn ambiguous_profiles_never_claim_ok_after_an_error_or_silence() {
-        // The E19A stops answering or returns a generic code when the tape is
-        // pulled out; both must read as "possibly no paper", not as OK.
+    fn ambiguous_profiles_treat_silence_as_possible_paper_out() {
         assert_eq!(
             classify_paper_reply(None, false, true),
             PaperState::PossiblyOut
         );
         assert_eq!(
-            classify_paper_reply(Some("err:4"), true, true),
-            PaperState::PossiblyOut
-        );
-        // An explicit no-error reply still means the paper is present.
-        assert_eq!(classify_paper_reply(None, true, true), PaperState::Ok);
-    }
-
-    #[test]
-    fn strict_profiles_keep_unknown_instead_of_guessing_paper_out() {
-        assert_eq!(
             classify_paper_reply(None, false, false),
             PaperState::Unknown
         );
+    }
+
+    #[test]
+    fn unknown_codes_do_not_claim_a_paper_fault() {
         assert_eq!(
-            classify_paper_reply(Some("overheat"), true, false),
+            classify_paper_reply(Some(0x04), true, false),
+            PaperState::Unknown
+        );
+        assert_eq!(
+            classify_paper_reply(Some(0xFF), true, false),
             PaperState::Unknown
         );
     }

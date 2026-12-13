@@ -190,27 +190,47 @@ impl Renderer {
                     quant,
                     nearest,
                     paint,
+                    pixel_exact,
                 } => {
                     let mut source = self.decode_asset(*asset_id, doc)?;
                     apply_paint(&mut source, paint);
                     let cropped = crop_image(&source, crop.as_ref());
-                    ink_outside = self.composite_image(
-                        object,
-                        &cropped,
-                        effects,
-                        quant,
-                        false,
-                        *nearest,
-                        false,
-                        &mut original,
-                        &mut ink,
-                        stride,
-                        head,
-                        height,
-                        paper_width,
-                        offset,
-                        &mut warnings,
-                    )?;
+                    ink_outside = if let Some(scale) = pixel_exact {
+                        // "Пиксель в точку": identical to Pix-to-pix, opaque.
+                        self.composite_pixel_exact(
+                            object,
+                            &cropped,
+                            *asset_id,
+                            *scale,
+                            false,
+                            &mut original,
+                            &mut ink,
+                            stride,
+                            head,
+                            height,
+                            paper_width,
+                            offset,
+                            &mut warnings,
+                        )?
+                    } else {
+                        self.composite_image(
+                            object,
+                            &cropped,
+                            effects,
+                            quant,
+                            false,
+                            *nearest,
+                            false,
+                            &mut original,
+                            &mut ink,
+                            stride,
+                            head,
+                            height,
+                            paper_width,
+                            offset,
+                            &mut warnings,
+                        )?
+                    };
                 }
                 ObjectKind::PixToPix {
                     asset_id,
@@ -220,28 +240,11 @@ impl Renderer {
                 } => {
                     let mut source = self.decode_asset(*asset_id, doc)?;
                     apply_paint(&mut source, paint);
-                    let scale = (*scale).clamp(1, 16);
-                    if scale > 2 {
-                        warnings.push(RenderWarning::StrongUpscale {
-                            asset_id: *asset_id,
-                            factor: scale as f32,
-                        });
-                    }
-                    let scaled = resize_gray(
-                        &source,
-                        source.width.saturating_mul(scale),
-                        source.height.saturating_mul(scale),
-                        ResizeMode::Nearest,
-                    );
-                    let quant = cprint_doc::QuantSettings::Threshold { threshold: 128 };
-                    let effects = cprint_doc::EffectStack::default();
-                    ink_outside = self.composite_image(
+                    ink_outside = self.composite_pixel_exact(
                         object,
-                        &scaled,
-                        &effects,
-                        &quant,
-                        true,
-                        true,
+                        &source,
+                        *asset_id,
+                        *scale,
                         *transparent,
                         &mut original,
                         &mut ink,
@@ -406,6 +409,61 @@ impl Renderer {
             ink_fraction,
             rows: height,
         })
+    }
+
+    /// Pixel-exact compositing shared by Pix-to-pix layers and images in
+    /// "Пиксель в точку" mode: every source pixel becomes a `scale`×`scale`
+    /// block of printer dots (nearest, threshold 128, no tonal effects). The
+    /// printed size follows the source × scale, not `transform.w/h`.
+    #[allow(clippy::too_many_arguments)]
+    fn composite_pixel_exact(
+        &self,
+        object: &SceneObject,
+        source: &GrayImage,
+        asset_id: AssetId,
+        scale: u32,
+        transparent_white: bool,
+        original: &mut GrayImage,
+        ink: &mut [u8],
+        stride: usize,
+        head: u32,
+        height: u32,
+        paper_width: u32,
+        offset: u32,
+        warnings: &mut Vec<RenderWarning>,
+    ) -> Result<bool, RenderError> {
+        let scale = scale.clamp(1, 16);
+        if scale > 2 {
+            warnings.push(RenderWarning::StrongUpscale {
+                asset_id,
+                factor: scale as f32,
+            });
+        }
+        let scaled = resize_gray(
+            source,
+            source.width.saturating_mul(scale),
+            source.height.saturating_mul(scale),
+            ResizeMode::Nearest,
+        );
+        let quant = cprint_doc::QuantSettings::Threshold { threshold: 128 };
+        let effects = cprint_doc::EffectStack::default();
+        self.composite_image(
+            object,
+            &scaled,
+            &effects,
+            &quant,
+            true,
+            true,
+            transparent_white,
+            original,
+            ink,
+            stride,
+            head,
+            height,
+            paper_width,
+            offset,
+            warnings,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -920,6 +978,59 @@ mod tests {
     }
 
     #[test]
+    fn pixel_exact_image_prints_k_by_k_blocks() {
+        // Checkerboard 2×2: black, white / white, black.
+        let source = image::GrayImage::from_raw(2, 2, vec![0, 255, 255, 0]).unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(source)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut doc = Document::new();
+        let asset = doc.add_asset("пиксели", "pixels.png", 2, 2, bytes);
+        doc.add_object(SceneObject::new(
+            1,
+            "Пиксели",
+            Transform::new(2.0, 3.0, 4.0, 4.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                crop: None,
+                // Smoothing settings must be ignored in pixel-exact mode.
+                effects: EffectStack::default(),
+                quant: QuantSettings::default(),
+                nearest: false,
+                paint: Vec::new(),
+                pixel_exact: Some(2),
+            },
+        ));
+        let p = params();
+        let out = Renderer::new().render(&doc, &p).unwrap();
+        let ink = |x: u32, y: u32| {
+            // The packed raster is rotated 180° for the print head: paper
+            // (x, y) lands at (head - 1 - (offset + x), height - 1 - y).
+            let hx = p.head_width_dots - 1 - (p.paper_offset_dots + x);
+            let hy = p.height_dots - 1 - y;
+            out.packed.row(hy as usize)[hx as usize / 8] & (0x80 >> (hx % 8)) != 0
+        };
+        let mut expected = Vec::new();
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let inside = (2..6).contains(&x) && (3..7).contains(&y);
+                let black = inside && (((x - 2) / 2) + ((y - 3) / 2)) % 2 == 0;
+                expected.push(black);
+                assert_eq!(ink(x, y), black, "dot x={x} y={y}");
+                let gray = out.original.get(x as i32, y as i32);
+                if inside {
+                    assert_eq!(gray, if black { 0 } else { 255 }, "gray x={x} y={y}");
+                }
+            }
+        }
+        assert_eq!(expected.iter().filter(|b| **b).count(), 8);
+    }
+
+    #[test]
     fn image_asset_is_decoded_cached_and_invalidatable() {
         let img = image::GrayImage::from_raw(2, 2, vec![0, 255, 128, 64]).unwrap();
         let mut bytes = Vec::new();
@@ -937,6 +1048,7 @@ mod tests {
             Transform::new(0.0, 0.0, 4.0, 4.0),
             ObjectKind::Image {
                 asset_id: asset,
+                pixel_exact: None,
                 crop: None,
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
@@ -993,6 +1105,7 @@ mod cache_tests {
             Transform::new(0.0, 0.0, 2.0, 2.0),
             ObjectKind::Image {
                 asset_id: asset_a,
+                pixel_exact: None,
                 crop: None,
                 effects: Default::default(),
                 quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
@@ -1010,6 +1123,7 @@ mod cache_tests {
             Transform::new(0.0, 0.0, 2.0, 2.0),
             ObjectKind::Image {
                 asset_id: asset_b,
+                pixel_exact: None,
                 crop: None,
                 effects: Default::default(),
                 quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
@@ -1069,6 +1183,7 @@ mod catprinter_render_golden {
             Transform::new(0.0, 0.0, w as f32, h as f32),
             ObjectKind::Image {
                 asset_id: asset,
+                pixel_exact: None,
                 crop: None,
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
@@ -1113,6 +1228,7 @@ mod catprinter_render_golden {
             Transform::new(0.0, 0.0, 3.0, 3.0),
             ObjectKind::Image {
                 asset_id: asset,
+                pixel_exact: None,
                 crop: None,
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 124 },
@@ -1166,6 +1282,7 @@ mod clipping_tests {
             Transform::new(-10.0, 0.0, 20.0, 10.0),
             ObjectKind::Image {
                 asset_id: asset,
+                pixel_exact: None,
                 crop: None,
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
@@ -1248,6 +1365,7 @@ mod paint_tests {
             Transform::new(0.0, 0.0, 100.0, 100.0),
             ObjectKind::Image {
                 asset_id: background,
+                pixel_exact: None,
                 crop: None,
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },
@@ -1304,6 +1422,7 @@ mod paint_tests {
             Transform::new(0.0, 0.0, 16.0, 16.0),
             ObjectKind::Image {
                 asset_id: asset,
+                pixel_exact: None,
                 crop: None,
                 effects: EffectStack::default(),
                 quant: QuantSettings::Threshold { threshold: 128 },

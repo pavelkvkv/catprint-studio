@@ -49,10 +49,11 @@ pub enum PrinterEvent {
     },
     JobFinished(JobOutcome),
     Temperature(f32),
-    /// Reply to the error-status query. `replied == false` means the printer
-    /// stayed silent (timeout), which is distinct from an explicit "no error".
+    /// Reply to the error-status query. `code` is the raw fault byte
+    /// (`Some(0)` means "no fault"); `replied == false` means the printer
+    /// stayed silent (timeout), which is distinct from an explicit answer.
     DeviceError {
-        error: Option<String>,
+        code: Option<u8>,
         replied: bool,
     },
     Error {
@@ -203,8 +204,11 @@ impl Worker {
             PrinterCommand::Connect { mac, channel } => self.connect(&mac, channel),
             PrinterCommand::Disconnect => self.disconnect(),
             PrinterCommand::QueryStatus => self.query(Query::Status, true),
-            PrinterCommand::QuerySerial => self.query(Query::Serial, true),
-            PrinterCommand::QueryProduct => self.query(Query::Product, true),
+            // Identity is nice-to-have: the E19A stops answering serial and
+            // product queries while the cover is open, and a toast about an
+            // unreadable serial number adds nothing the fault state does not.
+            PrinterCommand::QuerySerial => self.query(Query::Serial, false),
+            PrinterCommand::QueryProduct => self.query(Query::Product, false),
             PrinterCommand::QueryTemperature => self.query(Query::Temperature, false),
             PrinterCommand::QueryError => self.query(Query::ErrorStatus, false),
             PrinterCommand::Print { raster, opts } => self.print(&raster, &opts),
@@ -317,7 +321,7 @@ impl Worker {
             Query::Product => parse_product(reply).map(PrinterEvent::Product),
             Query::Temperature => parse_temperature(reply).map(PrinterEvent::Temperature),
             Query::ErrorStatus => Some(PrinterEvent::DeviceError {
-                error: parse_error(reply),
+                code: parse_error(reply),
                 replied,
             }),
         };

@@ -20,7 +20,7 @@ pub use calibration::{
     sanitize_feed_scale, CalibrationConfig, MarginMeasurements, PaperCalibration, PaperGeometry,
     StaggerPhase, DEFAULT_SAFETY_MARGIN_MM, FEED_SCALE_MAX, FEED_SCALE_MIN, FEED_TEST_LENGTH_MM,
 };
-pub use config::{AppConfig, ConfigStore, EditorConfig, PrintConfig};
+pub use config::{AppConfig, ConfigStore, ConnectConfig, EditorConfig, PrintConfig};
 pub use error::ConfigError;
 pub use paper::{
     builtin_paper_profiles, default_paper_profile, papers_for_device, print_area_mm, PaperProfile,
