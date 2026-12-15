@@ -111,10 +111,24 @@ impl EditorHistory {
         self.last = current.clone();
     }
 
+    /// Id counters must stay monotonic across undo/redo. Restoring a snapshot
+    /// verbatim would roll `next_asset_id` back, so the next `add_asset`
+    /// reuses an id that caches elsewhere (the renderer decodes assets by id)
+    /// still associate with the undone asset's bytes — pasting a new image
+    /// after undo would then render the undone image's pixels at the new
+    /// image's size. The floor keeps every id ever handed out unique for the
+    /// lifetime of the document; gaps in saved ids are harmless.
+    fn apply_counter_floor(restored: &mut Document, floor: &Document) {
+        restored.next_asset_id = restored.next_asset_id.max(floor.next_asset_id);
+        restored.next_object_id = restored.next_object_id.max(floor.next_object_id);
+        restored.next_guide_id = restored.next_guide_id.max(floor.next_guide_id);
+    }
+
     pub fn undo(&mut self, current: &mut Document) -> bool {
-        let Some(previous) = self.undo.pop() else {
+        let Some(mut previous) = self.undo.pop() else {
             return false;
         };
+        Self::apply_counter_floor(&mut previous, current);
         let now = std::mem::replace(current, previous);
         self.redo.push(now);
         self.last = current.clone();
@@ -123,9 +137,10 @@ impl EditorHistory {
     }
 
     pub fn redo(&mut self, current: &mut Document) -> bool {
-        let Some(next) = self.redo.pop() else {
+        let Some(mut next) = self.redo.pop() else {
             return false;
         };
+        Self::apply_counter_floor(&mut next, current);
         let now = std::mem::replace(current, next);
         self.undo.push(now);
         self.last = current.clone();
@@ -229,6 +244,57 @@ mod tests {
         doc.objects[0].transform.x = 99.0;
         history.record(&doc, None);
         assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn undo_and_redo_never_reuse_asset_or_object_ids() {
+        let initial = Document::new();
+        let mut history = EditorHistory::new(initial.clone());
+        let mut doc = initial;
+        let first = doc.add_asset("a.png", "a.png", 2, 2, vec![1, 2, 3]);
+
+        doc.add_object(SceneObject::new(
+            0,
+            "img",
+            Transform::new(0.0, 0.0, 2.0, 2.0),
+            ObjectKind::Text(TextObject::default()),
+        ));
+        history.record(&doc, None);
+
+        // Undo rolls the document back; a following add must NOT recycle the
+        // undone ids (asset ids key the renderer's decoded-image cache).
+        assert!(history.undo(&mut doc));
+        let after_undo = doc.add_asset("b.png", "b.png", 4, 4, vec![9, 9, 9, 9]);
+        assert_ne!(after_undo, first, "asset id must not be reused after undo");
+        assert_eq!(
+            doc.asset(after_undo).unwrap().data.as_slice(),
+            &[9, 9, 9, 9]
+        );
+
+        // Same guarantee on the redo path: undo again, redo, then add.
+        history.record(&doc, None);
+        let undone = doc.add_asset("c.png", "c.png", 1, 1, vec![7]);
+        assert!(history.undo(&mut doc));
+        assert!(history.redo(&mut doc));
+        let after_redo = doc.add_asset("d.png", "d.png", 1, 1, vec![8]);
+        assert_ne!(after_redo, undone, "asset id must not be reused after redo");
+        assert_eq!(doc.asset(after_redo).unwrap().data.as_slice(), &[8]);
+
+        // Object ids share the same monotonic guarantee.
+        let obj_after = doc.add_object(SceneObject::new(
+            0,
+            "o",
+            Transform::new(0.0, 0.0, 1.0, 1.0),
+            ObjectKind::Text(TextObject::default()),
+        ));
+        assert!(history.undo(&mut doc));
+        let obj2 = doc.add_object(SceneObject::new(
+            0,
+            "o2",
+            Transform::new(0.0, 0.0, 1.0, 1.0),
+            ObjectKind::Text(TextObject::default()),
+        ));
+        assert_ne!(obj2, obj_after, "object id must not be reused after undo");
     }
 
     #[test]

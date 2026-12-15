@@ -54,6 +54,10 @@ install -Dm644 "$ROOT/packaging/application-x-cprint.xml" \
 
 install -Dm644 "$ROOT/README.md" "$STAGE/usr/share/doc/$PKG/README.md"
 install -Dm644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/$PKG/copyright"
+install -Dm644 "$ROOT/NOTICE" "$STAGE/usr/share/doc/$PKG/NOTICE"
+# The binary embeds DejaVu fonts under the Bitstream Vera license.
+install -Dm644 "$ROOT/crates/cprint-render/assets/fonts/LICENSE-DejaVu.txt" \
+  "$STAGE/usr/share/doc/$PKG/copyright-dejavu.txt"
 for doc in ARCHITECTURE.md BACKLOG.md REQUIREMENTS_TRACE.md; do
   [ -f "$ROOT/docs/$doc" ] && install -Dm644 "$ROOT/docs/$doc" "$STAGE/usr/share/doc/$PKG/$doc"
 done

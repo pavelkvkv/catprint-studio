@@ -88,13 +88,52 @@ pub struct RenderOutput {
 /// Reusable renderer: owns the font registry and a cache of decoded assets.
 pub struct Renderer {
     fonts: FontBook,
-    assets: HashMap<AssetId, GrayImage>,
+    /// Decoded assets keyed by id, each tagged with a hash of the encoded
+    /// bytes it was decoded from. The hash check makes id reuse harmless:
+    /// if a document hands an existing id to different bytes (undo rollback,
+    /// a hand-edited project), the stale entry is re-decoded instead of
+    /// silently rendering the old asset's pixels.
+    assets: HashMap<AssetId, (u64, GrayImage)>,
 }
 
 impl Default for Renderer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Cheap content fingerprint for cache validation (not a security boundary).
+fn asset_hash(data: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.len().hash(&mut hasher);
+    hasher.write(data);
+    hasher.finish()
+}
+
+/// Decodes an asset to grayscale, flattening alpha over white.
+///
+/// `to_luma8()` ignores the alpha channel, so a fully transparent black
+/// pixel (0, 0, 0, 0) — e.g. the area outside the GIMP canvas inside an
+/// oversized copied layer — would become opaque black ink. Flattening over
+/// white maps transparent → white (no ink) and semi-transparent pixels to
+/// proportional gray. Fully opaque pixels (alpha = 255) are unchanged, so
+/// existing documents render byte-identically.
+///
+/// Known limitation: flattening happens before effects, so an inverted
+/// transparent area would still print as ink; carrying an alpha plane
+/// through the effect pipeline is a larger change.
+fn flatten_to_gray(decoded: &image::DynamicImage) -> GrayImage {
+    let la = decoded.to_luma_alpha8();
+    let (width, height) = (la.width(), la.height());
+    let mut gray = Vec::with_capacity(la.as_raw().len() / 2);
+    for px in la.pixels() {
+        let luma = px[0] as u32;
+        let alpha = px[1] as u32;
+        gray.push(((luma * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
+    }
+    GrayImage::from_raw(width, height, gray)
+        .expect("luma-alpha buffer always matches its own dimensions")
 }
 
 impl Renderer {
@@ -125,15 +164,18 @@ impl Renderer {
     }
 
     fn decode_asset(&mut self, id: AssetId, doc: &Document) -> Result<GrayImage, RenderError> {
-        if let Some(image) = self.assets.get(&id) {
-            return Ok(image.clone());
-        }
         let asset = doc
             .asset(id)
             .ok_or_else(|| RenderError::Decode(format!("ассет {id} отсутствует в документе")))?;
+        let hash = asset_hash(&asset.data);
+        if let Some((cached_hash, image)) = self.assets.get(&id) {
+            if *cached_hash == hash {
+                return Ok(image.clone());
+            }
+        }
         let decoded = image::load_from_memory(&asset.data)?;
-        let image = GrayImage::from_luma(&decoded.to_luma8());
-        self.assets.insert(id, image.clone());
+        let image = flatten_to_gray(&decoded);
+        self.assets.insert(id, (hash, image.clone()));
         Ok(image)
     }
 
@@ -1136,6 +1178,101 @@ mod cache_tests {
         let second = renderer.render(&b, &params).unwrap();
         assert!(!first.packed.is_empty());
         assert!(second.packed.is_empty(), "white image must stay blank");
+    }
+
+    #[test]
+    fn cache_detects_reused_id_without_clear() {
+        let mut renderer = Renderer::new();
+        let params = RenderParams {
+            head_width_dots: 16,
+            paper_offset_dots: 0,
+            paper_width_dots: 16,
+            height_dots: 4,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+            clip_check_by_ink: true,
+        };
+        let make_doc = |gray: u8, name: &str| {
+            let mut doc = Document::new();
+            let asset = doc.add_asset(name, name, 2, 2, png(gray));
+            doc.add_object(SceneObject::new(
+                1,
+                name,
+                Transform::new(0.0, 0.0, 2.0, 2.0),
+                ObjectKind::Image {
+                    asset_id: asset,
+                    pixel_exact: None,
+                    crop: None,
+                    effects: Default::default(),
+                    quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
+                    nearest: false,
+                    paint: Vec::new(),
+                },
+            ));
+            doc
+        };
+        // Both documents hand out asset id 1. The content-hash check must
+        // refuse the stale (dark) cache entry for the white document even
+        // when clear_assets was never called (undo id-rollback safety net).
+        let dark = renderer.render(&make_doc(0, "dark"), &params).unwrap();
+        let white = renderer.render(&make_doc(255, "white"), &params).unwrap();
+        assert!(!dark.packed.is_empty());
+        assert!(white.packed.is_empty(), "white image must stay blank");
+    }
+
+    #[test]
+    fn transparent_pixels_flatten_to_white_not_black() {
+        // RGBA pixels: transparent black, opaque black, half-transparent
+        // black, transparent white. Flattened over white they must become
+        // [255, 0, 128, 255] — never opaque black for the transparent ones.
+        let img = image::RgbaImage::from_raw(
+            4,
+            1,
+            vec![
+                0, 0, 0, 0, //
+                0, 0, 0, 255, //
+                0, 0, 0, 128, //
+                255, 255, 255, 0,
+            ],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let params = RenderParams {
+            head_width_dots: 16,
+            paper_offset_dots: 0,
+            paper_width_dots: 16,
+            height_dots: 1,
+            dpi: 203.0,
+            min_text_height_dots: 12.0,
+            clip_check_by_ink: false,
+        };
+        let mut doc = Document::new();
+        let asset = doc.add_asset("rgba", "rgba.png", 4, 1, bytes);
+        doc.add_object(SceneObject::new(
+            1,
+            "rgba",
+            Transform::new(0.0, 0.0, 4.0, 1.0),
+            ObjectKind::Image {
+                asset_id: asset,
+                pixel_exact: None,
+                crop: None,
+                effects: Default::default(),
+                quant: cprint_doc::QuantSettings::Threshold { threshold: 128 },
+                nearest: true,
+                paint: Vec::new(),
+            },
+        ));
+        let out = Renderer::new().render(&doc, &params).unwrap();
+        let row: Vec<u8> = (0i32..4).map(|x| out.original.get(x, 0)).collect();
+        // (0*128 + 255*127 + 127) / 255 = 127 for the half-transparent pixel.
+        assert_eq!(row, vec![255, 0, 127, 255]);
     }
 }
 

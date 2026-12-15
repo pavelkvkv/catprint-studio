@@ -1272,12 +1272,11 @@ impl App {
     pub fn open_print_dialog(&mut self) {
         if matches!(
             self.printer_state,
-            cprint_printer::PrinterState::Disconnected
+            cprint_printer::PrinterState::Disconnected | cprint_printer::PrinterState::Error
         ) && self.preferred_mac().is_some()
         {
-            self.auto_connect = Some(crate::state::AutoConnect::start(
-                self.config.config.connect.retry_min_secs,
-            ));
+            // Opening the print dialog restarts the retry cycle from scratch.
+            self.arm_auto_connect("окно печати");
         }
         if self.rendered_packed.is_none() {
             self.render_dirty = true;
@@ -1460,11 +1459,11 @@ pub fn logical_gray_from_packed(raster: &cprint_doc::PackedRaster) -> image::Gra
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::OnceLock;
 
-    fn use_temp_xdg() {
+    pub(crate) fn use_temp_xdg() {
         static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
         let dir = DIR.get_or_init(|| tempfile::tempdir().unwrap());
         std::env::set_var("XDG_CONFIG_HOME", dir.path().join("config"));
@@ -2284,6 +2283,78 @@ mod tests {
             available: true,
             ..FakeClipboard::default()
         }
+    }
+
+    #[test]
+    fn paste_undo_paste_renders_the_second_image_not_the_first() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let clipboard_image = |gray: u8, w: u32, h: u32| -> crate::clipboard::ClipboardImage {
+            let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                bytes.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+            crate::clipboard::ClipboardImage {
+                width: w as usize,
+                height: h as usize,
+                bytes,
+            }
+        };
+
+        // Paste a dark image, render it, then undo the paste.
+        app.clipboard_access = Box::new(FakeClipboard {
+            image: Some(clipboard_image(0, 2, 2)),
+            available: true,
+            ..FakeClipboard::default()
+        });
+        app.paste();
+        let first_asset = app.doc.objects.last().unwrap().id;
+        let first_asset_id = match &app.doc.objects.last().unwrap().kind {
+            cprint_doc::ObjectKind::Image { asset_id, .. } => *asset_id,
+            other => panic!("expected an image object, got {other:?}"),
+        };
+        for _ in 0..8 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            !app.rendered.as_ref().expect("render").packed.is_empty(),
+            "the dark first image must produce ink"
+        );
+        app.undo();
+        assert!(app.doc.objects.is_empty(), "undo removes the pasted object");
+
+        // Paste a different (white, larger) image. Its geometry comes from
+        // the fresh bytes; its pixels must too — regression: undo used to
+        // roll next_asset_id back and the renderer's id-keyed cache served
+        // the dark image's pixels at the new size.
+        app.clipboard_access = Box::new(FakeClipboard {
+            image: Some(clipboard_image(255, 4, 4)),
+            available: true,
+            ..FakeClipboard::default()
+        });
+        app.paste();
+        let obj = app.doc.objects.last().expect("second paste adds an object");
+        assert_ne!(obj.id, first_asset);
+        match &obj.kind {
+            cprint_doc::ObjectKind::Image { asset_id, .. } => {
+                assert_ne!(
+                    *asset_id, first_asset_id,
+                    "new asset must not reuse the undone id"
+                );
+            }
+            other => panic!("expected an image object, got {other:?}"),
+        }
+        for _ in 0..8 {
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let rendered = app.rendered.as_ref().expect("render result");
+        assert!(
+            rendered.packed.is_empty(),
+            "white second image must stay blank, got stale dark pixels"
+        );
     }
 
     #[test]

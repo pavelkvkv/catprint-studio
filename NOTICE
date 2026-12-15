@@ -1,0 +1,48 @@
+CatPrint Studio
+===============
+
+Copyright (c) 2026 Pavel. Distributed under the MIT License (see LICENSE).
+
+This product embeds or links third-party components under permissive
+licenses. Redistribution of those components is governed by their own
+licenses below; nothing here relicenses them.
+
+Vendored in-tree copies (with local patches, see vendor/*/README.catprint.md)
+------------------------------------------------------------------------
+- vendor/egui-winit — egui-winit 0.32.3 (https://github.com/emilk/egui),
+  MIT OR Apache-2.0, Copyright (c) 2016-2026 Emil Ernerfeldt.
+  License texts: vendor/egui-winit/LICENSE-MIT, vendor/egui-winit/LICENSE-APACHE.
+- vendor/pdf417 — pdf417 0.2.1 (https://github.com/Sofiman/pdf417/),
+  MIT, Copyright (c) 2023 Sofiane. License text: vendor/pdf417/LICENSE.
+
+Embedded fonts (binary is built with these fonts compiled in)
+------------------------------------------------------------------------
+- DejaVu Sans / DejaVu Sans Mono (crates/cprint-render/assets/fonts/) —
+  Bitstream Vera license with public-domain changes; not MIT.
+  License text: crates/cprint-render/assets/fonts/LICENSE-DejaVu.txt.
+  (The "License: GPL-2+" stanza in that Debian-format file covers only the
+  Debian packaging scripts of the fonts-dejavu source package, not the fonts.)
+- egui default fonts (via the epaint/epaint_default_fonts crates):
+  Hack (MIT, Copyright Source Foundry), Noto Emoji (SIL OFL-1.1),
+  Ubuntu (Ubuntu Font Licence 1.0), emoji icon font (MIT,
+  Copyright (c) 2014 John Slegers). Their texts ship with those crates.
+- Phosphor icons (via the egui-phosphor crate): MIT upstream
+  (https://github.com/phosphor-icons/core).
+
+Crates.io dependencies
+------------------------------------------------------------------------
+Every dependency in Cargo.lock offers a permissive license branch
+(MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0 / OFL-1.1 / Ubuntu-font-1.0);
+there are no GPL or LGPL-only dependencies. Notable notices:
+
+- option-ext 0.2.0 — MPL-2.0 (file-level copyleft, used unmodified via the
+  `dirs` crate; its license text ships with the crate).
+- ICU4X crates (icu_*) and unicode-ident — Unicode-3.0 (plus Zlib for
+  unicode-ident); permissive, notice-retention only.
+- winit, ab_glyph and other Apache-2.0-only crates — permissive,
+  notice-retention only.
+- r-efi — MIT/Apache-2.0/LGPL-2.1-or-later; the MIT branch is elected
+  (the crate is not compiled into the Linux binary).
+
+Full license texts for every crate are available in the crates.io registry
+sources (~/.cargo/registry/src/*/\<crate\>-\<version\>/).

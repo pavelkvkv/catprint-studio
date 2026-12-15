@@ -1,5 +1,10 @@
 //! ESC/POS subset used by the YHK/WalkPrint printers.
 //!
+//! Reverse-engineered from the YHK-E19A hardware: opcodes and reply layouts
+//! were measured against the real device (see `docs/PRINTER_E19A.md`).
+//! Short command byte sequences are protocol facts; the implementation
+//! (parsers, framing, error mapping) is original.
+//!
 //! All parsers work on raw reply bytes: devices pad replies with NULs and
 //! sometimes mix ASCII fields with arbitrary bytes on the same line.
 

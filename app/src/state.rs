@@ -158,7 +158,11 @@ pub struct AutoConnect {
     started: Instant,
     next_at: Instant,
     delay: f32,
+    attempts: u32,
     gave_up: bool,
+    /// A connect attempt is in flight; the next `Disconnected`/`Error`
+    /// transition settles it (see `note_failed_attempt`).
+    awaiting_outcome: bool,
 }
 
 impl AutoConnect {
@@ -168,7 +172,9 @@ impl AutoConnect {
             started: now,
             next_at: now,
             delay,
+            attempts: 0,
             gave_up: false,
+            awaiting_outcome: false,
         }
     }
 }
@@ -530,7 +536,7 @@ impl App {
             last_title: String::new(),
         };
         if app.config.config.connect.auto_connect && app.preferred_mac().is_some() {
-            app.auto_connect = Some(AutoConnect::start(app.config.config.connect.retry_min_secs));
+            app.arm_auto_connect("запуск");
         }
         // Font list from the print pipeline (same families, sorted).
         let book = FontBook::new();
@@ -977,9 +983,23 @@ impl App {
     }
 
     /// Auto-connect / anti-sleep bookkeeping; runs at the top of every tick,
-    /// before printer events are processed. A `None` auto-connect is never
-    /// restarted here: only startup, the print dialog, or a manual connect
-    /// (re)arms it — a manual disconnect stays disconnected.
+    /// before printer events are processed. The retry cycle is a small state
+    /// machine driven by *fresh failures*, not by wall-clock scheduling:
+    ///
+    /// - Arming (startup with `auto_connect`, opening the print dialog, a due
+    ///   anti-sleep wake) fires the first attempt immediately, or restarts
+    ///   an exhausted cycle from scratch.
+    /// - Every failed attempt (state falls back to `Disconnected`/`Error`)
+    ///   schedules the next attempt `delay` seconds later, doubling the delay
+    ///   up to `retry_max_secs`. Attempts stop once `retry_total_secs` have
+    ///   elapsed since arming — congestion in the radio link no longer
+    ///   matters, because the budget is measured in attempt outcomes.
+    /// - A successful connection clears the cycle entirely.
+    ///
+    /// A `None` auto-connect is never (re)armed by the retry branch here;
+    /// only startup, the print dialog, or the anti-sleep wake below re-arms
+    /// it. A manual disconnect therefore stays disconnected until the next
+    /// anti-sleep poll (by design: the wake is the user's opt-in poke).
     pub fn auto_connect_tick(&mut self) {
         let now = Instant::now();
         if matches!(self.printer_state, PrinterState::Ready) {
@@ -994,59 +1014,126 @@ impl App {
         if self.scanning {
             return;
         }
-        if matches!(self.printer_state, PrinterState::Disconnected) {
-            let cfg = self.config.config.connect.clone();
-            // Anti-sleep: briefly wake the printer so its sleep timer resets.
-            if cfg.prevent_sleep {
-                let due = self
-                    .prevent_sleep_at
-                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(cfg.sleep_poll_mins * 60));
-                if due {
-                    if let Some(mac) = self.preferred_mac() {
-                        self.connect_to(&mac, None);
-                        self.prevent_sleep_at = Some(now);
-                        self.wake_disconnect_at = Some(now + Duration::from_secs(2));
-                        return;
+        if !matches!(
+            self.printer_state,
+            PrinterState::Disconnected | PrinterState::Error
+        ) {
+            return;
+        }
+        let cfg = self.config.config.connect.clone();
+
+        // Anti-sleep: briefly wake the printer so its sleep timer resets.
+        // Never steal the immediate first attempt at startup: the wake is
+        // only *due* once the retry cycle is idle (exhausted or absent) AND
+        // the poll interval has passed since the last wake. Its own result
+        // (success → brief hold → disconnect; failure → backoff) then flows
+        // through the same cycle as a normal attempt.
+        if cfg.prevent_sleep {
+            let cycle_idle = self
+                .auto_connect
+                .as_ref()
+                .is_none_or(|ac| ac.gave_up || ac.awaiting_outcome);
+            let poll_due = self
+                .prevent_sleep_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(cfg.sleep_poll_mins * 60));
+            if cycle_idle && poll_due {
+                if let Some(mac) = self.preferred_mac() {
+                    // Re-arm a fresh cycle so outcomes feed the backoff.
+                    self.arm_auto_connect("анти-сон");
+                    tracing::info!(
+                        mac = %mac,
+                        poll_mins = cfg.sleep_poll_mins,
+                        "анти-сон: кратковременное пробуждающее подключение"
+                    );
+                    self.connect_to(&mac, None);
+                    // Count the wake as a normal attempt so its outcome
+                    // feeds the backoff (failure) or clears the cycle
+                    // (success via Ready).
+                    if let Some(ac) = self.auto_connect.as_mut() {
+                        ac.attempts += 1;
+                        ac.awaiting_outcome = true;
                     }
+                    self.prevent_sleep_at = Some(now);
+                    self.wake_disconnect_at = Some(now + Duration::from_secs(2));
+                    return;
                 }
             }
-            let due = self
-                .auto_connect
-                .as_ref()
-                .is_some_and(|ac| !ac.gave_up && now >= ac.next_at);
-            if !due {
-                return;
-            }
-            let Some(mac) = self.preferred_mac() else {
-                return;
-            };
-            let prev_delay = self
-                .auto_connect
-                .as_ref()
-                .map(|ac| ac.delay)
-                .unwrap_or(cfg.retry_min_secs);
-            self.connect_to(&mac, None);
-            let next_delay = next_retry_delay(prev_delay, cfg.retry_min_secs, cfg.retry_max_secs);
-            let total = cfg.retry_total_secs;
-            let give_up_now = self
-                .auto_connect
-                .as_ref()
-                .is_some_and(|ac| ac.started.elapsed() >= Duration::from_secs(total));
-            if let Some(ac) = self.auto_connect.as_mut() {
-                ac.delay = next_delay;
-                ac.next_at = now + Duration::from_secs_f32(next_delay.max(0.0));
-                if give_up_now {
-                    ac.gave_up = true;
-                }
-            }
-            if give_up_now {
-                self.toast(
-                    format!(
-                        "Не удалось подключиться за {total} с — проверьте, что принтер включён"
-                    ),
-                    true,
-                );
-            }
+        }
+
+        let due = self
+            .auto_connect
+            .as_ref()
+            .is_some_and(|ac| !ac.gave_up && !ac.awaiting_outcome && now >= ac.next_at);
+        if !due {
+            return;
+        }
+        let Some(mac) = self.preferred_mac() else {
+            return;
+        };
+        let (attempt, elapsed, delay) = self
+            .auto_connect
+            .as_ref()
+            .map(|ac| (ac.attempts, ac.started.elapsed(), ac.delay))
+            .unwrap_or((0, Duration::ZERO, cfg.retry_min_secs));
+        tracing::info!(
+            mac = %mac,
+            attempt,
+            elapsed_secs = elapsed.as_secs(),
+            delay_secs = delay,
+            "автоподключение: попытка"
+        );
+        self.connect_to(&mac, None);
+        if let Some(ac) = self.auto_connect.as_mut() {
+            ac.attempts += 1;
+            ac.awaiting_outcome = true;
+        }
+    }
+
+    /// (Re)starts the retry cycle: fresh budget, initial delay, immediate
+    /// first attempt. Used at startup, when the print dialog opens, and by
+    /// the anti-sleep wake.
+    pub fn arm_auto_connect(&mut self, reason: &str) {
+        let delay = self.config.config.connect.retry_min_secs;
+        tracing::info!(reason, delay_secs = delay, "цикл автоподключения запущен");
+        self.auto_connect = Some(AutoConnect::start(delay));
+    }
+
+    /// Bookkeeping for one finished connect attempt. Called from
+    /// `apply_printer_event` when the state settles to `Disconnected` or
+    /// `Error` while an attempt is outstanding. Schedules the next attempt
+    /// with doubled (clamped) delay, or exhausts the cycle once the total
+    /// budget has been spent and reports it once.
+    fn note_failed_attempt(&mut self) {
+        let cfg = self.config.config.connect.clone();
+        let Some(ac) = self.auto_connect.as_mut() else {
+            return;
+        };
+        if !ac.awaiting_outcome || ac.gave_up {
+            return;
+        }
+        let now = Instant::now();
+        ac.awaiting_outcome = false;
+        let next_delay = next_retry_delay(ac.delay, cfg.retry_min_secs, cfg.retry_max_secs);
+        let total = cfg.retry_total_secs;
+        let exhausted = ac.started.elapsed() >= Duration::from_secs(total);
+        ac.delay = next_delay;
+        ac.next_at = now + Duration::from_secs_f32(next_delay.max(0.0));
+        if exhausted {
+            ac.gave_up = true;
+        }
+        tracing::info!(
+            attempts = ac.attempts,
+            next_attempt_in_secs = next_delay,
+            budget_secs = total,
+            elapsed_secs = ac.started.elapsed().as_secs(),
+            give_up = exhausted,
+            "автоподключение: попытка не удалась"
+        );
+        if exhausted {
+            self.toast(
+                format!("Не удалось подключиться за {total} с — проверьте, что принтер включён"),
+                true,
+            );
         }
     }
 
@@ -1088,7 +1175,12 @@ impl App {
     }
 
     pub fn disconnect(&mut self) {
+        tracing::info!("отключение от принтера (автоподключение отменено)");
         self.auto_connect = None;
+        // A manual disconnect also cancels a pending anti-sleep wake hold;
+        // the wake itself only fires while no attempt is outstanding and
+        // the poll interval has passed, re-arming from scratch (see tick).
+        self.wake_disconnect_at = None;
         if let Some(svc) = &self.printer {
             svc.send(cprint_printer::PrinterCommand::Disconnect);
         }
@@ -1363,9 +1455,14 @@ impl App {
                     }
                     self.query_status();
                 }
-                if state == PrinterState::Disconnected {
+                if state == PrinterState::Disconnected || state == PrinterState::Error {
                     self.print_progress = None;
                     self.print_cancellable = false;
+                    // Settles an outstanding auto-connect attempt: schedules
+                    // the next retry or exhausts the cycle. A wake-up hold
+                    // that just ended also lands here, but it has already
+                    // cleared `awaiting_outcome` via Ready, so it is a no-op.
+                    self.note_failed_attempt();
                 }
             }
             PrinterEvent::Status(info) => {
@@ -1666,7 +1763,161 @@ pub fn fingerprint(doc: &Document) -> u64 {
 
 #[cfg(test)]
 mod retry_tests {
-    use super::next_retry_delay;
+    use super::*;
+    // `next_retry_delay` is exercised below through the cycle state machine.
+
+    /// Builds a minimal App with a fake clipboard and the given connect
+    /// config, with printer events driven by hand (no service thread).
+    fn app_with_connect(ctx: &egui::Context, connect: cprint_config::ConnectConfig) -> App {
+        crate::app::tests::use_temp_xdg();
+        let mut app = App::new_with_ctx(ctx);
+        app.config.config.connect = connect;
+        app.persisted.last_mac = Some("AA:BB:CC:DD:EE:FF".into());
+        app.last_mac = Some("AA:BB:CC:DD:EE:FF".into());
+        app.auto_connect = None;
+        app.prevent_sleep_at = None;
+        app.wake_disconnect_at = None;
+        app
+    }
+
+    fn connect_cfg() -> cprint_config::ConnectConfig {
+        cprint_config::ConnectConfig {
+            auto_connect: true,
+            retry_min_secs: 0.0,
+            retry_max_secs: 5.0,
+            retry_total_secs: 60,
+            keep_connected: false,
+            prevent_sleep: false,
+            sleep_poll_mins: 3,
+        }
+    }
+
+    /// Simulates one failed attempt settling: service reports Error.
+    fn settle_failure(app: &mut App) {
+        app.apply_printer_event(PrinterEvent::State(cprint_printer::PrinterState::Error));
+    }
+
+    #[test]
+    fn failed_attempts_back_off_and_error_state_is_retried() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_connect(&ctx, connect_cfg());
+        app.arm_auto_connect("test");
+        // Attempt 1 fires immediately (next_at = arm time).
+        app.auto_connect_tick();
+        let ac = app.auto_connect.as_ref().unwrap();
+        assert_eq!(ac.attempts, 1);
+        assert!(ac.awaiting_outcome);
+        assert_eq!(app.printer_state, cprint_printer::PrinterState::Connecting);
+        // Failure arrives as Error (what a dead printer produces) and must
+        // schedule the next attempt instead of wedging the cycle forever.
+        settle_failure(&mut app);
+        let ac = app.auto_connect.as_ref().unwrap();
+        assert!(!ac.awaiting_outcome);
+        assert!(!ac.gave_up);
+        // Delay 0 -> stays 0 with default config: next attempt is due now.
+        app.auto_connect_tick();
+        assert_eq!(app.auto_connect.as_ref().unwrap().attempts, 2);
+    }
+
+    #[test]
+    fn delays_double_from_retry_min_until_total_budget_spent() {
+        let ctx = egui::Context::default();
+        let mut cfg = connect_cfg();
+        cfg.retry_min_secs = 1.0;
+        cfg.retry_max_secs = 10.0;
+        cfg.retry_total_secs = 3;
+        let mut app = app_with_connect(&ctx, cfg);
+        app.arm_auto_connect("test");
+        app.auto_connect_tick(); // attempt 1 at t=0
+        settle_failure(&mut app); // elapsed ~0 < 3s budget: continue, delay 1->2
+        let ac = app.auto_connect.as_ref().unwrap();
+        assert_eq!(ac.delay, 2.0);
+        // Not due yet: tick must not fire early.
+        app.auto_connect_tick();
+        assert_eq!(app.auto_connect.as_ref().unwrap().attempts, 1);
+        // Fast-forward past the scheduled retry.
+        if let Some(ac) = app.auto_connect.as_mut() {
+            ac.next_at = Instant::now() - Duration::from_secs(1);
+            // Backdate the start so the next failure crosses the budget.
+            ac.started = Instant::now() - Duration::from_secs(10);
+        }
+        app.auto_connect_tick(); // attempt 2
+        settle_failure(&mut app); // budget spent -> exhausted
+        let ac = app.auto_connect.as_ref().unwrap();
+        assert!(ac.gave_up, "cycle must exhaust after the total budget");
+        app.auto_connect_tick();
+        assert_eq!(
+            app.auto_connect.as_ref().unwrap().attempts,
+            2,
+            "no further attempts after giving up"
+        );
+    }
+
+    #[test]
+    fn print_dialog_rearm_restarts_an_exhausted_cycle() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_connect(&ctx, connect_cfg());
+        app.arm_auto_connect("test");
+        app.auto_connect_tick();
+        if let Some(ac) = app.auto_connect.as_mut() {
+            ac.started = Instant::now() - Duration::from_secs(3600);
+        }
+        settle_failure(&mut app);
+        assert!(app.auto_connect.as_ref().unwrap().gave_up);
+        // Opening the print dialog re-arms from scratch (app.rs path).
+        app.open_print_dialog();
+        let ac = app.auto_connect.as_ref().unwrap();
+        assert!(!ac.gave_up);
+        assert_eq!(ac.attempts, 0);
+        app.auto_connect_tick();
+        assert_eq!(app.auto_connect.as_ref().unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn anti_sleep_wake_rearms_exhausted_cycle_but_not_mid_backoff() {
+        let ctx = egui::Context::default();
+        let mut cfg = connect_cfg();
+        cfg.prevent_sleep = true;
+        cfg.sleep_poll_mins = 3;
+        // Non-zero retry delay so "mid-backoff" is observable: with
+        // retry_min_secs = 0 the next attempt is due immediately and a
+        // post-failure tick legitimately fires attempt 2.
+        cfg.retry_min_secs = 30.0;
+        cfg.retry_total_secs = 3600;
+        let mut app = app_with_connect(&ctx, cfg);
+        // Cycle mid-backoff (not gave up, not awaiting): wake must wait.
+        app.arm_auto_connect("test");
+        app.auto_connect_tick();
+        settle_failure(&mut app);
+        app.prevent_sleep_at = Some(Instant::now() - Duration::from_secs(3600));
+        let before = app.auto_connect.as_ref().unwrap().attempts;
+        app.auto_connect_tick();
+        assert_eq!(
+            app.auto_connect.as_ref().unwrap().attempts,
+            before,
+            "anti-sleep must not steal a running backoff cycle"
+        );
+        // Exhaust the cycle: wake becomes eligible and re-arms + connects.
+        if let Some(ac) = app.auto_connect.as_mut() {
+            ac.gave_up = true;
+        }
+        app.auto_connect_tick();
+        let ac = app.auto_connect.as_ref().unwrap();
+        assert_eq!(ac.attempts, 1, "wake attempt counted in the fresh cycle");
+        assert!(ac.awaiting_outcome);
+        assert!(app.wake_disconnect_at.is_some());
+    }
+
+    #[test]
+    fn successful_connection_clears_the_cycle() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_connect(&ctx, connect_cfg());
+        app.arm_auto_connect("test");
+        app.auto_connect_tick();
+        app.apply_printer_event(PrinterEvent::State(cprint_printer::PrinterState::Ready));
+        app.auto_connect_tick();
+        assert!(app.auto_connect.is_none(), "Ready clears the retry cycle");
+    }
 
     #[test]
     fn delay_doubles_and_clamps_to_range() {

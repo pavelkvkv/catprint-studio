@@ -2,6 +2,10 @@
 """
 catprinter.py — CLI for YHK / WalkPrint "cat" thermal printers over Bluetooth.
 
+Original implementation: the ESC/POS subset below was reverse-engineered by
+measuring this hardware's commands and replies (see docs/PRINTER_E19A.md);
+short opcode sequences are protocol facts, not borrowed code.
+
 These units expose a Classic Bluetooth SPP/RFCOMM serial port (channel 2 on the
 YHK-E19A tested here) and speak a small ESC/POS subset:
 

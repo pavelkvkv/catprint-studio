@@ -415,17 +415,19 @@ pub fn hit_guide_marker(
     if !full.contains(p) {
         return None;
     }
-    // Test both marker bands before ruler_gutter's axis ownership: the
-    // top strip owns the corner for drawing, but a vertical marker can
-    // still live in the left strip above `view.top()`.
-    let axis = if (view.top() - 9.0..view.top() + 3.0).contains(&p.y) {
-        GuideAxis::Horizontal
-    } else if (view.left() - 9.0..view.left() + 3.0).contains(&p.x) {
-        GuideAxis::Vertical
-    } else {
+    // A vertical guide's marker sits on the TOP ruler (it marks an x
+    // position); a horizontal guide's marker sits on the LEFT ruler. Test
+    // both bands independently so a marker in the top-left corner square is
+    // still grabbable regardless of which strip owns the corner.
+    let in_top = (view.top() - 9.0..view.top() + 3.0).contains(&p.y);
+    let in_left = (view.left() - 9.0..view.left() + 3.0).contains(&p.x);
+    if !in_top && !in_left {
         return None;
-    };
-    hit_guide(p, guides, origin, zoom, tol).filter(|&i| guides[i].axis == axis)
+    }
+    hit_guide(p, guides, origin, zoom, tol).filter(|&i| {
+        (in_top && guides[i].axis == GuideAxis::Vertical)
+            || (in_left && guides[i].axis == GuideAxis::Horizontal)
+    })
 }
 
 /// A guide is removed when dropped in a ruler strip (even if the paper is
@@ -1719,9 +1721,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     draw_rulers(&root_painter, full, view, origin, app.zoom, app.dpi());
 
     // Markers and the live coordinate label sit above the ruler background.
+    // A vertical guide is tagged on the TOP ruler at its x; a horizontal
+    // guide on the LEFT ruler at its y.
     for guide in &app.doc.guides {
         match guide.axis {
-            GuideAxis::Horizontal => {
+            GuideAxis::Vertical => {
                 let x = origin.x + guide.coord * zoom;
                 if (full.left()..=full.right()).contains(&x) {
                     root_painter.rect_filled(
@@ -1731,7 +1735,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     );
                 }
             }
-            GuideAxis::Vertical => {
+            GuideAxis::Horizontal => {
                 let y = origin.y + guide.coord * zoom;
                 if (full.top()..=full.bottom()).contains(&y) {
                     root_painter.rect_filled(
@@ -2461,9 +2465,11 @@ mod tests {
             hit_guide(Pos2::new(100.0, 300.0), &guides, origin, 2.0, 8.0),
             None
         );
+        // Vertical guides are tagged on the TOP ruler at their x:
+        // (200, 19) is on V@100's screen x (100*2); (212, 19) is nearest V@106.
         assert_eq!(
             hit_guide_marker(
-                Pos2::new(206.0, 20.0),
+                Pos2::new(200.0, 19.0),
                 &guides,
                 full,
                 view,
@@ -2471,8 +2477,41 @@ mod tests {
                 2.0,
                 8.0
             ),
-            Some(3)
+            Some(0)
         );
+        assert_eq!(
+            hit_guide_marker(
+                Pos2::new(212.0, 19.0),
+                &guides,
+                full,
+                view,
+                origin,
+                2.0,
+                8.0
+            ),
+            Some(1)
+        );
+        // Horizontal guides are tagged on the LEFT ruler at their y:
+        // (25, 100) is on H@50's screen y (50*2).
+        assert_eq!(
+            hit_guide_marker(
+                Pos2::new(25.0, 100.0),
+                &guides,
+                full,
+                view,
+                origin,
+                2.0,
+                8.0
+            ),
+            Some(2)
+        );
+        // Corner: V@12.5's marker (x=25) sits above the left ruler's top;
+        // it must still be grabbable from the top band.
+        assert_eq!(
+            hit_guide_marker(Pos2::new(25.0, 19.0), &guides, full, view, origin, 2.0, 8.0),
+            Some(4)
+        );
+        // The left band no longer hits vertical guides.
         assert_eq!(
             hit_guide_marker(
                 Pos2::new(25.0, 150.0),
@@ -2483,7 +2522,7 @@ mod tests {
                 2.0,
                 8.0
             ),
-            Some(4)
+            None
         );
         assert_eq!(
             hit_guide_marker(
