@@ -53,6 +53,7 @@ install -Dm644 "$ROOT/packaging/application-x-cprint.xml" \
   "$STAGE/usr/share/mime/packages/application-x-cprint.xml"
 
 install -Dm644 "$ROOT/README.md" "$STAGE/usr/share/doc/$PKG/README.md"
+install -Dm644 "$ROOT/README.ru.md" "$STAGE/usr/share/doc/$PKG/README.ru.md"
 install -Dm644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/$PKG/copyright"
 install -Dm644 "$ROOT/NOTICE" "$STAGE/usr/share/doc/$PKG/NOTICE"
 # The binary embeds DejaVu fonts under the Bitstream Vera license.

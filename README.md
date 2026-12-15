@@ -1,118 +1,121 @@
 # CatPrint Studio
 
+[Русский](README.ru.md)
+
 ![CatPrint Studio](docs/screenshot.png)
 
-Десктопный редактор и драйвер термопечати для карманного термопринтера
-**YHK-E19A** («Cat Printer», семейство YHK/WalkPrint) на Linux/Wayland.
-Холст одновременно является редактором и точным 1-битным предпросмотром:
-на печать уходят ровно те байты, которые видны в режиме «Печать».
+CatPrint Studio is a desktop editor and thermal-print driver for the pocket-sized
+**YHK-E19A** thermal printer (“Cat Printer”, YHK/WalkPrint family) on Linux/Wayland.
+The canvas is both the editor and an exact 1-bit print preview: the bytes shown in
+**Print** view are the bytes sent to the printer.
 
-Приложение написано на Rust (egui/eframe, wgpu) и печатает по Classic Bluetooth
-RFCOMM (канал 2) без root и без CUPS.
+The application is written in Rust (egui/eframe, wgpu) and prints over Classic
+Bluetooth RFCOMM (channel 2) without root and without CUPS.
 
-> **Поддерживается один принтер — YHK-E19A** (384 точки, 203 dpi, бумага 57 мм;
-> идентификаторы и протокол — в [заметках по принтеру](docs/PRINTER_E19A.md)).
-> Другие модели семейства YHK/WalkPrint в коде описаны профилями, но на железе
-> не проверялись: печатать на незнакомой модели можно на свой риск.
+> **Only one printer is supported — the YHK-E19A** (384 dots, 203 dpi, 57 mm paper;
+> identifiers and protocol notes are in [the YHK-E19A notes](docs/PRINTER_E19A.md)).
+> Other YHK/WalkPrint models are described by profiles in code, but have not been
+> tested on hardware; printing to an untested model is at your own risk.
 >
-> Статус: этапы M0–M5 и переработка интерфейса (R-31) реализованы; M6 — задел
-> (GrayEncoder + caps-override) без активации на текущей прошивке. Автотесты,
-> golden-растры и headless-прогон UI зелёные; живые проверки и остатки
-> чек-листа — в документах ниже.
+> Status: milestones M0–M5 and the interface redesign (R-31) are implemented. M6
+> remains future work for grayscale printing (see [Roadmap](#roadmap)). Automated
+> tests, golden rasters, and headless UI runs are green; remaining live-hardware
+> checks are listed in the roadmap and linked documents.
 
-## Системные требования
+## System requirements
 
-| | Минимум | Рекомендуется |
+| | Minimum | Recommended |
 |---|---|---|
-| ОС | Linux с Wayland (X11 запускается, но не тестируется) | актуальный дистрибутив с Wayland |
-| Пакет | Debian-пакет `amd64` (Ubuntu/Debian и производные) | тот же |
-| Rust (сборка из исходников) | 1.85+ | 1.93 (проверено) |
-| Окно | минимум 980×620 (задано в приложении) | 1366×768 и выше, HiDPI поддерживается |
-| Bluetooth | Classic Bluetooth (BR/EDR), SPP/RFCOMM, `bluetoothd` запущен | встроенный адаптер с поддержкой RFCOMM |
-| GPU | любой адаптер с wgpu (Vulkan или GL); софтверный путь не тестировался | Intel iGPU (проверено: Iris Xe, драйвер mesa) |
-| Диск / ОЗУ | не критично для приложения | пара сотен МБ под crates при сборке из исходников |
+| OS | Linux with Wayland (X11 starts, but is not tested) | a current distribution with Wayland |
+| Package | Debian `amd64` package (Ubuntu/Debian and derivatives) | same |
+| Rust (source build) | 1.85+ | 1.93 (tested) |
+| Window | 980×620 minimum (enforced by the application) | 1366×768 or larger; HiDPI supported |
+| Bluetooth | Classic Bluetooth (BR/EDR), SPP/RFCOMM, running `bluetoothd` | built-in adapter with RFCOMM support |
+| GPU | any adapter with wgpu (Vulkan or GL); software rendering is untested | Intel iGPU (tested: Iris Xe, Mesa driver) |
+| Disk / RAM | not application-critical | a few hundred MB for crates when building from source |
 
-Права root не нужны: используется обычный RFCOMM-сокет пользовательской сессии.
+Root rights are not required: printing uses an ordinary user-session RFCOMM socket.
 
-## Лицензия
+## License
 
-Код распространяется под лицензией **MIT** (см. [LICENSE](LICENSE)).
-Зависимости — MIT/Apache-2.0/BSD; вендорные патчи в [`vendor/`](vendor/)
-сохраняют лицензии исходных проектов (см. их README). Встроенные шрифты
-перечислены в [NOTICE](NOTICE) — большинство под OFL.
+The code is distributed under the **MIT License** (see [LICENSE](LICENSE)).
+Dependencies use MIT/Apache-2.0/BSD licenses; the vendored patches in
+[`vendor/`](vendor/) retain their upstream licenses (see their READMEs).
+Embedded fonts are listed in [NOTICE](NOTICE); most are under the SIL Open Font
+License.
 
-## Документация
+## Documentation
 
-| Документ | Что там |
+Most project documents are currently written in Russian.
+
+| Document | Contents |
 |---|---|
-| [ТЗ](docs/ТЗ_CatPrint_Studio.md) | Требования, протокол, этапы и критерии готовности (v1.0). |
-| [Архитектура](docs/ARCHITECTURE.md) | Решения, конвейер рендера, модель документа, undo, калибровка. |
-| [Трассировка требований](docs/REQUIREMENTS_TRACE.md) | Статус R-01…R-31 и чек-лист приёмки на живом принтере. |
-| [Заметки по YHK-E19A](docs/PRINTER_E19A.md) | Параметры экземпляра, живые замеры, калибровка и результаты печати кодов. |
-| [Исследование паддинга DataMatrix](docs/RESEARCH_DATAMATRIX_PADDING.md) | Почему паддинг не увеличивает долю ECC, и что нужно проверить до реализации. |
-| [Беклог](docs/BACKLOG.md) | Только открытые задачи и приоритеты. |
-| [research_notes/](research_notes/), [reports/](reports/) | Исходные дампы и разбор протокола семейства YHK/WalkPrint. |
-| [CLAUDE.md](CLAUDE.md) | Правила работы с репозиторием, SemVer и публикации. |
+| [Specification (ТЗ)](docs/ТЗ_CatPrint_Studio.md) | Requirements, protocol, milestones, and acceptance criteria (v1.0) |
+| [Architecture](docs/ARCHITECTURE.md) | Decisions, render pipeline, document model, undo, calibration |
+| [Requirements traceability](docs/REQUIREMENTS_TRACE.md) | Status of R-01…R-31 and the live-printer acceptance checklist |
+| [YHK-E19A notes](docs/PRINTER_E19A.md) | Device parameters, live measurements, calibration, and barcode print results |
+| [DataMatrix padding research](docs/RESEARCH_DATAMATRIX_PADDING.md) | Why padding does not increase ECC share, and what to verify before implementing it |
+| [Backlog](docs/BACKLOG.md) | Open tasks and priorities |
+| [research_notes/](research_notes/), [reports/](reports/) | Raw dumps and analysis of the YHK/WalkPrint protocol family |
+| [CLAUDE.md](CLAUDE.md) | Repository, SemVer, and publication rules |
 
-## Возможности
+## Features
 
-- **Холст-редактор**: изображения, текст, фигуры, Pix-to-pix, коды (DataMatrix
-  — квадрат и прямоугольные формы ECC-200, QR, микро-QR, PDF417, MicroPDF417,
-  Code 128 и Aztec); перемещение, поворот,
-  resize с ручками, привязки (Alt — отключить), рамка выделения,
-  многострочная панель объектов (z-порядок, скрытие, блокировка, переименование,
-  drag-reorder), undo/redo со склейкой drag/resize/слайдеров.
-- **Оригинал / Печать** (Tab или P): слева — сглаженный grayscale, справа —
-  итоговый 1-битный растр; при зуме ≥400 % включается сетка точек.
-- **Эффекты**: яркость, контраст, гамма, инверсия; квантование порогом,
-  Floyd–Steinberg, Atkinson, Bayer 4×4/8×8; пресеты «Фото», «Текст», «Логотип»,
-  «Пиксель-арт». Всё неразрушающее, исходники не меняются.
-- **Текст**: высота в мм (не кегль), гарнитура с живыми примерами, начертание,
-  перенос по ширине блока, выравнивание, межстрочный интервал, минимальная
-  высота при resize мышью (с подсветкой ручки).
-- **Безопасность головки**: жёсткая маска — ни один бит вне печатаемой области
-  не попадает в растр ни при каких настройках (инвариант в упаковщике).
-- **Профили принтеров** (`YHK-E19A`, `Generic YHK/WalkPrint`, пользовательские):
-  DPI/ширина, RFCOMM-канал, чанки/паузы, батарея (1S + коэффициент коррекции
-  напряжения), caps (grayscale / эффективность плотности / ретракт). Автовыбор
-  по MAC → имени → public id → SV.
-- **Печать**: менеджер заданий с чанками, прогрессом в мм/%, отменой между
-  чанками, честной ошибкой при обрыве, перемещаемый диалог с миниатюрой,
-  предупреждениями, закрытием по Esc/крестику. Печать при отключённом принтере
-  сначала переподключается (last MAC / MAC-правило профиля).
-- **Проект `.cprint`**: ZIP (`project.json` + оригинальные ассеты), атомарное
-  сохранение, автосохранение и восстановление после краша, экспорт PNG и
-  сырого ESC/POS `.bin`.
-- **Системная интеграция**: Wayland (winit), HiDPI, clipboard (текст + картинки
-  через `arboard`), drag-n-drop файлов, нативные диалоги (`rfd`, XDG portal),
-  `.desktop` и MIME-ассоциация `.cprint`.
-- **Панели**: вкладки «Объекты / Инструм.» слева и «Свойства / Бумага» справа;
-  «Бумага и холст» доступна всегда. Во вкладке «Бумага» — вписать содержимое
-  в холст, увеличить или уменьшить холст под объекты с настраиваемым отступом
-  (2 мм по умолчанию); при неудачной подгонке состояние возвращается и показывается
-  имя мешающего объекта. При закрытии панели показывается подсказка, где её
-  открыть (Вид / Ctrl+L).
-- **Статус принтера**: батарейка-иконка с процентом, температура и датчик
-  бумаги справа; автоопрос каждые 10 с, автоотключение после простоя
-  (по умолчанию 5 мин, настраивается).
-- **Проверка обрезки**: по bounding box или по реальным чёрным точкам
-  (настройка «Редактор»), белые поля не считаются выходом за бумагу.
-- **Рисование**: вкладка «Инструм.» — выбор/карандаш/пиксельный карандаш/
-  ластик по выбранному изображению; неразрушающие мазки в координатах
-  источника, размер кисти, Shift — прямая от начала, Ctrl — шаг 90°,
-  «Очистить мазки», undo. Одиночный клик ставит одну точку/мазок, а не только
-  протягивание. Пиксельный карандаш фиксирует кисть в один пиксель
-  источника и ведёт целыми пикселями; меню «Элемент» и кнопка «+ Слой»
-  создают пустой прозрачный слой на всю страницу, чтобы рисовать без импорта
-  картинки. У Pix-to-pix есть переключатель «Прозрачный фон»: белые пиксели
-  не печатаются и не закрывают слои ниже; выключенный режим даёт белый фон.
+- **Canvas editor**: images, text, shapes, drawing layers, and machine-readable
+  codes (square and rectangular ECC-200 DataMatrix, QR, Micro QR, PDF417,
+  MicroPDF417, Code 128, and Aztec); move, rotate, and resize with handles,
+  snapping (Alt disables it), selection frame, the **Objects and Layers** panel
+  (z-order, visibility, locking, renaming, drag-reorder), and undo/redo with
+  coalescing for drags, resizes, and sliders. New objects are placed in the
+  visible canvas area at a size appropriate for the current zoom.
+- **Original / Print** (Tab or P): anti-aliased grayscale on the left and the
+  final 1-bit raster on the right; a dot grid appears at zoom ≥400%.
+- **Effects**: brightness, contrast, gamma, and invert; threshold,
+  Floyd–Steinberg, Atkinson, and Bayer 4×4/8×8 quantization; Photo, Text,
+  Logo, and Pixel-art presets. Everything is non-destructive.
+- **Pixel-to-dot mode** for images: each source pixel becomes an integer
+  k×k block, with nearest-neighbour scaling. Drawing layers remain a separate
+  object type.
+- **Text**: height in millimetres rather than points, font family with live
+  previews, style, wrapping within the block, alignment, line spacing, and a
+  minimum height while resizing with the mouse (with handle highlighting).
+- **Print-head safety**: a hard mask guarantees that no bit outside the printable
+  area reaches the raster under any settings (an invariant in the packer).
+- **Printer profiles** (`YHK-E19A`, `Generic YHK/WalkPrint`, custom): DPI/width,
+  RFCOMM channel, chunks/pauses, battery model (1S + voltage correction), and
+  capabilities (grayscale, density effectiveness, retraction). Automatic
+  selection by MAC → name → public ID → SV.
+- **Printing**: job manager with chunks, progress in mm/%, cancellation between
+  chunks, honest disconnect errors, a movable print dialog with thumbnail and
+  warnings, and automatic reconnection before a print request when the printer
+  is disconnected.
+- **Auto-connect**: after a failed attempt, retries use doubling delays and stop
+  when the configured total time budget expires. Opening the print dialog
+  restarts the cycle; the optional anti-sleep wake periodically restarts it too.
+  A successful connection ends the cycle.
+- **`.cprint` projects**: ZIP (`project.json` plus original assets), atomic
+  saving, autosave and crash recovery, PNG export, and raw ESC/POS `.bin` export.
+- **System integration**: Wayland (winit), HiDPI, clipboard text/images through
+  `arboard`, file drag-and-drop, native dialogs (`rfd`, XDG portal), `.desktop`
+  entry, and `.cprint` MIME association.
+- **Drawing**: select, hand, pencil, pixel pencil, eraser, and zoom tools;
+  non-destructive strokes in source coordinates, brush size, Shift for a straight
+  line, Ctrl for 90° steps, stroke clearing, and undo. A paint layer can be
+  created without importing an image.
+- **Guides and rulers**: pull guides from either ruler, drag them, and drop them
+  back onto a ruler to remove them; each marker sits on its corresponding ruler.
+- **Paper tools**: fit content to the canvas, grow or shrink the canvas around
+  objects with a configurable margin (2 mm by default), and clipping checks by
+  bounding box or by real ink pixels.
+- **Printer status**: battery percentage, temperature, paper/cover state, a
+  10-second status poll, and configurable idle disconnect.
 
-## Сборка и запуск
+## Build and run
 
-Требуется Rust 1.85+ (проверено на 1.93) и dev-пакеты Wayland:
+Rust 1.85+ (tested on 1.93) and Wayland development packages are required:
 
 ```bash
-# Debian/Ubuntu (пример)
+# Debian/Ubuntu example
 sudo apt install build-essential pkg-config libwayland-dev libxkbcommon-dev \
                  libssl-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
@@ -120,10 +123,10 @@ cargo build --release
 ./target/release/catprint-studio
 ```
 
-Или `cargo run --release`. Приложение Wayland-first; X11-бэкенд собран как
-запасной вариант для отладки, но не требуется.
+Or use `cargo run --release`. The application is Wayland-first; the X11 backend
+is included as a debugging fallback but is not required.
 
-Ассоциация `.cprint` и иконка (по желанию):
+Optional `.cprint` association and icon installation:
 
 ```bash
 install -Dm644 packaging/catprint-studio.desktop \
@@ -136,131 +139,144 @@ update-mime-database ~/.local/share/mime
 update-desktop-database ~/.local/share/applications
 ```
 
-Bluetooth: `bluetoothd` должен быть запущен, принтер включён. Root не нужен —
-используется обычный RFCOMM-сокет (как в `catprinter.py`). Устройство держит
-одно соединение; при `EBUSY`/`EAGAIN`/`EHOSTDOWN`/`EHOSTUNREACH`/`ENETUNREACH`/
-таймауте выполняется до 8 повторов с паузой 1.5 с. Это важно сразу после
-пробуждения: принтер несколько секунд может отвечать «Host is down», пока
-страница BR/EDR не установится.
+Bluetooth: `bluetoothd` must be running and the printer switched on. Root is not
+needed — an ordinary RFCOMM socket is used (as in `catprinter.py`). The device
+keeps one connection; on `EBUSY`/`EAGAIN`/`EHOSTDOWN`/`EHOSTUNREACH`/
+`ENETUNREACH` or timeout, connection retries use a 1.5 s pause (up to 8 attempts
+in the transport layer). This matters immediately after wake-up: the printer may
+report “Host is down” for a few seconds until the BR/EDR page succeeds.
 
-## Быстрый старт
+## Quick start
 
-1. Нажать «Подключить» в верхней панели (поиск через `bluetoothctl`, ~8 с) или
-   «Обнаружить принтеры» в настройках. Профиль подбирается автоматически.
-2. Перетащить картинку в окно / «+ Картинка» / Ctrl+V.
-3. Добавить текст («+ Текст»), выставить высоту в мм и гарнитуру.
-4. Переключиться в «Печать» (P) и убедиться, что растр выглядит как задумано.
-5. Ctrl+P → «Печатать». После задания принтер отключается автоматически.
+1. Click **Connect** in the top bar (discovery through `bluetoothctl`, about
+   8 seconds) or **Discover printers** in Settings. The profile is selected
+   automatically.
+2. Drag an image into the window, use **Add image**, or press Ctrl+V.
+3. Add text, set its height in millimetres, and choose a font.
+4. Switch to **Print** (P) and verify that the raster looks as intended.
+5. Press Ctrl+P → **Print**. The printer is disconnected automatically after
+   the job when that option is enabled.
 
-Горячие клавиши — в ТЗ §2.8 и в меню приложения (Ctrl+Z/Shift+Z, Ctrl+S/O/N/P,
-Tab/P, Delete, стрелки, Ctrl+0/1, Ctrl+L, F2, Esc).
+Keyboard shortcuts are listed in §2.8 of the specification and in the
+application menu (Ctrl+Z/Shift+Z, Ctrl+S/O/N/P, Tab/P, Delete, arrows,
+Ctrl+0/1, Ctrl+L, F2, Esc).
 
-## Архитектура
+## Architecture
 
+```text
+app (catprint-studio)  — eframe UI, canvas, panels, dialogs, background rendering
+ ├─ cprint-doc        — document model, undo/redo, `.cprint` (ZIP)
+ ├─ cprint-config     — DeviceProfile, PaperProfile, 1S battery, XDG/TOML
+ ├─ cprint-render     — effects, resize, dithering, text, mask, packing
+ └─ cprint-printer    — ESC/POS, RFCOMM, discovery, job manager
 ```
-app (catprint-studio)  — eframe UI, холст, панели, диалоги, фоновый рендер
- ├─ cprint-doc        — модель документа, undo/redo, `.cprint` (ZIP)
- ├─ cprint-config     — DeviceProfile, PaperProfile, батарея 1S, XDG/TOML
- ├─ cprint-render     — эффекты, resize, дизеринги, текст, маска, упаковка
- └─ cprint-printer    — ESC/POS, RFCOMM, сканирование, менеджер заданий
-```
 
-Правило зависимостей: `render` и `printer` не знают про egui; `doc` не знает
-про транспорт. Единственный контракт редактора и принтера — `PackedRaster`
-(MSB-first, 1 = чернила, поворот 180°). Подробности решений — в
-`docs/ARCHITECTURE.md`.
+Dependency rule: `render` and `printer` do not know about egui; `doc` does not
+know about transport. The only contract between editor and printer is
+`PackedRaster` (MSB-first, 1 = ink, rotated 180°). See
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the decisions.
 
-## Конфигурация (XDG)
+## Configuration (XDG)
 
-- `$XDG_CONFIG_HOME/catprint-studio/config.toml` — активный профиль, печать,
-  редактор.
-- `.../device_profiles.toml`, `.../paper_profiles.toml` — пользовательские
-  профили и пресеты (встроенные всегда доступны и не удаляются).
-- `$XDG_STATE_HOME/catprint-studio/` — `state.json` (окно, недавние файлы,
-  последний MAC), автосохранение `autosave.cprint`, лог `catprint-studio.log`.
+- `$XDG_CONFIG_HOME/catprint-studio/config.toml` — active profile, printing,
+  editor.
+- `.../device_profiles.toml`, `.../paper_profiles.toml` — user profiles and
+  presets (built-ins are always available and cannot be deleted).
+- `$XDG_STATE_HOME/catprint-studio/` — `state.json` (window, recent files,
+  last MAC), `autosave.cprint`, and `catprint-studio.log`.
 
-## Debian-пакет и релизы
+## Debian package and releases
 
 ```bash
-# .deb в dist/
+# Build .deb into dist/
 scripts/build-deb.sh
-# результат: dist/catprint-studio_X.Y.Z-N_amd64.deb
+# result: dist/catprint-studio_X.Y.Z-N_amd64.deb
 
-# установка пакета
+# Install the package
 sudo apt install ./dist/catprint-studio_*_amd64.deb
 ```
 
-Версия — SemVer в `Cargo.toml`, номер сборки — в `BUILD_NUMBER`;
+The project version is SemVer in `Cargo.toml`; the build number is in
+`BUILD_NUMBER`:
 
 ```bash
 scripts/version.sh current
 scripts/version.sh bump patch|minor|major
-scripts/release.sh --bump minor   # тесты, .deb, commit, tag, push, GitHub Release
+scripts/release.sh --bump minor   # tests, .deb, commit, tag, push, GitHub Release
 ```
 
-Релизы публикуются в репозиторий `pavelkvkv/catprint-studio` с вложением
-`.deb` и `.sha256`. Токен берётся из git credential store или `GH_TOKEN`;
-подробности и правила выбора major/minor/patch — в [CLAUDE.md](CLAUDE.md).
+Releases are published to `pavelkvkv/catprint-studio` with the `.deb` and its
+`.sha256` file attached. The token comes from the git credential store or
+`GH_TOKEN`; see [CLAUDE.md](CLAUDE.md) for details and for the
+major/minor/patch rules.
 
-## Тесты
+## Tests
 
 ```bash
 cargo test --workspace
 ```
 
-Покрытие: протокол (golden-байты команд и парсеры реальных ответов), упаковка
-растра и маска бумаги (property-тест «ни одного бита вне области»), дизеринги,
-эффекты, resize, текст, рендер-конвейер, undo/coalescing, проект ZIP
-round-trip и миграция, матчинг профилей, батарея 1S/2S, XDG, mock-транспорт
-(успех, отмена, обрыв, таймаут, EBUSY-retry), GrayEncoder, коды (golden и
-  decoder round-trip для PDF417, Code 128 и Aztec).
+Coverage includes the protocol (golden command bytes and parsers for real
+replies), raster packing and the paper mask (property test: “no bit outside the
+area”), dithering, effects, resize, text, the render pipeline, undo/coalescing,
+ZIP project round-trip and migration, profile matching, 1S/2S battery, XDG,
+mock transport (success, cancel, disconnect, timeout, EBUSY retry), GrayEncoder,
+and barcodes (golden files plus decoder round-trips for PDF417, Code 128, and
+Aztec).
 
-## Железо и протокол
+## Hardware and protocol
 
-Целевое устройство — `YHK-E19A` (Classic Bluetooth SPP, RFCOMM канал 2):
-384 точки × 203 dpi, 48 байт на строку, MSB-first, 1 = чёрный. Команды,
-прошивка, живые замеры и ограничения — в [заметках по принтеру](docs/PRINTER_E19A.md);
-исходные дампы — в `research_notes/` и `reports/`. `catprinter.py` остаётся
-эталонным CLI-прототипом и источником golden-байтов.
+The target device is the `YHK-E19A` (Classic Bluetooth SPP, RFCOMM channel 2):
+384 dots × 203 dpi, 48 bytes per row, MSB-first, 1 = black. Commands, firmware,
+live measurements, and device-specific behavior are documented in
+[the YHK-E19A notes](docs/PRINTER_E19A.md); raw dumps are in `research_notes/`
+and `reports/`. `catprinter.py` remains the reference CLI prototype and the
+source of golden bytes.
 
-## Известные ограничения
+## Roadmap
 
-- M6: GrayEncoder и ручное переопределение caps реализованы, но путь `1D 78`
-  не активируется, пока профиль не разрешит (на E19A — запрещено).
-- Не реализованы пункты приоритета S: инкрементальный рендер (R-21),
-  редактирование текста прямо на холсте (R-24), встраивание шрифта в проект
-  (R-25); вместо этого текст редактируется в панели свойств.
-- Инструменты рисования — базовые (карандаш/пиксельный карандаш/ластик);
-  кисти, штампы, рамки и WordArt остаются отдельной темой беклога.
-- Undo хранит снимки документа (ассеты за `Arc`, поэтому дёшево), а не дельты
-  команд; поведение (включая coalescing и лимит 200) соответствует ТЗ.
-- Калибровка полей/ширины, подачи и фазы смещения столбцов реализована
-  («Печать → Калибровка…»), но конкретные замеры для узких пресетов (40/30 мм)
-  и `volt_scale` всё ещё надо выполнить на живом устройстве; подробности —
-  [заметки по принтеру](docs/PRINTER_E19A.md).
-- Коды: DataMatrix — квадрат и шесть прямоугольных форм ECC-200, QR, микро-QR,
-  PDF417, MicroPDF417, Code 128 и Aztec работают. У PDF417 и MicroPDF417
-  уровень коррекции, размер символа и вариант выбираются автоматически, вход
-  ограничен UTF-8 без ECI; Code 128 принимает ASCII, Aztec — UTF-8. Обычный
-  PDF417, Code 128 и Aztec проверены декодерным round-trip в тестах,
-  MicroPDF417 — golden-сеткой; на принтере и сканере не проверялись.
-  Тихая зона 0–10 модулей — предел редактора, не сертификация по стандарту
-  (Code 128 по умолчанию получает 10). Подпись и вырезание центра — в
-  [беклоге](docs/BACKLOG.md). Микро-QR проверен только
-  визуально, без сканера; прямоугольные формы DataMatrix на принтере и
-  сканером пока не проверялись. Код больше печатаемой области не отклоняется:
-  он кодируется и упаковывается, видимая часть обрезается маской бумаги;
-  технический предел — 4096 точек на сторону, размер бумаги в него не входит.
-- Реальный RFCOMM-путь и интерактивная Wayland-интеграция проверяются на
-  устройстве по чек-листу `docs/REQUIREMENTS_TRACE.md`; автотесты используют
-  mock-транспорт, GUI — headless-кадры и запуск под Xvfb/Wayland без ввода.
+Work is grouped by readiness rather than by the internal requirement IDs. The
+maintained task list remains in [docs/BACKLOG.md](docs/BACKLOG.md); requirement
+status lives in [docs/REQUIREMENTS_TRACE.md](docs/REQUIREMENTS_TRACE.md).
 
-## Структура репозитория
+### Next validation and reliability work
 
-- `app/` — GUI; `crates/` — библиотеки doc/config/render/printer.
-- `vendor/egui-winit/` — локальный патч для Ctrl+V с графическим буфером
-  (см. `vendor/egui-winit/README.catprint.md`); `vendor/pdf417/` — локальный
-  патч кодировщика PDF417/MicroPDF417 (см. `vendor/pdf417/README.catprint.md`).
-- `packaging/` — `.desktop` и MIME `application/x-cprint`;
-  `catprinter.py` — эталонный CLI (scan/info/status/print/feed/raw).
-- Указатель документации — в разделе «Документация» выше.
+- Finish live calibration for the narrow 40/30 mm paper presets and measure
+  `volt_scale` on hardware.
+- Complete the remaining physical acceptance checks: scanner verification for
+  Micro QR and the rectangular DataMatrix forms, and printer/scanner checks for
+  PDF417, MicroPDF417, Code 128, and Aztec.
+- Move `rfd` file dialogs off the UI thread (backlog #17), so environments
+  without an XDG portal do not freeze while a dialog is open.
+
+### Planned editor improvements
+
+- Incremental tile rendering (R-21) for larger documents; full regeneration with
+  generation checks and debounce remains the current default.
+- Direct on-canvas text editing (R-24); double-clicking currently focuses the
+  text field in the properties panel.
+- Embed the used font in `.cprint` projects (R-25); projects currently store
+  family and style and fall back with a warning when a font is missing.
+- Advanced drawing tools (backlog #16): richer brushes, stamps, and WordArt.
+  Pencil, pixel pencil, and eraser are already available.
+- Barcode finishing work: captions and a non-standard centre cut-out, after
+  scanner verification establishes that the symbols remain readable.
+
+### Firmware-dependent future work (M6)
+
+- Activate `GrayEncoder` (`1D 78`) only when a future firmware/profile explicitly
+  permits it. The encoder and tests exist, but the current E19A firmware does
+  not accept the command, so grayscale mode stays disabled by capability.
+- Add a printer speed command only after its exact format is confirmed for the
+  target firmware; the configuration field exists but intentionally sends
+  nothing today.
+
+## Repository layout
+
+- `app/` — GUI; `crates/` — doc/config/render/printer libraries.
+- `vendor/egui-winit/` — local patch for Ctrl+V with an image clipboard (see
+  `vendor/egui-winit/README.catprint.md`); `vendor/pdf417/` — local patch to the
+  PDF417/MicroPDF417 encoder (see `vendor/pdf417/README.catprint.md`).
+- `packaging/` — `.desktop` entry and `application/x-cprint` MIME type;
+  `catprinter.py` — reference CLI (scan/info/status/print/feed/raw).
+- See [Documentation](#documentation) above for the full document index.

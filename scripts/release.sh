@@ -184,6 +184,22 @@ notes="$tmp/notes.md"
   echo
   echo "Debian package: \`$(basename "$DEB")\`"
   echo
+  echo "### Changes"
+  echo
+  printf '%s\n' "$commits"
+  echo
+  echo "### Installation"
+  echo
+  echo '```bash'
+  echo "sudo apt install ./$(basename "$DEB")"
+  echo '```'
+  echo
+  echo "---"
+  echo
+  echo "## CatPrint Studio $TAG"
+  echo
+  echo "Пакет Debian: \`$(basename "$DEB")\`"
+  echo
   echo "### Изменения"
   echo
   printf '%s\n' "$commits"
