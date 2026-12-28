@@ -1,6 +1,7 @@
 //! Application state, profile/paper selection and persistence glue.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use egui::TextureHandle;
 use crate::clipboard::{ClipboardAccess, OsClipboard};
 use crate::fonts::FontPreview;
 use crate::render_worker::RenderWorker;
+use crate::updater;
 
 pub const ZOOM_MIN: f32 = 0.05;
 pub const ZOOM_MAX: f32 = 16.0;
@@ -133,6 +135,7 @@ pub enum SettingsTab {
     Paper,
     Printing,
     Editor,
+    Updates,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,6 +147,26 @@ pub enum Dialog {
     ConfirmDiscard,
     ConfirmQuit,
     About,
+    Update,
+}
+
+/// Progress of the GitHub auto-update flow. The available release itself
+/// lives in `App::update_info` and stays known across download/install
+/// attempts so failures can be retried without another API request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateStage {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    Failed(String),
+}
+
+pub enum UpdateActionEvent {
+    Downloaded(Result<updater::DownloadedPackage, updater::DownloadError>),
+    Installed(Result<(), String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -201,6 +224,13 @@ pub struct PersistedState {
     pub window_size: Option<[f32; 2]>,
     #[serde(default)]
     pub last_dir: Option<String>,
+    /// Unix timestamp (seconds) of the last GitHub update check (automatic or
+    /// manual), used to enforce the weekly schedule.
+    #[serde(default)]
+    pub last_update_check: Option<u64>,
+    /// Release tag the user asked to skip, e.g. `v0.5.0+12`.
+    #[serde(default)]
+    pub skipped_update: Option<String>,
 }
 
 pub struct App {
@@ -345,6 +375,18 @@ pub struct App {
     pub frame_done_logged: bool,
     pub pending_tab_toggle: bool,
     pub last_title: String,
+
+    pub update_info: Option<updater::UpdateInfo>,
+    pub update_stage: UpdateStage,
+    pub update_check_error: Option<String>,
+    pub update_check_rx:
+        Option<crossbeam_channel::Receiver<Result<Option<updater::UpdateInfo>, String>>>,
+    pub update_check_manual: bool,
+    pub update_action_rx: Option<crossbeam_channel::Receiver<UpdateActionEvent>>,
+    pub update_cancel: Option<Arc<AtomicBool>>,
+    pub update_cancel_requested: bool,
+    pub update_downloaded: Option<updater::DownloadedPackage>,
+    pub update_popup_pending: bool,
 }
 
 impl App {
@@ -534,6 +576,16 @@ impl App {
             frame_done_logged: false,
             pending_tab_toggle: false,
             last_title: String::new(),
+            update_info: None,
+            update_stage: UpdateStage::Idle,
+            update_check_error: None,
+            update_check_rx: None,
+            update_check_manual: false,
+            update_action_rx: None,
+            update_cancel: None,
+            update_cancel_requested: false,
+            update_downloaded: None,
+            update_popup_pending: false,
         };
         if app.config.config.connect.auto_connect && app.preferred_mac().is_some() {
             app.arm_auto_connect("запуск");
@@ -1595,6 +1647,397 @@ impl App {
                         true,
                     );
                 }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Auto-update (GitHub Releases)
+    // ------------------------------------------------------------------
+    /// True while a check, download or installation is in flight; the UI
+    /// disables "Проверить сейчас" and refuses to start a parallel operation.
+    pub fn update_is_busy(&self) -> bool {
+        self.update_check_rx.is_some()
+            || self.update_action_rx.is_some()
+            || matches!(
+                self.update_stage,
+                UpdateStage::Checking | UpdateStage::Downloading | UpdateStage::Installing
+            )
+    }
+
+    /// Starts the automatic check from the weekly schedule. Disabled in unit
+    /// tests (so they never touch the network) and via
+    /// `CATPRINT_NO_UPDATE_CHECK=1` for smoke runs.
+    fn maybe_auto_update_check(&mut self) {
+        if self.update_is_busy() {
+            return;
+        }
+        if cfg!(test) || std::env::var_os("CATPRINT_NO_UPDATE_CHECK").is_some() {
+            return;
+        }
+        let settings = &self.config.config.update;
+        let now = updater::now_unix_secs();
+        if !updater::check_due(
+            settings.auto_check,
+            self.persisted.last_update_check,
+            now,
+            settings.check_interval_days,
+        ) {
+            return;
+        }
+        self.start_update_check(false);
+    }
+
+    /// Explicit "Проверить сейчас" from the settings dialog.
+    pub fn manual_update_check(&mut self) {
+        if self.update_is_busy() {
+            return;
+        }
+        self.start_update_check(true);
+    }
+
+    /// Spawns the background GitHub release lookup. The check timestamp is
+    /// recorded once the worker has started, so a failed or offline request
+    /// still observes the "at most once per interval" rule; the manual button
+    /// can retry at any time.
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_is_busy() {
+            return;
+        }
+        self.update_check_manual = manual;
+        self.update_check_error = None;
+        self.update_stage = UpdateStage::Checking;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.update_check_rx = Some(rx);
+        let spawned = std::thread::Builder::new()
+            .name("cprint-update-check".into())
+            .spawn(move || {
+                let result = updater::check_for_update();
+                let _ = tx.send(result);
+            })
+            .is_ok();
+        if !spawned {
+            self.update_check_rx = None;
+            self.update_check_manual = false;
+            self.update_stage = if self.update_info.is_some() {
+                UpdateStage::Available
+            } else {
+                UpdateStage::Idle
+            };
+            if manual {
+                self.toast("Не удалось запустить проверку обновлений", true);
+            } else {
+                tracing::warn!("не удалось запустить поток проверки обновлений");
+            }
+            return;
+        }
+        self.persisted.last_update_check = Some(updater::now_unix_secs());
+        self.save_state_file();
+    }
+
+    /// Drains background update results once per frame.
+    pub fn handle_update_events(&mut self) {
+        if let Some(rx) = self.update_check_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => self.apply_update_check_result(result),
+                Err(crossbeam_channel::TryRecvError::Empty) => self.update_check_rx = Some(rx),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self
+                    .apply_update_check_result(Err(
+                        "фоновый поток проверки обновлений завершился аварийно".into(),
+                    )),
+            }
+        }
+        if let Some(rx) = self.update_action_rx.take() {
+            match rx.try_recv() {
+                Ok(event) => self.apply_update_action_event(event),
+                Err(crossbeam_channel::TryRecvError::Empty) => self.update_action_rx = Some(rx),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    let message = "фоновый поток обновления завершился аварийно".to_string();
+                    self.update_stage = UpdateStage::Failed(message.clone());
+                    self.update_cancel = None;
+                    self.update_cancel_requested = false;
+                    self.toast(format!("Операция обновления прервана: {message}"), true);
+                }
+            }
+        }
+        self.maybe_auto_update_check();
+    }
+
+    fn apply_update_check_result(&mut self, result: Result<Option<updater::UpdateInfo>, String>) {
+        let manual = self.update_check_manual;
+        self.update_check_manual = false;
+        match result {
+            Ok(Some(info)) => {
+                let same = self
+                    .update_info
+                    .as_ref()
+                    .is_some_and(|previous| previous.tag == info.tag);
+                if !same {
+                    if let Some(package) = self.update_downloaded.take() {
+                        let _ = std::fs::remove_file(&package.path);
+                    }
+                    self.update_cancel = None;
+                    self.update_cancel_requested = false;
+                }
+                let skipped = self.persisted.skipped_update.as_deref() == Some(info.tag.as_str());
+                let tag = info.tag.clone();
+                self.update_check_error = None;
+                self.update_info = Some(info);
+                self.update_stage = UpdateStage::Available;
+                // A manual check always opens the popup, even for a version
+                // the user skipped earlier; automatic checks stay quiet then.
+                if manual || !skipped {
+                    self.update_popup_pending = true;
+                    self.reveal_update_popup_if_idle();
+                } else {
+                    tracing::info!(%tag, "обновление пропущено пользователем");
+                }
+            }
+            Ok(None) => {
+                self.update_check_error = None;
+                if let Some(package) = self.update_downloaded.take() {
+                    let _ = std::fs::remove_file(&package.path);
+                }
+                self.update_info = None;
+                self.update_stage = UpdateStage::UpToDate;
+                if manual {
+                    self.toast("У вас последняя версия CatPrint Studio", false);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "не удалось проверить обновления");
+                self.update_check_error = Some(err.clone());
+                self.update_stage = if self.update_info.is_some() {
+                    UpdateStage::Available
+                } else {
+                    UpdateStage::Idle
+                };
+                if manual {
+                    self.toast(format!("Не удалось проверить обновления: {err}"), true);
+                }
+            }
+        }
+    }
+
+    fn apply_update_action_event(&mut self, event: UpdateActionEvent) {
+        match event {
+            UpdateActionEvent::Downloaded(Ok(package)) => {
+                let cancelled = self
+                    .update_cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                self.update_cancel = None;
+                self.update_cancel_requested = false;
+                if cancelled {
+                    // The user closed or cancelled while the last chunk was
+                    // in flight: remove the package and never start pkexec.
+                    let _ = std::fs::remove_file(&package.path);
+                    self.update_downloaded = None;
+                    self.update_stage = UpdateStage::Available;
+                    return;
+                }
+                self.update_downloaded = Some(package);
+                if self.printing_in_progress() {
+                    self.update_stage = UpdateStage::Available;
+                    self.toast(
+                        "Пакет обновления скачан; дождитесь окончания печати и установите его",
+                        false,
+                    );
+                    return;
+                }
+                self.spawn_update_install();
+            }
+            UpdateActionEvent::Downloaded(Err(updater::DownloadError::Cancelled)) => {
+                self.update_cancel = None;
+                self.update_cancel_requested = false;
+                self.update_downloaded = None;
+                self.update_stage = UpdateStage::Available;
+                tracing::info!("загрузка обновления отменена");
+            }
+            UpdateActionEvent::Downloaded(Err(updater::DownloadError::Failed(err))) => {
+                self.update_cancel = None;
+                self.update_cancel_requested = false;
+                self.update_downloaded = None;
+                tracing::warn!(error = %err, "не удалось скачать обновление");
+                self.update_stage = UpdateStage::Failed(err.clone());
+                self.toast(format!("Не удалось скачать обновление: {err}"), true);
+            }
+            UpdateActionEvent::Installed(Ok(())) => {
+                if let Some(package) = self.update_downloaded.take() {
+                    let _ = std::fs::remove_file(&package.path);
+                }
+                self.update_cancel = None;
+                self.update_cancel_requested = false;
+                self.restart_after_update();
+            }
+            UpdateActionEvent::Installed(Err(err)) => {
+                tracing::warn!(error = %err, "не удалось установить обновление");
+                self.update_stage = UpdateStage::Failed(err);
+                self.toast(
+                    "Не удалось установить обновление (подробности в окне обновления)",
+                    true,
+                );
+            }
+        }
+    }
+
+    /// True while a print job is queued or being sent; restarting the app
+    /// mid-job would silently cut the tape and leave the printer busy.
+    pub fn printing_in_progress(&self) -> bool {
+        self.print_progress.is_some()
+            || self.pending_print
+            || matches!(self.printer_state, cprint_printer::PrinterState::Printing)
+    }
+
+    /// Starts the popup's "Установить обновление": download + SHA-256 check,
+    /// then installation. If an earlier attempt already downloaded the
+    /// package, installation (e.g. after a cancelled polkit prompt) is
+    /// retried without downloading it again.
+    pub fn start_update_install(&mut self) {
+        if self.update_info.is_none() || self.update_is_busy() {
+            return;
+        }
+        if self.printing_in_progress() {
+            self.toast("Сначала дождитесь окончания печати или отмените её", true);
+            return;
+        }
+        if self
+            .update_downloaded
+            .as_ref()
+            .is_some_and(|package| package.path.is_file())
+        {
+            self.spawn_update_install();
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        self.update_downloaded = None;
+        self.update_cancel_requested = false;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.update_stage = UpdateStage::Downloading;
+        let dest = self.config.state_dir().join("updates");
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.update_action_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("cprint-update-download".into())
+            .spawn(move || {
+                let result = updater::download_update(&info, &dest, cancel);
+                let _ = tx.send(UpdateActionEvent::Downloaded(result));
+            });
+    }
+
+    fn spawn_update_install(&mut self) {
+        let Some(package) = self
+            .update_downloaded
+            .clone()
+            .filter(|package| package.path.is_file())
+        else {
+            self.update_stage =
+                UpdateStage::Failed("скачанный пакет не найден — повторите загрузку".into());
+            return;
+        };
+        self.update_cancel = None;
+        self.update_cancel_requested = false;
+        self.update_stage = UpdateStage::Installing;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.update_action_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("cprint-update-install".into())
+            .spawn(move || {
+                let result = updater::install_deb(&package.path, &package.sha256);
+                let _ = tx.send(UpdateActionEvent::Installed(result));
+            });
+    }
+
+    pub fn cancel_update_download(&mut self) {
+        if let Some(flag) = &self.update_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.update_cancel_requested = true;
+        }
+    }
+
+    /// Closes the update dialog. While installing, the close request is
+    /// ignored so the user cannot lose the process mid-package; while
+    /// downloading it cancels the transfer.
+    pub fn close_update_dialog(&mut self) {
+        match self.update_stage {
+            UpdateStage::Downloading => {
+                self.cancel_update_download();
+                self.dialog = Dialog::None;
+                self.update_popup_pending = false;
+            }
+            UpdateStage::Installing => {}
+            _ => {
+                self.dialog = Dialog::None;
+                self.update_popup_pending = false;
+            }
+        }
+    }
+
+    pub fn defer_update(&mut self) {
+        self.dialog = Dialog::None;
+        self.update_popup_pending = false;
+    }
+
+    pub fn skip_update_version(&mut self) {
+        if let Some(info) = &self.update_info {
+            self.persisted.skipped_update = Some(info.tag.clone());
+            self.save_state_file();
+        }
+        self.dialog = Dialog::None;
+        self.update_popup_pending = false;
+    }
+
+    pub fn open_update_dialog(&mut self) {
+        if self.update_info.is_some() {
+            self.update_popup_pending = false;
+            self.dialog = Dialog::Update;
+        }
+    }
+
+    /// Shows the pending update popup as soon as no other modal dialog is
+    /// open, so an automatic check never interrupts an open settings or print
+    /// dialog.
+    pub fn reveal_update_popup_if_idle(&mut self) {
+        if self.update_popup_pending && self.dialog == Dialog::None {
+            self.update_popup_pending = false;
+            self.dialog = Dialog::Update;
+        }
+    }
+
+    /// Launches the newly installed binary and asks the current window to
+    /// close. Unsaved work is autosaved first so the next launch offers it
+    /// through the existing crash-recovery banner; a clean open project is
+    /// passed on the command line.
+    fn restart_after_update(&mut self) {
+        let mut args = Vec::new();
+        if self.dirty {
+            self.autosave();
+        } else if let Some(path) = self.file_path.as_ref().filter(|path| path.is_file()) {
+            args.push(path.to_string_lossy().into_owned());
+        }
+        self.save_state_file();
+        match updater::spawn_restarted(&args) {
+            Ok(()) => {
+                tracing::info!("обновление установлено, перезапуск приложения");
+                self.update_info = None;
+                self.update_stage = UpdateStage::Idle;
+                self.update_popup_pending = false;
+                self.dialog = Dialog::None;
+                self.pending_action = None;
+                self.exit_after_save = true;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "не удалось перезапустить приложение");
+                self.update_stage = UpdateStage::Failed(format!(
+                    "Обновление установлено, но перезапуск не удался: {err}. Перезапустите приложение вручную."
+                ));
+                self.toast(
+                    "Обновление установлено — перезапустите приложение вручную",
+                    true,
+                );
             }
         }
     }

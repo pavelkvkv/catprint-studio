@@ -112,6 +112,25 @@ impl Default for ConnectConfig {
     }
 }
 
+/// Automatic update checks against GitHub Releases.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Ask GitHub for a newer release at most once per interval.
+    pub auto_check: bool,
+    /// Minimum time between automatic checks, in days.
+    pub check_interval_days: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            check_interval_days: 7,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -125,6 +144,8 @@ pub struct AppConfig {
     pub print: PrintConfig,
     #[serde(default)]
     pub connect: ConnectConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
     pub output_mode: String,
 }
 
@@ -136,6 +157,7 @@ impl Default for AppConfig {
             editor: EditorConfig::default(),
             print: PrintConfig::default(),
             connect: ConnectConfig::default(),
+            update: UpdateConfig::default(),
             output_mode: "bw".to_string(),
         }
     }
@@ -359,6 +381,23 @@ disconnect_after_job = true
         assert!(!config.connect.keep_connected);
         assert!(!config.connect.prevent_sleep);
         assert_eq!(config.connect.sleep_poll_mins, 3);
+        assert_eq!(config.update, UpdateConfig::default());
+        assert!(config.update.auto_check);
+        assert_eq!(config.update.check_interval_days, 7);
+    }
+
+    #[test]
+    fn update_check_can_be_disabled_and_survives_toml_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let state_dir = dir.path().join("state");
+        let mut store = ConfigStore::default();
+        store.config.update.auto_check = false;
+        store.save_to_dirs(&config_dir, &state_dir).unwrap();
+
+        let loaded = ConfigStore::load_from_dirs(&config_dir, &state_dir);
+        assert!(!loaded.config.update.auto_check);
+        assert_eq!(loaded.config.update.check_interval_days, 7);
     }
 
     #[test]

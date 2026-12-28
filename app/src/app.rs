@@ -68,6 +68,7 @@ impl App {
         }
         self.auto_connect_tick();
         self.handle_printer_events(ctx);
+        self.handle_update_events();
         self.poll_render(ctx);
         if self.stagger_preview_mode() != self.applied_stagger_preview {
             self.refresh_preview_textures(ctx);
@@ -92,6 +93,7 @@ impl App {
             });
 
         dialogs::show(self, ctx);
+        self.reveal_update_popup_if_idle();
         panels::toasts(self, ctx);
 
         self.schedule_render(ctx);
@@ -135,6 +137,14 @@ impl App {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // The update popup is modal for keyboard shortcuts: an accidental
+        // Ctrl+P/N/O must not replace it and lose the update prompt.
+        if self.dialog == Dialog::Update {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.close_update_dialog();
+            }
+            return;
+        }
         let text_focus = ctx.memory(|m| m.focused().is_some());
         let ctrl = Modifiers::CTRL;
         let ctrl_shift = Modifiers {
@@ -518,6 +528,13 @@ impl App {
 
     fn handle_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
+            // Do not let the window disappear while apt-get/pkexec is in
+            // flight; the install thread would be killed mid-package.
+            if self.update_stage == crate::state::UpdateStage::Installing {
+                self.exit_after_save = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                return;
+            }
             if self.exit_after_save {
                 self.save_state_file();
                 return;
@@ -562,6 +579,10 @@ impl App {
     }
 
     pub fn request_quit(&mut self) {
+        if self.update_stage == crate::state::UpdateStage::Installing {
+            self.toast("Дождитесь завершения установки обновления", false);
+            return;
+        }
         if self.dirty {
             self.pending_action = Some(PendingAction::Quit);
             self.dialog = Dialog::ConfirmQuit;
@@ -2521,6 +2542,7 @@ pub(super) mod tests {
             crate::state::SettingsTab::Paper,
             crate::state::SettingsTab::Printing,
             crate::state::SettingsTab::Editor,
+            crate::state::SettingsTab::Updates,
         ] {
             app.settings_tab = tab;
             app.dialog = Dialog::Settings;
@@ -2536,6 +2558,248 @@ pub(super) mod tests {
         app.dialog = Dialog::About;
         run_frame(&ctx, &mut app);
         app.dialog = Dialog::None;
+    }
+
+    fn sample_update_info() -> crate::updater::UpdateInfo {
+        use crate::updater::{ReleaseAsset, ReleaseVersion, UpdateInfo};
+        UpdateInfo {
+            version: ReleaseVersion::parse("v0.6.0+12").unwrap(),
+            tag: "v0.6.0+12".into(),
+            html_url: "https://github.com/pavelkvkv/catprint-studio/releases/tag/v0.6.0+12"
+                .into(),
+            notes: "Исправления и улучшения".into(),
+            deb: ReleaseAsset {
+                name: "catprint-studio_0.6.0-12_amd64.deb".into(),
+                url: "https://github.com/pavelkvkv/catprint-studio/releases/download/v0.6.0+12/catprint-studio_0.6.0-12_amd64.deb".into(),
+                size: Some(5 * 1024 * 1024),
+            },
+            sha256: ReleaseAsset {
+                name: "catprint-studio_0.6.0-12_amd64.deb.sha256".into(),
+                url: "https://github.com/pavelkvkv/catprint-studio/releases/download/v0.6.0+12/catprint-studio_0.6.0-12_amd64.deb.sha256".into(),
+                size: Some(65),
+            },
+        }
+    }
+
+    fn deliver_update_check(
+        app: &mut App,
+        result: Result<Option<crate::updater::UpdateInfo>, String>,
+    ) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(result).unwrap();
+        app.update_check_rx = Some(rx);
+        app.handle_update_events();
+    }
+
+    #[test]
+    fn auto_update_check_pops_up_when_idle_and_waits_for_open_dialogs() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let info = sample_update_info();
+
+        // An automatic check result opens the popup immediately if nothing
+        // else is modal.
+        app.dialog = Dialog::None;
+        deliver_update_check(&mut app, Ok(Some(info.clone())));
+        assert_eq!(app.update_stage, crate::state::UpdateStage::Available);
+        assert_eq!(
+            app.update_info.as_ref().map(|i| i.tag.as_str()),
+            Some("v0.6.0+12")
+        );
+        assert_eq!(app.dialog, Dialog::Update);
+
+        // With Settings open the popup is queued until Settings closes.
+        app.dialog = Dialog::Settings;
+        app.update_popup_pending = false;
+        app.update_stage = crate::state::UpdateStage::Idle;
+        app.update_info = None;
+        deliver_update_check(&mut app, Ok(Some(info)));
+        assert_eq!(app.dialog, Dialog::Settings);
+        assert!(app.update_popup_pending);
+        app.dialog = Dialog::None;
+        app.reveal_update_popup_if_idle();
+        assert_eq!(app.dialog, Dialog::Update);
+    }
+
+    #[test]
+    fn skipping_a_version_is_persisted_and_respected_only_by_auto_checks() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let info = sample_update_info();
+
+        deliver_update_check(&mut app, Ok(Some(info.clone())));
+        assert_eq!(app.dialog, Dialog::Update);
+        app.skip_update_version();
+        assert_eq!(app.dialog, Dialog::None);
+        assert_eq!(app.persisted.skipped_update.as_deref(), Some("v0.6.0+12"));
+        let saved = std::fs::read_to_string(&app.state_path).unwrap();
+        let reloaded: crate::state::PersistedState = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.skipped_update.as_deref(), Some("v0.6.0+12"));
+
+        // An automatic check of the skipped release stays quiet.
+        app.dialog = Dialog::None;
+        app.update_info = None;
+        app.update_stage = crate::state::UpdateStage::Idle;
+        deliver_update_check(&mut app, Ok(Some(info.clone())));
+        assert_eq!(app.dialog, Dialog::None);
+        assert!(!app.update_popup_pending);
+        assert_eq!(app.update_stage, crate::state::UpdateStage::Available);
+
+        // An explicit manual check still shows the popup.
+        app.dialog = Dialog::None;
+        app.update_info = None;
+        app.update_stage = crate::state::UpdateStage::Idle;
+        app.update_check_manual = true;
+        deliver_update_check(&mut app, Ok(Some(info)));
+        assert_eq!(app.dialog, Dialog::Update);
+    }
+
+    #[test]
+    fn update_check_errors_are_silent_for_auto_and_reported_for_manual() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+
+        deliver_update_check(&mut app, Err("нет связи".into()));
+        assert_eq!(app.update_check_error.as_deref(), Some("нет связи"));
+        assert!(app.toasts.is_empty());
+
+        app.update_check_manual = true;
+        deliver_update_check(&mut app, Err("нет связи".into()));
+        assert!(app
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("Не удалось проверить")));
+    }
+
+    #[test]
+    fn cancelling_while_the_download_finishes_removes_the_package_without_installing() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let deb = dir.path().join("catprint-studio_0.6.0-12_amd64.deb");
+        std::fs::write(&deb, b"package").unwrap();
+
+        app.update_info = Some(sample_update_info());
+        app.update_stage = crate::state::UpdateStage::Downloading;
+        app.update_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )));
+        app.cancel_update_download();
+        assert!(app.update_cancel_requested);
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(crate::state::UpdateActionEvent::Downloaded(Ok(
+            crate::updater::DownloadedPackage {
+                path: deb.clone(),
+                sha256: "0".repeat(64),
+            },
+        )))
+        .unwrap();
+        app.update_action_rx = Some(rx);
+        app.handle_update_events();
+
+        assert_eq!(app.update_stage, crate::state::UpdateStage::Available);
+        assert!(app.update_downloaded.is_none());
+        assert!(app.update_action_rx.is_none(), "install must not start");
+        assert!(!deb.exists(), "the downloaded package must be removed");
+        assert!(!app.update_cancel_requested);
+    }
+
+    #[test]
+    fn update_install_is_refused_while_printing() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.update_info = Some(sample_update_info());
+        app.print_progress = Some((0, 100));
+        assert!(app.printing_in_progress());
+
+        app.start_update_install();
+        assert_eq!(app.update_stage, crate::state::UpdateStage::Idle);
+        assert!(app.update_action_rx.is_none());
+        assert!(app
+            .toasts
+            .iter()
+            .any(|toast| toast.error && toast.text.contains("печати")));
+
+        app.print_progress = None;
+        assert!(!app.printing_in_progress());
+    }
+
+    #[test]
+    fn update_dialog_and_settings_tab_render_in_every_stage() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.update_info = Some(sample_update_info());
+
+        for stage in [
+            crate::state::UpdateStage::Available,
+            crate::state::UpdateStage::Downloading,
+            crate::state::UpdateStage::Installing,
+            crate::state::UpdateStage::Failed("pkexec отменён".into()),
+        ] {
+            app.update_stage = stage;
+            app.dialog = Dialog::Update;
+            run_frame(&ctx, &mut app);
+            assert_eq!(app.dialog, Dialog::Update, "dialog stays open");
+        }
+
+        app.dialog = Dialog::Settings;
+        app.settings_tab = crate::state::SettingsTab::Updates;
+        for stage in [
+            crate::state::UpdateStage::Idle,
+            crate::state::UpdateStage::Checking,
+            crate::state::UpdateStage::UpToDate,
+            crate::state::UpdateStage::Available,
+            crate::state::UpdateStage::Downloading,
+            crate::state::UpdateStage::Installing,
+            crate::state::UpdateStage::Failed("ошибка".into()),
+        ] {
+            app.update_stage = stage;
+            run_frame(&ctx, &mut app);
+        }
+        app.update_popup_pending = false;
+        app.dialog = Dialog::None;
+    }
+
+    #[test]
+    fn old_state_file_without_update_fields_loads_defaults() {
+        let state: crate::state::PersistedState = serde_json::from_str(
+            r#"{"last_mac":"AA:BB:CC:DD:EE:FF","recent_files":["/tmp/a.cprint"],"window_size":[1000.0,700.0]}"#,
+        )
+        .unwrap();
+        assert_eq!(state.last_mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(state.last_update_check, None);
+        assert_eq!(state.skipped_update, None);
+    }
+
+    #[test]
+    fn auto_check_schedule_is_disabled_by_the_settings_toggle() {
+        use_temp_xdg();
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx);
+        app.persisted.last_update_check = Some(crate::updater::now_unix_secs() - 8 * 86_400);
+
+        // The real scheduler is compiled out under cfg(test); verify the
+        // pure decision it uses with the app's persisted timestamp.
+        assert!(crate::updater::check_due(
+            app.config.config.update.auto_check,
+            app.persisted.last_update_check,
+            crate::updater::now_unix_secs(),
+            app.config.config.update.check_interval_days,
+        ));
+        app.config.config.update.auto_check = false;
+        assert!(!crate::updater::check_due(
+            app.config.config.update.auto_check,
+            app.persisted.last_update_check,
+            crate::updater::now_unix_secs(),
+            app.config.config.update.check_interval_days,
+        ));
     }
 
     #[test]

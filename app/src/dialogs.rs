@@ -6,7 +6,8 @@ use egui::{Color32, RichText};
 
 use crate::calibration::CalibrationStage;
 use crate::icons;
-use crate::state::{App, Dialog, SettingsTab};
+use crate::state::{App, Dialog, SettingsTab, UpdateStage};
+use crate::updater;
 use crate::util;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -20,6 +21,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Dialog::ConfirmDiscard => confirm_dialog(app, ctx, false),
         Dialog::ConfirmQuit => confirm_dialog(app, ctx, true),
         Dialog::About => about_dialog(app, ctx),
+        Dialog::Update => update_dialog(app, ctx),
         Dialog::None => {}
     }
 }
@@ -671,13 +673,14 @@ fn format_warning(w: &RenderWarning) -> String {
 // ======================================================================
 // Settings
 // ======================================================================
-const SETTINGS_SECTIONS: [(SettingsTab, &str); 6] = [
+const SETTINGS_SECTIONS: [(SettingsTab, &str); 7] = [
     (SettingsTab::General, "Общие"),
     (SettingsTab::Connection, "Подключение"),
     (SettingsTab::Printer, "Принтер"),
     (SettingsTab::Paper, "Бумага"),
     (SettingsTab::Printing, "Печать"),
     (SettingsTab::Editor, "Редактор"),
+    (SettingsTab::Updates, "Обновления"),
 ];
 
 fn settings_dialog(app: &mut App, ctx: &egui::Context) {
@@ -735,6 +738,7 @@ fn settings_dialog(app: &mut App, ctx: &egui::Context) {
                                     SettingsTab::Paper => paper_tab(app, ui),
                                     SettingsTab::Printing => printing_tab(app, ui),
                                     SettingsTab::Editor => editor_tab(app, ui),
+                                    SettingsTab::Updates => update_tab(app, ui),
                                 }
                             });
                     },
@@ -754,6 +758,10 @@ fn settings_dialog(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
+    if !open {
+        // Closing settings with the window's X must not drop changed values.
+        let _ = app.config.save();
+    }
     if close || !open {
         app.dialog = Dialog::None;
     }
@@ -1457,6 +1465,110 @@ fn editor_tab(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+fn update_tab(app: &mut App, ui: &mut egui::Ui) {
+    let current = updater::current_version();
+    let stage = app.update_stage.clone();
+    let info = app.update_info.clone();
+    let busy = app.update_is_busy();
+    let now = updater::now_unix_secs();
+
+    ui.label(RichText::new("Обновления").strong());
+    ui.label(format!("Установленная версия: {}", current.display_tag()));
+    ui.add_space(4.0);
+    let mut auto_check = app.config.config.update.auto_check;
+    if ui
+        .checkbox(&mut auto_check, "Проверять обновления автоматически")
+        .changed()
+    {
+        app.config.config.update.auto_check = auto_check;
+        // Save immediately: this toggle is the opt-out for background network
+        // access and must survive closing the app without "Применить".
+        if let Err(err) = app.config.save() {
+            app.toast(format!("Не удалось сохранить: {err}"), true);
+        }
+    }
+    ui.label(
+        RichText::new(format!(
+            "Проверяется последний релиз на GitHub не чаще одного раза в {} дн. \
+             (при запуске и во время работы). Новый пакет скачивается, сверяется \
+             по SHA-256 и устанавливается через pkexec с запросом прав администратора.",
+            app.config.config.update.check_interval_days.max(1)
+        ))
+        .small()
+        .weak(),
+    );
+    ui.separator();
+    ui.label(format!(
+        "Последняя проверка: {}",
+        updater::format_last_check(app.persisted.last_update_check, now)
+    ));
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Проверить сейчас"))
+            .clicked()
+        {
+            app.manual_update_check();
+        }
+        match &stage {
+            UpdateStage::Checking => {
+                ui.spinner();
+                ui.label("Проверка…");
+            }
+            UpdateStage::Downloading => {
+                ui.spinner();
+                ui.label("Скачивание пакета…");
+            }
+            UpdateStage::Installing => {
+                ui.spinner();
+                ui.label("Установка…");
+            }
+            UpdateStage::UpToDate => {
+                ui.colored_label(icons::OK, "Установлена последняя версия");
+            }
+            UpdateStage::Available => {
+                if let Some(info) = &info {
+                    ui.colored_label(
+                        icons::ACCENT,
+                        format!("Доступна версия {}", info.version.display_tag()),
+                    );
+                }
+            }
+            UpdateStage::Failed(err) => {
+                ui.colored_label(icons::ERR, format!("Ошибка обновления: {err}"));
+            }
+            UpdateStage::Idle => {}
+        }
+    });
+    if let Some(err) = &app.update_check_error {
+        ui.colored_label(
+            icons::ERR,
+            format!("Не удалось проверить обновления: {err}"),
+        );
+    }
+    if let Some(info) = &info {
+        if matches!(stage, UpdateStage::Available | UpdateStage::Failed(_)) {
+            ui.add_space(4.0);
+            if stage == UpdateStage::Available {
+                let skipped = app.persisted.skipped_update.as_deref() == Some(info.tag.as_str());
+                if skipped {
+                    ui.label(
+                        RichText::new(format!(
+                            "Версия {} пропущена; ручная проверка или следующий релиз \
+                             покажут её снова.",
+                            info.version.display_tag()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+            }
+            if ui.button("Открыть окно обновления…").clicked() {
+                app.open_update_dialog();
+            }
+        }
+    }
+}
+
 fn output_section(app: &mut App, ui: &mut egui::Ui) {
     ui.label(RichText::new("Режим вывода").strong());
     let gray_supported = app.profile.caps.gray_1d78;
@@ -1544,7 +1656,13 @@ fn confirm_dialog(app: &mut App, ctx: &egui::Context, quitting: bool) {
     });
     if cancel {
         app.pending_action = None;
-        app.dialog = Dialog::None;
+        // A quit request during an update download temporarily replaces the
+        // update popup; cancelling the quit must bring the popup back.
+        app.dialog = if quitting && app.update_is_busy() && app.update_info.is_some() {
+            Dialog::Update
+        } else {
+            Dialog::None
+        };
     }
 }
 
@@ -1559,9 +1677,12 @@ fn about_dialog(app: &mut App, ctx: &egui::Context) {
             ui.label("Редактор и драйвер термопечати для YHK/WalkPrint (YHK-E19A).");
             ui.label("Classic Bluetooth RFCOMM, ESC/POS subset, 1-битный растр 384 точек.");
             ui.label(
-                RichText::new("v0.1.0 · Rust + egui/eframe · Wayland")
-                    .small()
-                    .weak(),
+                RichText::new(format!(
+                    "{} · Rust + egui/eframe · Wayland",
+                    updater::current_version().display_tag()
+                ))
+                .small()
+                .weak(),
             );
             ui.separator();
             ui.label("Протокол: init 1B 40, status 1E 47 03, raster 1D 76 30 00, feed 0A×N");
@@ -1569,6 +1690,136 @@ fn about_dialog(app: &mut App, ctx: &egui::Context) {
         });
     if !open {
         app.dialog = Dialog::None;
+    }
+}
+
+// ======================================================================
+// Auto-update popup
+// ======================================================================
+fn update_dialog(app: &mut App, ctx: &egui::Context) {
+    let Some(info) = app.update_info.clone() else {
+        app.dialog = Dialog::None;
+        return;
+    };
+    let stage = app.update_stage.clone();
+    let printing = app.printing_in_progress();
+    let mut open = true;
+    egui::Window::new("Обновление CatPrint Studio")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(500.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading(format!("Доступна версия {}", info.version.display_tag()));
+            ui.label(format!(
+                "Установлена версия {}.",
+                updater::current_version().display_tag()
+            ));
+            let size = info
+                .deb
+                .size
+                .map(|bytes| format!(" · {}", updater::format_size(bytes)))
+                .unwrap_or_default();
+            ui.label(
+                RichText::new(format!("Пакет: {}{size}", info.deb.name))
+                    .small()
+                    .weak(),
+            );
+            if !info.notes.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Что нового:").strong());
+                egui::ScrollArea::vertical()
+                    .id_salt("update_notes")
+                    .max_height(220.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&info.notes).small());
+                    });
+            }
+            ui.separator();
+            match &stage {
+                UpdateStage::Downloading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if app.update_cancel_requested {
+                            "Отмена загрузки…"
+                        } else {
+                            "Скачивание пакета…"
+                        });
+                    });
+                }
+                UpdateStage::Installing => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Установка… Подтвердите запрос прав администратора.");
+                    });
+                }
+                UpdateStage::Failed(err) => {
+                    ui.colored_label(icons::ERR, format!("Ошибка: {err}"));
+                }
+                _ => {
+                    ui.label(
+                        "Пакет будет скачан с GitHub, проверен по SHA-256 и установлен \
+                         с правами администратора (pkexec). После установки CatPrint \
+                         Studio перезапустится; несохранённый проект будет предложено \
+                         восстановить из автосохранения.",
+                    );
+                }
+            }
+            if printing && !matches!(stage, UpdateStage::Downloading | UpdateStage::Installing) {
+                ui.colored_label(
+                    icons::WARN,
+                    "Идёт печать — дождитесь её окончания или отмените печать.",
+                );
+            }
+            ui.add_space(8.0);
+            match &stage {
+                UpdateStage::Downloading => {
+                    if ui
+                        .add_enabled(!app.update_cancel_requested, egui::Button::new("Отмена"))
+                        .clicked()
+                    {
+                        app.cancel_update_download();
+                    }
+                }
+                UpdateStage::Installing => {}
+                UpdateStage::Failed(_) => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!printing, egui::Button::new("Повторить"))
+                            .clicked()
+                        {
+                            app.start_update_install();
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            app.close_update_dialog();
+                        }
+                    });
+                }
+                _ => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!printing, egui::Button::new("Установить обновление"))
+                            .clicked()
+                        {
+                            app.start_update_install();
+                        }
+                        if ui.button("Позже").clicked() {
+                            app.defer_update();
+                        }
+                        if ui.button("Пропустить эту версию").clicked() {
+                            app.skip_update_version();
+                        }
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new(&info.html_url).small().weak());
+        });
+    if !open {
+        app.close_update_dialog();
     }
 }
 

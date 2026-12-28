@@ -109,6 +109,10 @@ Most project documents are currently written in Russian.
   bounding box or by real ink pixels.
 - **Printer status**: battery percentage, temperature, paper/cover state, a
   10-second status poll, and configurable idle disconnect.
+- **Auto-update**: checks GitHub Releases once every 7 days, shows a popup with
+  release notes, downloads the `.deb`, verifies its SHA-256, installs it via
+  `pkexec` (root password prompt) and restarts. Can be disabled in
+  “Settings → Updates”, which also has a “Check now” button.
 
 ## Build and run
 
@@ -208,7 +212,9 @@ scripts/release.sh --bump minor   # tests, .deb, commit, tag, push, GitHub Relea
 Releases are published to `pavelkvkv/catprint-studio` with the `.deb` and its
 `.sha256` file attached. The token comes from the git credential store or
 `GH_TOKEN`; see [CLAUDE.md](CLAUDE.md) for details and for the
-major/minor/patch rules.
+major/minor/patch rules. The installed app checks the latest release once every
+7 days and offers to update itself; installing requires `pkexec` (polkit) and
+`apt`, listed in the package dependencies.
 
 ## Tests
 

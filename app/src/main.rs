@@ -12,6 +12,7 @@ mod icons;
 mod panels;
 mod render_worker;
 mod state;
+mod updater;
 mod util;
 
 use std::sync::{Arc, Mutex};

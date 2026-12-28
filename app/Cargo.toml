@@ -29,6 +29,8 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 rfd = "0.18"
 dirs = { workspace = true }
 fontdb = { workspace = true }
+sha2 = "0.10"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

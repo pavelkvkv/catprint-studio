@@ -79,7 +79,7 @@ Version: $DEB_VERSION
 Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $INSTALLED_SIZE
-Depends: libc6, libgcc-s1
+Depends: libc6, libgcc-s1, apt, pkexec | policykit-1
 Recommends: bluez, libvulkan1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0, fonts-dejavu-core, hicolor-icon-theme
 Section: graphics
 Priority: optional
